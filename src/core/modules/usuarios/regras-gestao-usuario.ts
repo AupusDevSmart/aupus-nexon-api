@@ -1,11 +1,12 @@
-import { Papel, podeCadastrar, ROTULO_PAPEL } from '../auth/papeis';
+import { isGestorConta, Papel, podeCadastrar, ROTULO_PAPEL } from '../auth/papeis';
 
 /**
  * Quem pode ver, editar, desativar e excluir quem (spec NEXON-20, seção 3 e
  * PER-11). Lógica PURA, testada em regras-gestao-usuario.spec.ts.
  *
  * - Quem cadastra um papel também edita e desativa usuários desse papel.
- * - Proprietário só mexe em operador ligado a ele (vínculo ou criado por ele).
+ * - Proprietário (titular da conta) e Administrador da conta só mexem em quem é
+ *   da conta deles (membro, vínculo ou criado por eles), ADR 0008.
  * - Ninguém troca o próprio papel nem se desativa/exclui (só Admin troca o próprio).
  * - super_admin só é alterado (e atribuído) por super_admin; senha e exclusão de
  *   outro admin também só por super_admin (senão um admin entra na conta do outro).
@@ -24,13 +25,13 @@ export interface CasoGestao {
   proprio: boolean;
   alvo: Papel;
   alvoRole?: string | null;
-  /** Operador com vínculo ativo com o autor, ou criado por ele. */
+  /** Alvo é da conta do autor: membro, operador com vínculo ativo na conta, ou criado por ele. */
   alvoLigadoAoAutor: boolean;
   /** Papel novo pedido (troca de papel); undefined = não troca. */
   novoPapel?: Papel;
   /** Nome cru do papel pedido (para barrar super_admin). */
   novoRoleName?: string | null;
-  /** Operador com vínculo ativo com outro proprietário além do autor. */
+  /** Alvo também é de outra conta (vínculo com outro proprietário ou membro de outra conta). */
   alvoTemOutroDono?: boolean;
 }
 
@@ -60,14 +61,14 @@ export function avaliarGestao(c: CasoGestao): string | null {
 
   if (c.acao === 'ver') {
     if (c.autor === 'admin' || c.autor === 'analista_automacao' || c.autor === 'analista_operacao') return null;
-    if (c.autor === 'proprietario' && c.alvo === 'operador' && c.alvoLigadoAoAutor) return null;
+    if (isGestorConta(c.autor) && podeCadastrar(c.autor, c.alvo) && c.alvoLigadoAoAutor) return null;
     return 'Usuário fora do escopo';
   }
 
   if (!podeCadastrar(c.autor, c.alvo)) return mensagemPapel(c.alvo);
-  if (c.autor === 'proprietario' && !c.alvoLigadoAoAutor) return 'Usuário fora do escopo';
-  if (c.autor === 'proprietario' && c.alvoTemOutroDono) {
-    return 'Este operador também atende outro proprietário: só a equipe Aupus altera o cadastro dele. Você ajusta só o acesso dele aos seus equipamentos';
+  if (isGestorConta(c.autor) && !c.alvoLigadoAoAutor) return 'Usuário fora do escopo';
+  if (isGestorConta(c.autor) && c.alvoTemOutroDono) {
+    return 'Este usuário também é de outro cliente: só a equipe Aupus altera o cadastro dele. Você ajusta só o acesso dele na sua conta';
   }
   if (trocaPapel && !podeCadastrar(c.autor, c.novoPapel!)) return mensagemPapel(c.novoPapel!);
   return null;

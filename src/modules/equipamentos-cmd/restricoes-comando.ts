@@ -6,7 +6,7 @@ import {
   JanelaComAtivo,
   MomentoLocal,
 } from '../../shared/util/janela-horario';
-import { isGlobal, Papel } from '../../core/modules/auth/papeis';
+import { isGlobal, Papel, isGestorConta } from '../../core/modules/auth/papeis';
 
 /**
  * Regras de bloqueio do acionar (apps NexON v2) — lógica PURA, testada em
@@ -79,7 +79,7 @@ export function avaliarRestricoes(ctx: ContextoComando): Bloqueio | null {
  * (NEXON-20, 6.2). O operador continua sujeito a ela, além do equipamento liberado.
  */
 export function sujeitoPermissaoPorUnidade(papel: Papel): boolean {
-  return !isGlobal(papel) && papel !== 'proprietario';
+  return !isGlobal(papel) && !isGestorConta(papel);
 }
 
 /** Medidor (código do tipo MEDIDOR*, inclusive o da concessionária): sem comando (6.2). */

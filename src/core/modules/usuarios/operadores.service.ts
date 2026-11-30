@@ -1,3 +1,4 @@
+import { isGestorConta, papelCanonico } from '../auth/papeis';
 import {
   BadRequestException,
   ConflictException,
@@ -87,8 +88,13 @@ export class OperadoresService {
 
   async listar(req: Requisitante) {
     const reqId = req.id?.trim() ?? '';
-    if (req.role === 'operador') return [];
-    const soMeus = req.role === 'proprietario';
+    const papel = papelCanonico(req.role);
+    if (papel === 'operador' || papel === 'morador' || papel === 'outro') return [];
+    // Titular e Administrador da conta: os operadores da conta (ADR 0008).
+    const soMeus = isGestorConta(papel);
+    const conta = soMeus ? await this.scope.getConta(req) : null;
+    const titular = conta?.titularId ?? reqId;
+    const contaId = conta?.contaId ?? null;
 
     const usuarios = await this.prisma.$queryRaw<Array<{
       id: string; nome: string; email: string; telefone: string | null; status: string;
@@ -110,7 +116,12 @@ export class OperadoresService {
              (SELECT bool_or(up.relatorios) FROM usuario_unidade_permissoes up WHERE up.usuario_id = u.id) AS relatorios_algum
       FROM usuarios u
       WHERE u.role = 'operador' AND u.deleted_at IS NULL
-        AND (${!soMeus} OR TRIM(u.created_by) = ${reqId})
+        AND (${!soMeus} OR TRIM(u.created_by) = ${reqId}
+          OR EXISTS (SELECT 1 FROM operador_vinculos v WHERE v.operador_id = u.id AND v.removido_em IS NULL
+                      AND v.proprietario_id = ${titular}::bpchar)
+          OR (${contaId}::text IS NOT NULL AND EXISTS (
+                SELECT 1 FROM conta_usuarios m WHERE m.usuario_id = u.id AND m.removido_em IS NULL
+                  AND m.conta_id = ${contaId}::bpchar)))
       ORDER BY u.nome ASC
       LIMIT 500`;
     if (usuarios.length === 0) return [];

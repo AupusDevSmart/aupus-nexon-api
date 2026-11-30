@@ -28,7 +28,7 @@ export class AuditoriaAcessosController {
   @ApiOperation({ summary: 'Busca na trilha de acesso (cadastros, papéis, vínculos, exportações, 403)' })
   async buscar(@Query() q: Record<string, string | undefined>, @CurrentUser() user: any) {
     const papel = papelCanonico(user?.role);
-    if (papel === 'operador' || papel === 'outro') throw new ForbiddenException('Recurso fora do escopo do usuario');
+    if (papel === 'operador' || papel === 'morador' || papel === 'outro') throw new ForbiddenException('Recurso fora do escopo do usuario');
 
     const conds: Prisma.Sql[] = [Prisma.sql`TRUE`];
     const acoes = (q.acao ?? '').split(',').map((s) => s.trim()).filter(Boolean);
@@ -50,9 +50,12 @@ export class AuditoriaAcessosController {
     pessoa('alvo', q.alvo);
     if (q.q?.trim()) conds.push(Prisma.sql`(a.mensagem ILIKE ${'%' + q.q.trim() + '%'} OR a.detalhes::text ILIKE ${'%' + q.q.trim() + '%'})`);
 
-    if (papel === 'proprietario') {
+    if (papel === 'proprietario' || papel === 'admin_conta') {
       const plantas = (await this.scope.getScope(user)) ?? [];
-      conds.push(Prisma.sql`(TRIM(a.autor_id) = ${String(user.id).trim()} OR a.planta_ids && ${plantas}::text[])`);
+      // Titular vê também o que é da conta inteira (membros, admins), ADR 0008.
+      const conta = papel === 'proprietario' ? (await this.scope.getConta(user))?.contaId ?? null : null;
+      conds.push(Prisma.sql`(TRIM(a.autor_id) = ${String(user.id).trim()} OR a.planta_ids && ${plantas}::text[]
+        OR (${conta}::text IS NOT NULL AND a.detalhes->>'conta_id' = ${conta}::text))`);
     }
 
     const limite = Math.min(Math.max(Number(q.limit) || 50, 1), 200);

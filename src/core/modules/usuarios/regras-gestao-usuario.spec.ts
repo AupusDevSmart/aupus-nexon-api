@@ -95,7 +95,7 @@ describe('avaliarGestao', () => {
 
   it('proprietário não mexe no cadastro de operador que atende outro dono', () => {
     const base = { autor: 'proprietario' as const, alvo: 'operador' as const, alvoLigadoAoAutor: true, alvoTemOutroDono: true };
-    expect(avaliarGestao(caso({ ...base, acao: 'senha' }))).toMatch(/outro proprietário/);
+    expect(avaliarGestao(caso({ ...base, acao: 'senha' }))).toMatch(/outro cliente/);
     expect(avaliarGestao(caso({ ...base, acao: 'editar' }))).not.toBeNull();
     expect(avaliarGestao(caso({ ...base, acao: 'ver' }))).toBeNull();
   });

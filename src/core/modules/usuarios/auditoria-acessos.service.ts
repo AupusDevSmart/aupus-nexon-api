@@ -38,6 +38,12 @@ export type AcaoAuditoria =
   | 'vinculo_removido'
   | 'operador_desativado'
   | 'operador_reativado'
+  // NEXON-152 / ADR 0008 — conta (cliente) e seus membros (objeto_tipo 'conta', detalhes.conta_id)
+  | 'conta_criada'
+  | 'conta_alterada'
+  | 'conta_membro_incluido'
+  | 'conta_membro_removido'
+  | 'conta_admin_plantas'
   | 'acesso_negado'
   // NEXON-25 (Configurações › Notificações)
   | 'regra_notificacao'

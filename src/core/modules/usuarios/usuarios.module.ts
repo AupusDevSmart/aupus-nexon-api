@@ -9,6 +9,9 @@ import { NotificacoesPushService } from './notificacoes-push.service';
 import { VinculosOperadorController } from './vinculos-operador.controller';
 import { AuditoriaAcessosController } from './auditoria-acessos.controller';
 import { VinculosOperadorService } from './vinculos-operador.service';
+import { ContasRepo } from './contas.repo';
+import { ContasClienteService } from './contas-cliente.service';
+import { ContasController } from './contas.controller';
 import { RolesService } from '../roles/roles.service';
 import { PermissionsService } from '../permissions/permissions.service';
 import { PrismaService } from '../../prisma/prisma.service';
@@ -16,7 +19,7 @@ import { PrismaService } from '../../prisma/prisma.service';
 @Module({
   // UsuariosAppController PRIMEIRO: suas rotas estáticas (me, operadores,
   // convites) têm de ser registradas antes de /usuarios/:id.
-  controllers: [UsuariosAppController, VinculosOperadorController, AuditoriaAcessosController, UsuariosController],
+  controllers: [UsuariosAppController, VinculosOperadorController, AuditoriaAcessosController, ContasController, UsuariosController],
   providers: [
     UsuariosService, 
     RolesService, 
@@ -27,7 +30,9 @@ import { PrismaService } from '../../prisma/prisma.service';
     AuditoriaAcessosService,
     NotificacoesPushService,
     VinculosOperadorService,
+    ContasRepo,
+    ContasClienteService,
   ],
-  exports: [UsuariosService, AuditoriaAcessosService, NotificacoesPushService, VinculosOperadorService]
+  exports: [UsuariosService, AuditoriaAcessosService, NotificacoesPushService, VinculosOperadorService, ContasRepo]
 })
 export class UsuariosModule {}

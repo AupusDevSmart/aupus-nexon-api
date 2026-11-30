@@ -33,8 +33,10 @@ import {
 import * as bcrypt from 'bcryptjs';
 import { customAlphabet } from 'nanoid';
 import { MailService } from '../../mail/mail.service';
-import { Papel, papelCanonico, podeCadastrar } from '../auth/papeis';
+import { isGestorConta, Papel, papelCanonico, podeCadastrar } from '../auth/papeis';
 import { AuditoriaAcessosService } from './auditoria-acessos.service';
+import { PermissionScopeService } from '../auth/permission-scope.service';
+import { ContasRepo, PapelNaConta } from './contas.repo';
 import { gerarSenhaTemporaria } from './senha-temporaria';
 import { AcaoGestao, avaliarGestao, mensagemPapel, permissoesAlemDoAutor } from './regras-gestao-usuario';
 
@@ -62,7 +64,33 @@ export class UsuariosService {
     private permissionsService: PermissionsService,
     private mailService: MailService,
     @Optional() private auditoria?: AuditoriaAcessosService,
+    @Optional() private scope?: PermissionScopeService,
+    @Optional() private contas?: ContasRepo,
   ) {}
+
+  /** Operador com equipamento liberado (vínculo da conta) ou morador cadastrado numa das plantas. */
+  private async atuaNasPlantas(alvoId: string, titularId: string, plantas: string[]): Promise<boolean> {
+    if (!plantas.length) return false;
+    const [r] = await this.prisma.$queryRaw<Array<{ ok: boolean }>>`
+      SELECT EXISTS (
+        SELECT 1 FROM operador_vinculos v
+        JOIN operador_vinculo_equipamentos ve ON ve.vinculo_id = v.id
+        JOIN equipamentos e ON e.id = ve.equipamento_id
+        LEFT JOIN unidades u ON u.id = e.unidade_id
+        WHERE v.operador_id = ${alvoId.trim()}::bpchar AND v.proprietario_id = ${titularId.trim()}::bpchar
+          AND v.removido_em IS NULL AND TRIM(COALESCE(e.planta_id, u.planta_id)) = ANY(${plantas}::text[])
+      ) OR EXISTS (
+        SELECT 1 FROM moradores m
+        WHERE m.usuario_id = ${alvoId.trim()}::bpchar AND m.deleted_at IS NULL AND TRIM(m.planta_id) = ANY(${plantas}::text[])
+      ) AS ok`.catch(() => [{ ok: false }]);
+    return !!r?.ok;
+  }
+
+  /** Usuário é membro ativo da conta (ADR 0008). */
+  async membroDaConta(usuarioId: string, contaId: string | null | undefined): Promise<boolean> {
+    if (!contaId || !this.contas) return false;
+    return !!(await this.contas.papelNaConta(contaId, usuarioId));
+  }
 
   // ==========================================================================
   // Regras de gestão de usuário (NEXON-20, spec seção 3 / PER-11)
@@ -126,9 +154,30 @@ export class UsuariosService {
     const alvo = await this.papelDoUsuario(alvoId);
     const autor = papelCanonico(requester.role);
     const proprio = requester.id.trim() === alvoId.trim();
-    const donoOperador = !proprio && autor === 'proprietario' && alvo.papel === 'operador';
-    const ligado = donoOperador ? await this.operadorLigadoAo(alvoId, requester.id) : false;
-    const outroDono = donoOperador ? ((await this.vinculosDoOperador(alvoId, requester.id))?.outros ?? 0) > 0 : false;
+    // Titular e Administrador da conta mexem em quem é da conta deles (ADR 0008).
+    const gestor = !proprio && isGestorConta(autor) && this.scope ? await this.scope.getConta(requester) : null;
+    const titular = gestor?.titularId ?? requester.id;
+    const donoOperador = !proprio && isGestorConta(autor) && alvo.papel === 'operador';
+    let ligado = false;
+    let outroDono = false;
+    if (!proprio && isGestorConta(autor)) {
+      const criadoPorMim = (await this.prisma.usuarios.findFirst({ where: { id: alvoId.trim() }, select: { created_by: true } }))
+        ?.created_by?.trim() === requester.id.trim();
+      const daConta = await this.membroDaConta(alvoId, gestor?.contaId);
+      if (autor === 'admin_conta') {
+        // Administrador da conta: só quem ele criou ou quem atua nas plantas dele.
+        ligado = criadoPorMim || (daConta && (await this.atuaNasPlantas(alvoId, titular, gestor?.plantas ?? [])));
+      } else {
+        ligado = daConta || criadoPorMim || (donoOperador ? await this.operadorLigadoAo(alvoId, titular) : false);
+      }
+      // Quem também é de outra conta (operador ou morador que atende dois clientes)
+      // só tem o cadastro (nome, e-mail, senha) alterado pela equipe Aupus.
+      const vinc = donoOperador ? await this.vinculosDoOperador(alvoId, titular) : null;
+      const outrasContas = this.contas
+        ? (await this.contas.contasDoMembro(alvoId)).filter((c) => c.conta_id !== gestor?.contaId).length
+        : 0;
+      outroDono = (vinc?.outros ?? 0) > 0 || outrasContas > 0;
+    }
     const motivo = avaliarGestao({
       autor, autorRole: requester.role, acao, proprio, alvo: alvo.papel, alvoRole: alvo.role,
       alvoLigadoAoAutor: ligado, novoPapel, novoRoleName, alvoTemOutroDono: outroDono,
@@ -196,6 +245,31 @@ export class UsuariosService {
     });
   }
 
+  /**
+   * Liga o usuário recém-criado à conta (ADR 0008):
+   * - proprietário → cria a conta e ele é o titular (super usuário);
+   * - criado por titular/Administrador → membro da conta de quem criou.
+   * A equipe Aupus liga operador e morador pela conta (ContasClienteService).
+   */
+  async ligarNaConta(
+    usuario: { id: string; nome: string; documento?: string | null },
+    papel: Papel,
+    autor?: Requisitante,
+    contaNome?: string | null,
+  ): Promise<string | null> {
+    if (!this.contas) return null;
+    if (papel === 'proprietario') {
+      return (await this.contas.criarParaTitular(usuario, autor, contaNome))?.id ?? null;
+    }
+    const naConta: Partial<Record<Papel, PapelNaConta>> = { admin_conta: 'admin', operador: 'operador', morador: 'morador' };
+    const papelConta = naConta[papel];
+    if (!papelConta || !autor?.id || !this.scope) return null;
+    const conta = await this.scope.getConta(autor);
+    if (!conta?.contaId) return null;
+    await this.contas.incluirMembro(conta.contaId, usuario, papelConta, autor);
+    return conta.contaId;
+  }
+
   async findAll(query: UsuarioQueryDto, requestingUserId?: string) {
     const {
       page = 1,
@@ -249,17 +323,25 @@ export class UsuariosService {
 
       const papelReq = papelCanonico(requestingUserData?.role);
 
-      if (papelReq === 'operador' || papelReq === 'outro') {
-        // Operador não gere ninguém: só ele mesmo.
+      if (papelReq === 'operador' || papelReq === 'morador' || papelReq === 'outro') {
+        // Operador e morador não gerem ninguém: só ele mesmo.
         grupos.push({ id: requestingUserId });
-      } else if (papelReq === 'proprietario') {
-        // Proprietário vê os operadores que criou ou que têm vínculo com ele + ele mesmo
+      } else if (isGestorConta(papelReq)) {
+        // Titular / Administrador da conta (ADR 0008): ele mesmo, quem criou, os
+        // operadores com vínculo na conta e os membros da conta (o admin só vê
+        // operadores e moradores).
+        const conta = this.scope ? await this.scope.getConta({ id: requestingUserId, role: requestingUserData?.role }) : null;
+        const titular = conta?.titularId ?? requestingUserId;
         let ligados: string[] = [];
         try {
           ligados = (await this.prisma.$queryRaw<Array<{ id: string }>>`
             SELECT DISTINCT operador_id AS id FROM operador_vinculos
-            WHERE proprietario_id = ${requestingUserId}::bpchar AND removido_em IS NULL`).map((r) => r.id);
+            WHERE proprietario_id = ${titular}::bpchar AND removido_em IS NULL`).map((r) => r.id);
         } catch { /* SQL 2026-10-20c não aplicado: só created_by */ }
+        if (conta?.contaId && this.contas) {
+          const papeis: PapelNaConta[] | undefined = papelReq === 'admin_conta' ? ['operador', 'morador'] : undefined;
+          ligados.push(...(await this.contas.membros(conta.contaId, papeis)));
+        }
         grupos.push({
           OR: [
             { created_by: requestingUserId }, // Operadores que ele criou
@@ -268,8 +350,10 @@ export class UsuariosService {
           ]
         });
         this.logger.log(`🔒 [FINDALL] Proprietário ${requestingUserId} - filtrando por created_by OU próprio ID`);
+      } else if (papelReq === 'admin' || papelReq === 'analista_automacao' || papelReq === 'analista_operacao') {
+        this.logger.log(`✅ [FINDALL] Usuário ${requestingUserId} da equipe Aupus - sem filtro`);
       } else {
-        this.logger.log(`✅ [FINDALL] Usuário ${requestingUserId} NÃO é proprietário - sem filtro created_by`);
+        grupos.push({ id: requestingUserId });
       }
     }
 
@@ -517,49 +601,9 @@ export class UsuariosService {
         data.createdBy = creatingUserId;
         console.log(`✅ [CREATE USER] Definindo data.createdBy como ${creatingUserId}`);
 
-        const creatingUser = await this.prisma.usuarios.findFirst({
-          where: { id: creatingUserId, deleted_at: null }
-        });
-
-        // Buscar role do usuário criador no sistema Spatie
-        const creatorRoleData = await this.prisma.model_has_roles.findFirst({
-          where: {
-            model_id: creatingUserId,
-            model_type: 'App\\Models\\User'
-          },
-          include: {
-            roles: true
-          }
-        });
-
-        // Verificar se o criador é proprietário (em qualquer um dos sistemas)
-        const isProprietario =
-          creatorRoleData?.roles?.name === 'propietario' ||
-          creatingUser?.role === 'proprietario';
-
-        if (isProprietario) {
-          console.log(`🔒 [CREATE USER] Proprietário ${creatingUserId} criando usuário`);
-
-          // Buscar role operador
-          const operadorRole = await this.prisma.roles.findFirst({
-            where: { name: 'operador' }
-          });
-
-          if (!operadorRole) {
-            throw new BadRequestException('Role operador não encontrada no sistema');
-          }
-
-          // Validar que está criando um operador
-          if (data.roleId && data.roleId !== Number(operadorRole.id)) {
-            throw new BadRequestException('Proprietários só podem criar usuários do tipo OPERADOR');
-          }
-
-          // Forçar roleId como operador se não foi especificado
-          if (!data.roleId) {
-            data.roleId = Number(operadorRole.id);
-            console.log(`✅ [CREATE USER] Definindo roleId automaticamente como operador (${operadorRole.id})`);
-          }
-        }
+        // Quem pode criar qual papel já foi decidido acima (podeCadastrar, ADR 0008):
+        // proprietário cria Administrador, Operador e Morador; não há mais o
+        // "proprietário só cria operador" fixo daqui.
       }
 
       if (!pedido) {
@@ -624,6 +668,15 @@ export class UsuariosService {
         { id: userId, nome: data.nome },
         `Usuário ${data.nome} criado como ${pedido?.roleName ?? 'sem papel'}`,
         { papel: pedido?.papel ?? null, role: pedido?.roleName ?? null, email: data.email, telefone: data.telefone ?? null });
+
+      // Conta do cliente (ADR 0008): proprietário novo vira titular de uma conta;
+      // quem a conta cria já nasce membro dela.
+      await this.ligarNaConta(
+        { id: userId, nome: data.nome, documento: data.cpfCnpj ?? null },
+        pedido?.papel ?? papelAlvo,
+        requisitante,
+        (data as any).contaNome ?? null,
+      ).catch((e) => this.logger.warn(`[contas] membro não registrado: ${(e as Error).message}`));
 
       // Enviar email de boas-vindas (fire-and-forget)
       this.mailService

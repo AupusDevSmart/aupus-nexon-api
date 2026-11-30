@@ -106,3 +106,29 @@ export function resumoVinculo(codigos: string[], usinas: number): string {
   if (outros > 0) partes.push(`${outros} ${outros === 1 ? 'outro equipamento' : 'outros equipamentos'}`);
   return partes.join(' · ') || 'nenhum equipamento';
 }
+
+/**
+ * Administrador da conta (ADR 0008) grava o vínculo só nas plantas alocadas a
+ * ele: o pedido vale dentro do alcance; fora dele, fica o que já estava.
+ * `negados` = equipamentos fora do alcance que o vínculo ainda não tinha (403).
+ */
+export function mesclarPorAlcance(
+  plantasDoAdmin: string[],
+  doDono: Array<{ id: string; unidade_id: string | null; planta_id: string }>,
+  atual: { equipamentos: Array<{ equipamentoId: string; verRs: boolean }>; unidadesGeracao: string[] } | null,
+  pedidos: Map<string, boolean>,
+  unidadesPedidas: string[],
+): { equipamentos: Map<string, boolean>; unidadesGeracao: string[]; negados: string[] } {
+  const alcance = new Set(plantasDoAdmin);
+  const plantaDe = new Map(doDono.map((e) => [e.id, e.planta_id]));
+  const meu = (eqId: string) => alcance.has(plantaDe.get(eqId) ?? '');
+  const unidadeMinha = (uid: string) => doDono.some((e) => e.unidade_id === uid && alcance.has(e.planta_id));
+  const jaTinha = new Set((atual?.equipamentos ?? []).map((e) => e.equipamentoId));
+  const negados = [...pedidos.keys()].filter((id) => !meu(id) && !jaTinha.has(id));
+  const equipamentos = new Map<string, boolean>();
+  for (const [id, verRs] of pedidos) if (meu(id)) equipamentos.set(id, verRs);
+  for (const e of atual?.equipamentos ?? []) if (!meu(e.equipamentoId)) equipamentos.set(e.equipamentoId, e.verRs);
+  const ger = new Set(unidadesPedidas.filter(unidadeMinha));
+  for (const u of atual?.unidadesGeracao ?? []) if (!unidadeMinha(u)) ger.add(u);
+  return { equipamentos, unidadesGeracao: [...ger], negados };
+}

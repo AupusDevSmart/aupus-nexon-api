@@ -1,6 +1,6 @@
 import { ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
-import { isGlobal, papelCanonico } from './papeis';
+import { isGlobal, papelCanonico, type Papel } from './papeis';
 
 export type PlantaScope = string[] | null;
 
@@ -73,6 +73,27 @@ export function isPapelSemEscopo(role?: string | null): boolean {
   return PAPEIS_SEM_ESCOPO.includes(normalizarPapel(role)) || isGlobal(papelCanonico(role));
 }
 
+/**
+ * Conta (cliente da Aupus) de quem a administra — ADR 0008.
+ * - titular (proprietario): a conta dele; plantas = todas as dele.
+ * - admin (admin_conta): a conta em que é membro admin; plantas = as alocadas
+ *   a ele que ainda são do titular.
+ * `contaId` null = SQL 2026-11-30a ainda não aplicado (proprietário segue como dono).
+ */
+export interface ContaGestor {
+  contaId: string | null;
+  contaNome: string | null;
+  /** Dono das plantas da conta: é o `proprietario_id` dos vínculos de operador. */
+  titularId: string;
+  papel: 'titular' | 'admin';
+  /** Plantas em que o gestor atua. */
+  plantas: string[];
+}
+
+function tabelaContaAusente(e: unknown): boolean {
+  return /relation "conta(s|_usuarios|_admin_plantas)" does not exist/i.test((e as Error)?.message ?? '');
+}
+
 function tabelaVinculoAusente(e: unknown): boolean {
   return /operador_vinculo\w* .*does not exist|relation "operador_vinculo/i.test((e as Error)?.message ?? '');
 }
@@ -98,6 +119,7 @@ function tabelaVinculoAusente(e: unknown): boolean {
 @Injectable()
 export class PermissionScopeService {
   private cacheAcesso = new Map<string, { em: number; valor: AcessoOperador | null }>();
+  private cacheConta = new Map<string, { em: number; valor: ContaGestor | null }>();
 
   constructor(private prisma: PrismaService) {}
 
@@ -177,8 +199,77 @@ export class PermissionScopeService {
 
   /** Esquece o acesso guardado (depois de gravar vínculo, para valer já). */
   invalidarAcesso(userId?: string | null): void {
-    if (userId?.trim()) this.cacheAcesso.delete(userId.trim());
-    else this.cacheAcesso.clear();
+    if (userId?.trim()) {
+      this.cacheAcesso.delete(userId.trim());
+      this.cacheConta.delete(userId.trim());
+    } else {
+      this.cacheAcesso.clear();
+      this.cacheConta.clear();
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Conta (ADR 0008)
+  // -------------------------------------------------------------------------
+
+  /**
+   * Conta que o usuário administra (titular ou Administrador da conta).
+   * `null` = o usuário não administra conta nenhuma (Aupus, operador, morador...).
+   */
+  async getConta(user?: ScopedUser | null): Promise<ContaGestor | null> {
+    const id = user?.id?.trim();
+    if (!id) return null;
+    const papel: Papel = papelCanonico(user?.role);
+    if (papel !== 'proprietario' && papel !== 'admin_conta') return null;
+    const chave = `${id}:${papel}`;
+    const c = this.cacheConta.get(chave);
+    if (c && Date.now() - c.em < TTL_ACESSO_MS) return c.valor;
+
+    let valor: ContaGestor | null = null;
+    if (papel === 'proprietario') {
+      const plantas = (
+        await this.prisma.plantas.findMany({ where: { proprietario_id: id, deleted_at: null }, select: { id: true } })
+      ).map((r) => r.id.trim());
+      let conta: { id: string; nome: string } | undefined;
+      try {
+        conta = (
+          await this.prisma.$queryRaw<Array<{ id: string; nome: string }>>`
+            SELECT TRIM(id) AS id, nome FROM contas WHERE titular_id = ${id}::bpchar AND removido_em IS NULL LIMIT 1`
+        )[0];
+      } catch (e) {
+        if (!tabelaContaAusente(e)) throw e;
+      }
+      valor = { contaId: conta?.id ?? null, contaNome: conta?.nome ?? null, titularId: id, papel: 'titular', plantas };
+    } else {
+      try {
+        const linhas = await this.prisma.$queryRaw<
+          Array<{ conta_id: string; nome: string; titular_id: string; planta_id: string | null }>
+        >`
+          SELECT TRIM(c.id) AS conta_id, c.nome, TRIM(c.titular_id) AS titular_id, TRIM(p.id) AS planta_id
+          FROM conta_usuarios m
+          JOIN contas c ON c.id = m.conta_id AND c.removido_em IS NULL AND c.ativo
+          LEFT JOIN conta_admin_plantas ap ON ap.conta_id = c.id AND ap.usuario_id = m.usuario_id
+          LEFT JOIN plantas p ON p.id = ap.planta_id AND p.proprietario_id = c.titular_id AND p.deleted_at IS NULL
+          WHERE m.usuario_id = ${id}::bpchar AND m.papel = 'admin' AND m.removido_em IS NULL
+          ORDER BY m.created_at`;
+        if (linhas.length) {
+          const contaId = linhas[0].conta_id;
+          const daConta = linhas.filter((l) => l.conta_id === contaId);
+          valor = {
+            contaId,
+            contaNome: daConta[0].nome,
+            titularId: daConta[0].titular_id,
+            papel: 'admin',
+            plantas: [...new Set(daConta.map((l) => l.planta_id).filter((x): x is string => !!x))],
+          };
+        }
+      } catch (e) {
+        if (!tabelaContaAusente(e)) throw e;
+      }
+    }
+    this.cacheConta.set(chave, { em: Date.now(), valor });
+    if (this.cacheConta.size > 500) this.cacheConta.clear();
+    return valor;
   }
 
   /** true quando o usuário é operador com recorte por equipamento ativo. */
@@ -269,6 +360,10 @@ export class PermissionScopeService {
 
     if (papel === 'operador') return comoOperador();
     if (papel === 'proprietario') return comoProprietario();
+    // Administrador da conta: só as plantas alocadas a ele (ADR 0008).
+    if (papel === 'admin_conta') return (await this.getConta({ id, role: papel }))?.plantas ?? [];
+    // Morador: nada além da própria recarga (o carregador resolve pelo cadastro de moradores).
+    if (papel === 'morador') return [];
 
     // Papel desconhecido (cativo, associado, consultor, sem papel...): so o que
     // estiver vinculado a ele. Sem vinculo, escopo vazio — nunca "ve tudo".

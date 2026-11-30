@@ -6,7 +6,7 @@ import { PivoConfigDto, ProgramacaoPivoDto } from './dto/pivos.dto';
 import { brutoDoEncoder, tonDoEncoder } from './pivo-posicao.util';
 import { calibracaoVigente, desativarCalibracao } from './pivo-calibracao.repo';
 import { agoraEmSaoPaulo, lerData, validarAgenda, type Ocupado } from './pivo-agenda.util';
-import { capacidades, isGlobal, MSG_SOMENTE_LEITURA, papelCanonico } from '../../core/modules/auth/papeis';
+import { capacidades, isGlobal, MSG_SOMENTE_LEITURA, papelCanonico, isGestorConta } from '../../core/modules/auth/papeis';
 import {
   agruparConjugados,
   camposTecnicosAlterados,
@@ -490,7 +490,7 @@ export class PivosService {
     const userId = user?.id?.trim();
     if (!userId) return;
     const papel = papelCanonico(user?.role);
-    if (isGlobal(papel) || papel === 'proprietario') return;
+    if (isGlobal(papel) || isGestorConta(papel)) return;
     try {
       const rows = await this.prisma.$queryRaw<Array<{ linhas: number; comandar: boolean | null }>>`
         SELECT (SELECT COUNT(*) FROM usuario_unidade_permissoes WHERE usuario_id = ${userId}::bpchar)::int AS linhas,

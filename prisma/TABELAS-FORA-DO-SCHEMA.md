@@ -28,9 +28,10 @@ monorepo mas nunca modeladas.
 | `usuario_convites`, `usuario_unidade_permissoes` | idem, operadores | `.../2026-09-28_4-operadores-convites.sql` |
 | `pivo_config`, `pivo_programacoes` | idem, pivô | `.../2026-09-28_5-pivos.sql` |
 | `equipamentos_dados_dia`, `equipamentos_dados_dia_marca` | AupusNexOn — resumo diário dos gráficos de mês/ano (NEXON-28) | `.../2026-10-20d_equipamentos_dados_dia.sql` |
+| `contas`, `conta_usuarios`, `conta_admin_plantas` | AupusNexOn — conta do cliente, membros e plantas do Administrador da conta (NEXON-152, ADR 0008) | `.../2026-11-30a_contas_usuarios.sql` |
 | `iot_*` (7 tabelas) | `/var/www/iot_nexon/` — outro sistema | fora deste monorepo |
 
-Total: **25 tabelas** que o diff nao reconhece (15 levantadas em 2026-08-26 + 8 do AUPU-70 + 2 do NEXON-28).
+Total: **28 tabelas** que o diff nao reconhece (15 levantadas em 2026-08-26 + 8 do AUPU-70 + 2 do NEXON-28 + 3 do NEXON-152).
 Colunas fora do schema em tabelas modeladas: `logs_mqtt` (trilha: dispositivo, reconhecido_*, resolvido_*, silenciado_ate) e `usuarios` (senha_alterada_em, cmd_janela) — ver os mesmos SQL.
 
 ### Cuidado com o prefixo `iot_`

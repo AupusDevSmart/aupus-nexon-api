@@ -226,6 +226,15 @@ export class PlantaOperadoresService {
     const papel = papelCanonico(requester?.role);
     if (isGlobal(papel)) return planta;
 
+    if (papel === 'admin_conta') {
+      // Administrador da conta: só nas plantas alocadas a ele (ADR 0008).
+      const conta = await this.scope.getConta(requester);
+      if (!conta?.plantas.includes(planta.id.trim())) {
+        throw new ForbiddenException('Voce so pode gerenciar operadores das plantas em que e administrador');
+      }
+      return planta;
+    }
+
     if (papel === 'proprietario') {
       if (planta.proprietario_id !== requester?.id) {
         throw new ForbiddenException('Voce so pode gerenciar operadores das suas proprias plantas');

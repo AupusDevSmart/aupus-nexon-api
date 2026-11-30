@@ -16,8 +16,9 @@ export type PapelCarregador = 'analista' | 'proprietario' | 'operador' | 'morado
 export function papelCarregador(role: unknown, temMoradorVinculado: boolean): PapelCarregador {
   const p = papelCanonico(typeof role === 'string' ? role : null);
   if (isGlobal(p)) return 'analista';
-  if (p === 'proprietario') return 'proprietario';
-  if (temMoradorVinculado) return 'morador';
+  // Administrador da conta age como dono nas plantas alocadas (ADR 0008).
+  if (p === 'proprietario' || p === 'admin_conta') return 'proprietario';
+  if (temMoradorVinculado || p === 'morador') return 'morador';
   if (p === 'operador') return 'operador';
   // Papel sem nome no NexON (cativo, associado...): o escopo por vínculo já
   // recorta as plantas; dentro delas vale como dono (comportamento de antes).

@@ -165,6 +165,7 @@ export class AuthService {
     // Papel canônico e o que ele pode (spec NEXON-20): o front esconde botão por aqui.
     (usuarioCompleto as any).papel = papelCanonico(permissoes.role?.name);
     (usuarioCompleto as any).capacidades = capacidades(papelCanonico(permissoes.role?.name));
+    (usuarioCompleto as any).conta = await this.contaResumo(usuario.id, permissoes.role?.name);
     (usuarioCompleto as any).senha_alterada_em = await this.usuariosService.getSenhaAlteradaEm(usuario.id);
 
     console.log(`📦 [AUTH] Dados do usuário para retornar:`, {
@@ -333,8 +334,15 @@ export class AuthService {
       plantas_vinculadas,
       papel: papelCanonico(permissoes.role?.name),
       capacidades: capacidades(papelCanonico(permissoes.role?.name)),
+      conta: await this.contaResumo(userId, permissoes.role?.name),
       senha_alterada_em: await this.usuariosService.getSenhaAlteradaEm(userId),
     };
+  }
+
+  /** Conta que o usuário administra (ADR 0008), para o front: id, nome, papel e plantas. */
+  private async contaResumo(userId: string, roleName: string | null | undefined) {
+    const c = await this.permissionScope.getConta({ id: userId, role: roleName ?? null }).catch(() => null);
+    return c ? { id: c.contaId, nome: c.contaNome, papel: c.papel, titular_id: c.titularId, plantas: c.plantas } : null;
   }
 
   /**
@@ -347,7 +355,11 @@ export class AuthService {
       return (await this.permissionScope.getPlantasDoUsuario(userId, 'operador')) ?? [];
     }
 
-    if (roleName === 'proprietario') {
+    if (papelCanonico(roleName) === 'admin_conta') {
+      return (await this.permissionScope.getPlantasDoUsuario(userId, 'admin_conta')) ?? [];
+    }
+
+    if (papelCanonico(roleName) === 'proprietario') {
       const plantas = await this.prisma.plantas.findMany({
         where: { proprietario_id: userId, deleted_at: null },
         select: { id: true },
