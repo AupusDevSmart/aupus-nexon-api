@@ -11,7 +11,9 @@
  *  - analista_automacao, analista (legado) → analista_automacao
  *  - analista_operacao, gerente (legado)   → analista_operacao
  *  - proprietario, propietario (typo)      → proprietario
+ *  - admin_conta                           → admin_conta (Administrador da conta, ADR 0008)
  *  - operador                              → operador
+ *  - morador                               → morador (só a própria recarga)
  *  - qualquer outro (cativo, associado...) → outro (sem nada; escopo por vínculo)
  */
 export type Papel =
@@ -19,7 +21,9 @@ export type Papel =
   | 'analista_automacao'
   | 'analista_operacao'
   | 'proprietario'
+  | 'admin_conta'
   | 'operador'
+  | 'morador'
   | 'outro';
 
 export const PAPEIS: readonly Papel[] = [
@@ -27,7 +31,9 @@ export const PAPEIS: readonly Papel[] = [
   'analista_automacao',
   'analista_operacao',
   'proprietario',
+  'admin_conta',
   'operador',
+  'morador',
 ];
 
 export const ROTULO_PAPEL: Record<Papel, string> = {
@@ -35,7 +41,9 @@ export const ROTULO_PAPEL: Record<Papel, string> = {
   analista_automacao: 'Analista de automação',
   analista_operacao: 'Analista de operação',
   proprietario: 'Proprietário',
+  admin_conta: 'Administrador',
   operador: 'Operador',
+  morador: 'Morador',
   outro: 'Sem papel',
 };
 
@@ -45,7 +53,9 @@ export const ROLE_DO_PAPEL: Record<Exclude<Papel, 'outro'>, string> = {
   analista_automacao: 'analista_automacao',
   analista_operacao: 'analista_operacao',
   proprietario: 'proprietario',
+  admin_conta: 'admin_conta',
   operador: 'operador',
+  morador: 'morador',
 };
 
 export function papelCanonico(role?: string | null): Papel {
@@ -64,8 +74,12 @@ export function papelCanonico(role?: string | null): Papel {
     case 'proprietario':
     case 'propietario':
       return 'proprietario';
+    case 'admin_conta':
+      return 'admin_conta';
     case 'operador':
       return 'operador';
+    case 'morador':
+      return 'morador';
     default:
       return 'outro';
   }
@@ -77,15 +91,26 @@ export function isGlobal(papel: Papel): boolean {
 }
 
 /**
+ * Papéis do lado do cliente que administram a conta (ADR 0008): o proprietário
+ * (titular, super usuário) e o Administrador da conta (só nas plantas alocadas).
+ */
+export function isGestorConta(papel: Papel): boolean {
+  return papel === 'proprietario' || papel === 'admin_conta';
+}
+
+/**
  * Quem cadastra quem (seção 3). Vale também para editar e desativar (PER-11),
  * sempre dentro do escopo de quem cadastra.
  */
 const CADASTRA: Record<Papel, readonly Papel[]> = {
-  admin: ['admin', 'analista_automacao', 'analista_operacao', 'proprietario', 'operador'],
-  analista_automacao: ['analista_operacao', 'proprietario', 'operador'],
-  analista_operacao: ['proprietario', 'operador'],
-  proprietario: ['operador'],
+  admin: ['admin', 'analista_automacao', 'analista_operacao', 'proprietario', 'admin_conta', 'operador', 'morador'],
+  analista_automacao: ['analista_operacao', 'proprietario', 'admin_conta', 'operador', 'morador'],
+  analista_operacao: ['proprietario', 'admin_conta', 'operador', 'morador'],
+  // ADR 0008: o titular da conta cria admins, operadores e moradores; o admin, operadores e moradores.
+  proprietario: ['admin_conta', 'operador', 'morador'],
+  admin_conta: ['operador', 'morador'],
   operador: [],
+  morador: [],
   outro: [],
 };
 
@@ -141,7 +166,8 @@ export interface Capacidades {
 
 export function capacidades(papel: Papel): Capacidades {
   const global = isGlobal(papel);
-  const dono = global || papel === 'proprietario';
+  // Administrador da conta tem os poderes do proprietário, nas plantas alocadas (ADR 0008).
+  const dono = global || isGestorConta(papel);
   const operador = papel === 'operador';
   return {
     global,
@@ -149,7 +175,7 @@ export function capacidades(papel: Papel): Capacidades {
     verUnifilar: dono,
     verComunicacao: dono,
     contadorFalhas: global,
-    verNomeProprietario: papel !== 'proprietario',
+    verNomeProprietario: !isGestorConta(papel),
     comandar: dono || operador,
     configTecnica: global,
     configOperacional: dono || operador,

@@ -6,6 +6,8 @@ import { PermissionScopeService } from '../auth/permission-scope.service';
 import { capacidades, papelCanonico } from '../auth/papeis';
 import { hojeSP, validadeDe } from '../../../modules/carregador-eletrico/carregador.util';
 import { AuditoriaAcessosService } from './auditoria-acessos.service';
+import { ContasRepo } from './contas.repo';
+import { mesclarPorAlcance } from './vinculos-operador.util';
 import { Requisitante, UsuariosService } from './usuarios.service';
 import {
   comInversoresDaGeracao,
@@ -55,6 +57,7 @@ export class VinculosOperadorService {
     private readonly usuarios: UsuariosService,
     private readonly scope: PermissionScopeService,
     private readonly auditoria: AuditoriaAcessosService,
+    private readonly contas: ContasRepo,
   ) {}
 
   // ==========================================================================
@@ -63,7 +66,7 @@ export class VinculosOperadorService {
 
   async listar(operadorId: string, req: Requisitante) {
     const operador = await this.carregarOperador(operadorId, req);
-    const soMeu = papelCanonico(req.role) === 'proprietario' ? req.id!.trim() : null;
+    const soMeu = (await this.gestor(req))?.titularId ?? null;
     const vinculos = await this.prisma.$queryRaw<LinhaVinculo[]>`
       SELECT TRIM(v.id) AS id, TRIM(v.proprietario_id) AS proprietario_id, p.nome AS proprietario_nome,
              v.validade, v.created_at, v.updated_at
@@ -114,7 +117,9 @@ export class VinculosOperadorService {
    */
   async arvore(operadorId: string, proprietarioIdPedido: string | undefined, req: Requisitante) {
     const operador = await this.carregarOperador(operadorId, req);
-    const proprietarioId = this.proprietarioDoVinculo(proprietarioIdPedido, req);
+    const proprietarioId = await this.proprietarioDoVinculo(proprietarioIdPedido, req);
+    // Administrador da conta vê só as plantas alocadas a ele (ADR 0008).
+    const soPlantas = (await this.gestor(req))?.plantas ?? null;
     const prop = await this.prisma.usuarios.findFirst({
       where: { id: proprietarioId, deleted_at: null },
       select: { id: true, nome: true },
@@ -138,6 +143,7 @@ export class VinculosOperadorService {
       JOIN plantas p ON p.id = COALESCE(e.planta_id, u.planta_id) AND p.deleted_at IS NULL
       LEFT JOIN tipos_equipamentos t ON t.id = e.tipo_equipamento_id
       WHERE p.proprietario_id = ${proprietarioId}::bpchar
+        AND (${soPlantas}::text[] IS NULL OR TRIM(p.id) = ANY(${soPlantas}::text[]))
         AND e.deleted_at IS NULL AND e.equipamento_pai_id IS NULL
         AND (t.codigo IS NULL OR NOT (t.codigo = ANY(${[...TIPOS_FORA_DA_ARVORE]}::text[])))
       ORDER BY p.nome, u.nome NULLS LAST, t.codigo NULLS LAST, e.nome`;
@@ -185,8 +191,9 @@ export class VinculosOperadorService {
   async arvoreCompleta(operadorId: string, req: Requisitante) {
     const operador = await this.carregarOperador(operadorId, req);
     let donos: string[];
-    if (papelCanonico(req.role) === 'proprietario') {
-      donos = [req.id!.trim()];
+    const g = await this.gestor(req);
+    if (g) {
+      donos = [g.titularId];
     } else {
       const linhas = await this.prisma.$queryRaw<Array<{ id: string }>>`
         SELECT DISTINCT TRIM(p.proprietario_id) AS id
@@ -216,7 +223,10 @@ export class VinculosOperadorService {
 
   async salvar(operadorId: string, dto: SalvarVinculoDto, req: Requisitante, dispositivo?: string | null) {
     const operador = await this.carregarOperador(operadorId, req, true);
-    const proprietarioId = this.proprietarioDoVinculo(dto.proprietarioId, req);
+    const proprietarioId = await this.proprietarioDoVinculo(dto.proprietarioId, req);
+    // Administrador da conta só mexe nas plantas alocadas a ele; o resto do
+    // vínculo (outras plantas do titular) fica como está (ADR 0008).
+    const soPlantas = (await this.gestor(req))?.plantas ?? null;
 
     const validade = validadeDe(dto.validade);
     if (validade === undefined) throw new BadRequestException('Validade inválida (use AAAA-MM-DD)');
@@ -235,6 +245,14 @@ export class VinculosOperadorService {
       LEFT JOIN tipos_equipamentos t ON t.id = e.tipo_equipamento_id
       WHERE p.proprietario_id = ${proprietarioId}::bpchar AND e.deleted_at IS NULL`;
     const porId = new Map(doDono.map((e) => [e.id, e]));
+    const atual = await this.estadoAtual(operador.id, proprietarioId);
+    if (soPlantas) {
+      const m = mesclarPorAlcance(soPlantas, doDono, atual?.estado ?? null, pedidos, unidadesPedidas);
+      if (m.negados.length) throw new ForbiddenException('Equipamento fora das plantas em que você é administrador');
+      pedidos.clear();
+      m.equipamentos.forEach((v, k) => pedidos.set(k, v));
+      unidadesPedidas.splice(0, unidadesPedidas.length, ...m.unidadesGeracao);
+    }
     const fora = [...pedidos.keys()].filter((id) => !porId.has(id));
     if (fora.length) throw new ForbiddenException('Equipamento fora das plantas deste proprietário');
 
@@ -256,11 +274,10 @@ export class VinculosOperadorService {
       inversoresPorUnidade,
     );
     const novo: EstadoVinculo = { validade, equipamentos: itens, unidadesGeracao: unidadesPedidas };
-    const atual = await this.estadoAtual(operador.id, proprietarioId);
     const diff = diffVinculo(atual?.estado ?? null, novo);
 
     if (itens.length === 0) {
-      if (atual) await this.remover(operador.id, proprietarioId, req, dispositivo);
+      if (atual) await this.remover(operador.id, proprietarioId, req, dispositivo, true);
       return this.listar(operador.id, req);
     }
     if (atual && !diff.mudou) return this.listar(operador.id, req);
@@ -295,6 +312,9 @@ export class VinculosOperadorService {
     const plantas = [...new Set(itens.map((i) => porId.get(i.equipamentoId)?.planta_id).filter(Boolean))] as string[];
     const unidades = [...new Set(itens.map((i) => porId.get(i.equipamentoId)?.unidade_id).filter(Boolean))] as string[];
     const nomeProp = (await this.prisma.usuarios.findFirst({ where: { id: proprietarioId }, select: { nome: true } }))?.nome;
+    // Operador com acesso na conta é membro dela (ADR 0008).
+    const contaId = await this.contaDoTitular(proprietarioId);
+    if (contaId) await this.contas.incluirMembro(contaId, operador, 'operador', req, plantas);
     await this.auditoria.registrar({
       autorId: autor,
       autorNome: req.nome ?? null,
@@ -304,7 +324,7 @@ export class VinculosOperadorService {
       mensagem: `${atual ? 'Acesso alterado' : 'Acesso criado'}: ${operador.nome} × ${nomeProp ?? proprietarioId} — `
         + `${resumoVinculo(itens.map((i) => porId.get(i.equipamentoId)?.codigo ?? ''), unidadesPedidas.length)}`
         + (diff.entram.length || diff.saem.length ? ` (+${diff.entram.length} / −${diff.saem.length})` : ''),
-      detalhes: { proprietario_id: proprietarioId, proprietario_nome: nomeProp ?? null, ...diff },
+      detalhes: { proprietario_id: proprietarioId, proprietario_nome: nomeProp ?? null, conta_id: contaId, ...diff },
       plantaIds: plantas,
       unidadeIds: unidades,
       dispositivo: dispositivo ?? null,
@@ -316,16 +336,28 @@ export class VinculosOperadorService {
   }
 
   /** Remove o vínculo deste proprietário; os outros continuam (PER-18). */
-  async remover(operadorId: string, proprietarioIdPedido: string | undefined, req: Requisitante, dispositivo?: string | null) {
+  async remover(
+    operadorId: string, proprietarioIdPedido: string | undefined, req: Requisitante,
+    dispositivo?: string | null, total = false,
+  ) {
     const operador = await this.carregarOperador(operadorId, req, true);
-    const proprietarioId = this.proprietarioDoVinculo(proprietarioIdPedido, req);
+    const proprietarioId = await this.proprietarioDoVinculo(proprietarioIdPedido, req);
     const atual = await this.estadoAtual(operador.id, proprietarioId);
     if (!atual) throw new NotFoundException('Vínculo não encontrado');
+    // Administrador da conta retira só o que é das plantas dele (ADR 0008).
+    if (!total && (await this.gestor(req))?.papel === 'admin') {
+      return this.salvar(operador.id, {
+        proprietarioId, validade: atual.estado.validade, equipamentos: [], unidadesGeracao: [],
+      }, req, dispositivo);
+    }
     await this.prisma.$executeRaw`
       UPDATE operador_vinculos SET removido_em = now(), removido_por = ${req.id?.trim() ?? null}, updated_at = now()
       WHERE id = ${atual.id}::bpchar`;
     this.scope.invalidarAcesso(operador.id);
     const nomeProp = (await this.prisma.usuarios.findFirst({ where: { id: proprietarioId }, select: { nome: true } }))?.nome;
+    // Sem acesso nenhum na conta, deixa de ser membro dela (ADR 0008).
+    const contaRem = await this.contaDoTitular(proprietarioId);
+    if (contaRem) await this.contas.removerMembro(contaRem, operador, req);
     await this.auditoria.registrar({
       autorId: req.id ?? null,
       autorNome: req.nome ?? null,
@@ -333,7 +365,7 @@ export class VinculosOperadorService {
       alvoNome: operador.nome,
       acao: 'vinculo_removido',
       mensagem: `Acesso removido: ${operador.nome} × ${nomeProp ?? proprietarioId} (${atual.estado.equipamentos.length} equipamentos)`,
-      detalhes: { proprietario_id: proprietarioId, proprietario_nome: nomeProp ?? null, antes: atual.estado },
+      detalhes: { proprietario_id: proprietarioId, proprietario_nome: nomeProp ?? null, conta_id: contaRem, antes: atual.estado },
       dispositivo: dispositivo ?? null,
       objetoTipo: 'vinculo',
       objetoId: atual.id,
@@ -352,7 +384,8 @@ export class VinculosOperadorService {
       WHERE id = ${plantaId.trim()}::bpchar AND deleted_at IS NULL`;
     if (!p) throw new NotFoundException('Planta nao encontrada');
     if (!p.proprietario_id) throw new BadRequestException('Planta sem proprietário');
-    if (papelCanonico(req.role) === 'proprietario' && p.proprietario_id !== req.id?.trim()) {
+    const g = await this.gestor(req);
+    if (g && !g.plantas.includes(p.id)) {
       throw new ForbiddenException('Voce so pode gerenciar operadores das suas proprias plantas');
     }
     const daPlanta = (await this.prisma.$queryRaw<Array<{ id: string }>>`
@@ -398,7 +431,7 @@ export class VinculosOperadorService {
       if (l.codigo === 'INVERSOR') g.usinas.add(l.unidade_id);
       porDono.set(l.proprietario_id, g);
     }
-    const proprietario = papelCanonico(req.role) === 'proprietario' ? req.id!.trim() : null;
+    const proprietario = (await this.gestor(req))?.titularId ?? null;
     const atuais = (await this.listar(operadorId, req).catch(() => null))?.vinculos ?? [];
     const donos = proprietario ? [proprietario] : [...new Set([...porDono.keys(), ...atuais.map((v) => v.proprietario.id)])];
     for (const dono of donos) {
@@ -501,19 +534,40 @@ export class VinculosOperadorService {
     if (papel !== 'operador') throw new BadRequestException('Acesso por equipamento é só para Operador');
     // Proprietário lê o acesso de operador ligado a ele; grava em qualquer
     // operador, mas só com equipamentos dele (o vínculo dele).
-    if (!gravando && papelCanonico(req.role) === 'proprietario'
-        && !(await this.usuarios.operadorLigadoAo(u.id, req.id!))) {
+    const g = gravando ? null : await this.gestor(req);
+    if (g && !(await this.usuarios.operadorLigadoAo(u.id, g.titularId))
+        && !(await this.usuarios.membroDaConta(u.id, g.contaId))) {
       throw new ForbiddenException('Usuário fora do escopo');
     }
     return { id: u.id.trim(), nome: u.nome, email: u.email, telefone: u.telefone, status: u.status };
   }
 
-  /** Proprietário do vínculo: o próprio, para Proprietário; o informado, para analistas/Admin. */
-  private proprietarioDoVinculo(pedido: string | undefined, req: Requisitante): string {
-    if (papelCanonico(req.role) === 'proprietario') {
-      if (pedido && pedido.trim() !== req.id?.trim()) throw new ForbiddenException('Você só edita o seu vínculo');
-      return req.id!.trim();
+  /**
+   * Conta que o requisitante administra (titular ou Administrador da conta, ADR 0008).
+   * null = equipe Aupus (escolhe o proprietário) ou papel sem conta.
+   */
+  private async gestor(req: Requisitante) {
+    return this.scope.getConta({ id: req.id, role: req.role ?? null });
+  }
+
+  /** Conta do titular, para a trilha (busca por conta). */
+  private async contaDoTitular(titularId: string): Promise<string | null> {
+    const r = await this.prisma.$queryRaw<Array<{ id: string }>>`
+      SELECT TRIM(id) AS id FROM contas WHERE titular_id = ${titularId}::bpchar AND removido_em IS NULL LIMIT 1`.catch(() => []);
+    return r[0]?.id ?? null;
+  }
+
+  /**
+   * Proprietário do vínculo: o titular da conta, para Proprietário e Administrador
+   * da conta; o informado, para analistas/Admin.
+   */
+  private async proprietarioDoVinculo(pedido: string | undefined, req: Requisitante): Promise<string> {
+    const g = await this.gestor(req);
+    if (g) {
+      if (pedido && pedido.trim() !== g.titularId) throw new ForbiddenException('Você só edita o vínculo da sua conta');
+      return g.titularId;
     }
+    if (papelCanonico(req.role) === 'admin_conta') throw new ForbiddenException('Administrador sem conta');
     const id = pedido?.trim();
     if (!id) throw new BadRequestException('Informe o proprietário do vínculo');
     return id;
