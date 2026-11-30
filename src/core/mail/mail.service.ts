@@ -4,6 +4,7 @@ import * as nodemailer from 'nodemailer';
 import { getWelcomeEmailHtml } from './templates/welcome.template';
 import { getPasswordResetEmailHtml } from './templates/password-reset.template';
 import { getConviteOperadorEmailHtml } from './templates/convite-operador.template';
+import { getLinkSenhaEmailHtml } from './templates/link-senha.template';
 
 @Injectable()
 export class MailService implements OnModuleInit {
@@ -168,6 +169,37 @@ export class MailService implements OnModuleInit {
     } catch (error) {
       this.logger.error(`Failed to send invite email to ${to}: ${error.message}`);
       return false;
+    }
+  }
+
+  /**
+   * Link para criar a senha (NEXON-151). Devolve se saiu, para a tela avisar
+   * quem mandou e o audit log gravar a falha. Nunca lança.
+   */
+  async sendLinkSenhaEmail(
+    to: string,
+    nome: string,
+    link: string,
+    expiraEmDias: number,
+    enviadoPor: string | null,
+  ): Promise<{ enviado: boolean; erro?: string }> {
+    if (!this.transporter) {
+      this.logger.warn(`SMTP not configured. Skipping password link email to ${to}`);
+      return { enviado: false, erro: 'SMTP não configurado' };
+    }
+    try {
+      const html = getLinkSenhaEmailHtml(nome, link, this.frontendUrl, expiraEmDias, enviadoPor);
+      await this.transporter.sendMail({
+        from: this.fromAddress,
+        to,
+        subject: 'Aupus NexON - Crie sua senha de acesso',
+        html,
+      });
+      this.logger.log(`Password link email sent to ${to}`);
+      return { enviado: true };
+    } catch (error) {
+      this.logger.error(`Failed to send password link email to ${to}: ${error.message}`);
+      return { enviado: false, erro: String(error?.message ?? error).slice(0, 300) };
     }
   }
 

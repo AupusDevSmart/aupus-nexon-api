@@ -29,6 +29,8 @@ export type AcaoAuditoria =
   | 'usuario_criado'
   | 'usuario_alterado'
   | 'senha_reenviada'
+  // NEXON-151: link para o usuário criar a própria senha (convite renovado)
+  | 'link_senha_enviado'
   | 'usuario_desativado'
   | 'usuario_reativado'
   | 'usuario_excluido'
