@@ -166,9 +166,11 @@ export class UsuariosService {
       const daConta = await this.membroDaConta(alvoId, gestor?.contaId);
       if (autor === 'admin_conta') {
         // Administrador da conta: só quem ele criou ou quem atua nas plantas dele.
-        ligado = criadoPorMim || (daConta && (await this.atuaNasPlantas(alvoId, titular, gestor?.plantas ?? [])));
+        ligado = (donoOperador ? await this.operadorLigadoAo(alvoId, requester.id) : criadoPorMim)
+          || (daConta && (await this.atuaNasPlantas(alvoId, titular, gestor?.plantas ?? [])));
       } else {
-        ligado = daConta || criadoPorMim || (donoOperador ? await this.operadorLigadoAo(alvoId, titular) : false);
+        // Operador: vínculo na conta ou criado por ele e sem outro dono (regra do ADR 0002).
+        ligado = daConta || (donoOperador ? await this.operadorLigadoAo(alvoId, titular) : criadoPorMim);
       }
       // Quem também é de outra conta (operador ou morador que atende dois clientes)
       // só tem o cadastro (nome, e-mail, senha) alterado pela equipe Aupus.
@@ -176,7 +178,8 @@ export class UsuariosService {
       const outrasContas = this.contas
         ? (await this.contas.contasDoMembro(alvoId)).filter((c) => c.conta_id !== gestor?.contaId).length
         : 0;
-      outroDono = (vinc?.outros ?? 0) > 0 || outrasContas > 0;
+      // Sem a tabela de vínculos não dá para saber: fecha (só a Aupus altera).
+      outroDono = (donoOperador && !vinc) || (vinc?.outros ?? 0) > 0 || outrasContas > 0;
     }
     const motivo = avaliarGestao({
       autor, autorRole: requester.role, acao, proprio, alvo: alvo.papel, alvoRole: alvo.role,
