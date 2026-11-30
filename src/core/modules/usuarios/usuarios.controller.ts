@@ -301,6 +301,18 @@ export class UsuariosController {
     return this.usuariosService.reenviarSenhaPorEmail(id, currentUser ?? {});
   }
 
+  @Post(':id/link-senha')
+  @Permissions('usuarios.manage', 'usuarios.create_operador')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Envia por e-mail o link para o usuário criar a senha (7 dias); devolve o link (NEXON-151)' })
+  @ApiParam({ name: 'id', description: 'ID do usuário' })
+  @ApiResponse({ status: 200, description: 'Link gerado; `enviado` diz se o e-mail saiu' })
+  @ApiResponse({ status: 400, description: 'Sem e-mail ou usuário desativado' })
+  @ApiResponse({ status: 403, description: 'Usuário fora de quem você gere' })
+  enviarLinkSenha(@Param('id') id: string, @CurrentUser() currentUser?: any) {
+    return this.usuariosService.enviarLinkCriarSenha(id, currentUser ?? {});
+  }
+
   @Post(':id/upload-avatar')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Upload de foto de perfil do usuário' })

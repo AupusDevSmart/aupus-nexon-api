@@ -38,7 +38,12 @@ import { AuditoriaAcessosService } from './auditoria-acessos.service';
 import { PermissionScopeService } from '../auth/permission-scope.service';
 import { ContasRepo, PapelNaConta } from './contas.repo';
 import { gerarSenhaTemporaria } from './senha-temporaria';
+import * as crypto from 'crypto';
+import { novoId26 } from '../../common/cliente-info';
 import { AcaoGestao, avaliarGestao, mensagemPapel, permissoesAlemDoAutor } from './regras-gestao-usuario';
+
+/** Validade do link para criar senha (NEXON-151), igual ao convite do operador. */
+const VALIDADE_LINK_SENHA_DIAS = 7;
 
 /** Quem pede (payload do JWT em req.user). */
 export interface Requisitante {
@@ -1048,6 +1053,123 @@ export class UsuariosService {
       { campo: 'senha', email_destino: email, enviado: true, sessoes_revogadas: true, papel: usuario.role ?? null });
 
     return { message: `Nova senha enviada para ${email}`, email };
+  }
+
+  /**
+   * NEXON-151: manda (de novo) o link para o usuário criar a própria senha.
+   * Usa o convite (`usuario_convites`, validade em dias) que o /redefinir-senha
+   * já aceita: o link novo cancela os anteriores, a senha atual continua valendo
+   * até o usuário criar a nova, e aceitar ativa quem ainda não tinha entrado.
+   * Usuário desativado de propósito (sem convite pendente) não recebe: reative antes.
+   * O link volta na resposta para quem gere poder mandar por WhatsApp também.
+   */
+  async enviarLinkCriarSenha(id: string, requester?: Requisitante) {
+    const usuario = await this.prisma.usuarios.findFirst({ where: { id: id.trim(), deleted_at: null } });
+    if (!usuario) throw new NotFoundException('Usuário não encontrado');
+    const alvoId = usuario.id.trim();
+
+    const papel = (await this.assertPodeGerir(requester, alvoId, 'senha'))?.papel ?? null;
+
+    const email = (usuario.email ?? '').trim();
+    if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      throw new BadRequestException('Usuário sem e-mail válido cadastrado');
+    }
+    const ativo = usuario.status === 'Ativo' && usuario.is_active !== false;
+    if (!ativo && !(await this.temConviteNaoAceito(alvoId))) {
+      throw new BadRequestException('Usuário inativo: reative o acesso antes de mandar o link');
+    }
+
+    const token = crypto.randomBytes(32).toString('hex');
+    const hash = await bcrypt.hash(token, 10);
+    const conviteId = novoId26();
+    const expira = new Date(Date.now() + VALIDADE_LINK_SENHA_DIAS * 24 * 60 * 60 * 1000);
+    await this.prisma.$transaction([
+      this.prisma.$executeRaw`
+        UPDATE usuario_convites SET cancelado_em = now(), updated_at = now()
+        WHERE TRIM(usuario_id) = ${alvoId} AND aceito_em IS NULL AND cancelado_em IS NULL`,
+      this.prisma.$executeRaw`
+        INSERT INTO usuario_convites
+          (id, usuario_id, criado_por, token_hash, canais, validade_dias, enviado_em, expira_em, created_at, updated_at)
+        VALUES
+          (${conviteId}, ${alvoId}, ${requester?.id?.trim() ?? null}, ${hash}, ${['email']}::text[],
+           ${VALIDADE_LINK_SENHA_DIAS}, now(), ${expira}, now(), now())`,
+    ]);
+
+    const link = this.mailService.linkRedefinirSenha(token, email);
+    const envio = await this.mailService.sendLinkSenhaEmail(
+      email, usuario.nome, link, VALIDADE_LINK_SENHA_DIAS, requester?.nome ?? null,
+    );
+
+    const { contaIds, plantaIds } = await this.contaEPlantasDoUsuario(alvoId);
+    await this.auditoria?.registrar({
+      autorId: requester?.id ?? null,
+      autorNome: requester?.nome ?? null,
+      alvoUsuarioId: alvoId,
+      alvoNome: usuario.nome,
+      acao: 'link_senha_enviado',
+      mensagem: envio.enviado
+        ? `Link para criar senha de ${usuario.nome} enviado para ${email}`
+        : `Link para criar senha de ${usuario.nome} gerado, mas o e-mail para ${email} falhou`,
+      detalhes: {
+        email_destino: email,
+        enviado: envio.enviado,
+        erro: envio.erro ?? null,
+        convite_id: conviteId,
+        expira_em: expira.toISOString(),
+        papel,
+        role: usuario.role ?? null,
+        status_antes: usuario.status ?? null,
+        conta_ids: contaIds,
+      },
+      plantaIds,
+      objetoTipo: 'usuario',
+      objetoId: alvoId,
+      resultado: envio.enviado ? 'ok' : 'erro',
+    });
+
+    return {
+      message: envio.enviado
+        ? `Link para criar senha enviado para ${email}`
+        : `Não foi possível enviar o e-mail para ${email}. Copie o link e mande por outro meio.`,
+      email,
+      enviado: envio.enviado,
+      link,
+      expira_em: expira,
+    };
+  }
+
+  /** Convite do usuário ainda não aceito (vencido ou não): é quem nunca entrou. */
+  private async temConviteNaoAceito(usuarioId: string): Promise<boolean> {
+    try {
+      const [r] = await this.prisma.$queryRaw<Array<{ ok: boolean }>>`
+        SELECT EXISTS (
+          SELECT 1 FROM usuario_convites WHERE TRIM(usuario_id) = ${usuarioId} AND aceito_em IS NULL
+        ) AS ok`;
+      return !!r?.ok;
+    } catch {
+      return false;
+    }
+  }
+
+  /** Contas e plantas do usuário, para o audit log achar o evento por conta ou planta. */
+  private async contaEPlantasDoUsuario(usuarioId: string): Promise<{ contaIds: string[]; plantaIds: string[] }> {
+    const contas = (await this.contas?.contasDoMembro(usuarioId).catch(() => [])) ?? [];
+    const plantas = new Set<string>();
+    try {
+      const rows = await this.prisma.$queryRaw<Array<{ id: string }>>`
+        SELECT TRIM(id) AS id FROM plantas WHERE TRIM(proprietario_id) = ${usuarioId} AND deleted_at IS NULL
+        UNION
+        SELECT TRIM(planta_id) AS id FROM planta_operadores WHERE TRIM(usuario_id) = ${usuarioId}`;
+      rows.forEach((r) => r.id && plantas.add(r.id));
+    } catch (e) {
+      this.logger.warn(`[link-senha] plantas do usuário não lidas: ${(e as Error).message}`);
+    }
+    for (const c of contas) {
+      if (c.papel !== 'admin') continue;
+      const ids = (await this.contas?.plantasDoAdmin(c.conta_id, usuarioId).catch(() => [])) ?? [];
+      ids.forEach((p) => plantas.add(p));
+    }
+    return { contaIds: contas.map((c) => c.conta_id), plantaIds: [...plantas] };
   }
 
   // ==========================================================================
