@@ -1,4 +1,5 @@
 import {
+  doMorador,
   dataBR,
   hojeSP,
   moradorVeValoresDa,
@@ -73,5 +74,23 @@ describe('carregador.util', () => {
   it('datas em São Paulo', () => {
     expect(hojeSP(new Date('2026-10-16T02:00:00Z'))).toBe('2026-10-15');
     expect(somarDias('2026-12-31', 1)).toBe('2027-01-01');
+  });
+});
+
+describe('doMorador (NEXON-153)', () => {
+  const rows = [
+    { id: 'c1', planta_id: 'P1', unidade_id: 'U1' },
+    { id: 'c2', planta_id: 'P1 ', unidade_id: 'U2' },
+    { id: 'c3', planta_id: 'P2', unidade_id: 'U3' },
+  ];
+  it('só os carregadores da planta do morador', () => {
+    expect(doMorador(rows, { planta_id: 'P1' }).map((r) => r.id)).toEqual(['c1', 'c2']);
+  });
+  it('com instalação no cadastro, só os dela', () => {
+    expect(doMorador(rows, { planta_id: 'P1', unidade_id: 'U2' }).map((r) => r.id)).toEqual(['c2']);
+  });
+  it('sem cadastro ou sem planta, nenhum', () => {
+    expect(doMorador(rows, null)).toEqual([]);
+    expect(doMorador(rows, { planta_id: ' ' })).toEqual([]);
   });
 });

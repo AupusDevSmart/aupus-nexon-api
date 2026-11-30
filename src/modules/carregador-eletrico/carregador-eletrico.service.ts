@@ -8,6 +8,7 @@ import {
   moradorVeValoresDa,
   papelCarregador,
   PapelCarregador,
+  doMorador,
   podeExportarRecargas,
   podeGerirMoradores,
   situacaoValidade,
@@ -127,7 +128,7 @@ export class CarregadorEletricoService {
     const uid = (user as any)?.id ? String((user as any).id).trim() : null;
     if (!uid) return null;
     const r = await this.prisma.$queryRaw<any[]>`
-      SELECT m.id, m.nome, m.apartamento, m.planta_id, to_char(m.validade,'YYYY-MM-DD') AS validade, m.ativo
+      SELECT m.id, m.nome, m.apartamento, m.planta_id, m.unidade_id, to_char(m.validade,'YYYY-MM-DD') AS validade, m.ativo
       FROM moradores m
       LEFT JOIN usuarios u ON TRIM(u.id) = ${uid}
       WHERE m.deleted_at IS NULL
@@ -267,7 +268,9 @@ export class CarregadorEletricoService {
 
   // ===== Carregadores (equipamentos do tipo carregador) =====
   async listarCarregadores(user?: ScopedUser): Promise<any[]> {
-    const plantas = await this.plantasDoUsuario(user);
+    // Morador (NEXON-153): o vínculo é o cadastro de morador, não o escopo do NexON (vazio para ele).
+    const perfil = user ? await this.papel(user) : null;
+    const plantas = perfil?.papel === 'morador' ? null : await this.plantasDoUsuario(user);
     const rows = await this.prisma.$queryRaw<any[]>`
       SELECT TRIM(e.id) AS id, TRIM(e.nome) AS nome, TRIM(e.unidade_id) AS unidade_id,
              TRIM(u.planta_id) AS planta_id, TRIM(u.nome) AS unidade_nome,
@@ -279,15 +282,25 @@ export class CarregadorEletricoService {
       WHERE e.deleted_at IS NULL
         AND (e.tipo_equipamento ILIKE '%carregador%' OR te.codigo ILIKE '%CARREGADOR%' OR te.nome ILIKE '%carregador%')
       ORDER BY e.nome`;
+    if (perfil?.papel === 'morador') {
+      return this.ocultarValores(doMorador(rows, perfil.morador), user, perfil);
+    }
     let vis = plantas ? rows.filter((r) => !!r.planta_id && plantas.includes(String(r.planta_id).trim())) : rows;
     // Operador: só os carregadores liberados a ele.
     const eqs = await this.scope.getEquipamentosScope(user);
     if (eqs) vis = vis.filter((r) => eqs.includes(String(r.id).trim()));
-    return this.ocultarValores(vis, user, user ? await this.papel(user) : null);
+    return this.ocultarValores(vis, user, perfil);
   }
 
   // ===== Moradores =====
   async listarMoradores(user?: ScopedUser, plantaId?: string): Promise<any[]> {
+    // Morador (NEXON-153): só o próprio cadastro (os apps acham o morador_id por aqui).
+    const perfil = user ? await this.papel(user) : null;
+    if (perfil?.papel === 'morador') {
+      const m = perfil.morador;
+      if (!m || (plantaId && String(m.planta_id ?? '').trim() !== plantaId.trim())) return [];
+      return [{ ...m, id: String(m.id).trim(), planta_id: String(m.planta_id ?? '').trim() || null }];
+    }
     const plantas = await this.plantasDoUsuario(user);
     const rows = await this.prisma.$queryRaw<any[]>`
       SELECT id, nome, apartamento, tag_uid, planta_id, unidade_id, ativo, email,
