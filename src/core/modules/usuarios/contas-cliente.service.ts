@@ -8,6 +8,7 @@ import { ContaLinha, ContasRepo, PapelNaConta, tabelaContasAusente } from './con
 import { Requisitante, UsuariosService } from './usuarios.service';
 import { VinculosOperadorService } from './vinculos-operador.service';
 import { AuditoriaAcessosService } from './auditoria-acessos.service';
+import { erroCpfCnpj, erroTelefone, normalizarTelefoneBr, somenteDigitos } from '../../common/documentos';
 
 /** Papel do usuário novo, como a tela pede. */
 export type PapelNovoMembro = 'admin' | 'operador' | 'morador';
@@ -182,6 +183,11 @@ export class ContasClienteService {
     const { conta, papelReq } = await this.acesso(contaId, req);
     if (papelReq === 'admin_conta') throw new ForbiddenException('Só o super usuário da conta ou a equipe Aupus alteram a conta');
     if (dados.nome !== undefined && !dados.nome.trim()) throw new BadRequestException('Nome da conta obrigatório');
+    if (dados.documento !== undefined && dados.documento !== null) {
+      const erro = erroCpfCnpj(dados.documento);
+      if (erro) throw new BadRequestException(erro);
+      dados = { ...dados, documento: somenteDigitos(dados.documento) || null };
+    }
     await this.repo.atualizar(conta, dados, req);
     return this.detalhe(contaId, req);
   }
@@ -195,6 +201,9 @@ export class ContasClienteService {
     const email = dto.email?.trim().toLowerCase();
     if (!nome) throw new BadRequestException('Nome obrigatório');
     if (!email || !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) throw new BadRequestException('E-mail inválido');
+    const erroTel = erroTelefone(dto.telefone);
+    if (erroTel) throw new BadRequestException(erroTel);
+    dto = { ...dto, telefone: normalizarTelefoneBr(dto.telefone) || null };
 
     const plantasConta = await this.repo.plantasDoTitular(conta.titular_id);
     const alcance = (plantasPermitidas ?? plantasConta).filter((p) => plantasConta.includes(p));

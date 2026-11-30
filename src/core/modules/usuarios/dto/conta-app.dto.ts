@@ -1,5 +1,6 @@
 import { ApiPropertyOptional, ApiProperty } from '@nestjs/swagger';
 import { Type } from 'class-transformer';
+import { TelefoneBr } from '@/core/common/documentos';
 import {
   ArrayMaxSize,
   ArrayMinSize,
@@ -31,11 +32,9 @@ export class AtualizarMeDto {
   @MaxLength(255)
   nome?: string;
 
-  @ApiPropertyOptional({ description: 'Telefone/WhatsApp (até 20 caracteres)' })
-  @IsOptional()
-  @IsString()
-  @MaxLength(20)
-  telefone?: string;
+  @ApiPropertyOptional({ description: 'Telefone/WhatsApp com DDD (guardado só com dígitos)' })
+  @TelefoneBr()
+  telefone?: string | null;
 
   @ApiPropertyOptional()
   @IsOptional()
@@ -149,11 +148,9 @@ export class CriarConviteDto extends AcessoOperadorDto {
   @MaxLength(255)
   email: string;
 
-  @ApiPropertyOptional()
-  @IsOptional()
-  @IsString()
-  @MaxLength(20)
-  telefone?: string;
+  @ApiPropertyOptional({ description: 'Telefone/WhatsApp com DDD (guardado só com dígitos)' })
+  @TelefoneBr()
+  telefone?: string | null;
 
   @ApiPropertyOptional({ enum: ['email', 'whatsapp'], isArray: true })
   @IsOptional()

@@ -10,6 +10,7 @@ import {
 import { Type } from 'class-transformer';
 import { ApiProperty } from '@nestjs/swagger';
 import { VazioEhNulo } from '@/core/common/vazio-eh-nulo';
+import { DigitosCpfCnpj } from '@/core/common/documentos';
 
 // Nov/2026: so o nome e obrigatorio. Muitas plantas sao cadastradas sem CNPJ,
 // CEP ou endereco (o dado nao existe ainda); a obrigatoriedade volta campo a
@@ -108,6 +109,7 @@ export class CreatePlantaDto {
   @Matches(/^(\d{2}\.\d{3}\.\d{3}\/\d{4}-\d{2}|\d{3}\.\d{3}\.\d{3}-\d{2}|\d{11}|\d{14})$/, {
     message: 'Informe um CNPJ (14 dígitos) ou CPF (11 dígitos) válido'
   })
+  @DigitosCpfCnpj()
   cnpj?: string | null;
 
   @ApiProperty({ 

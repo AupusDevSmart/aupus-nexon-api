@@ -88,7 +88,9 @@ export type AcaoAuditoria =
   // conexão OCPP (vínculo, chave, parâmetro do equipamento)
   | 'carregador_comando'
   | 'carregador_config'
-  | 'carregador_ocpp';
+  | 'carregador_ocpp'
+  // NEXON-150: número de WhatsApp que recebe o boletim FV (cadastro, alteração, remoção)
+  | 'fv_destinatario';
 
 export interface RegistroAcesso {
   autorId: string | null;

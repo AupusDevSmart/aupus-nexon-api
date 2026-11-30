@@ -10,6 +10,7 @@ import {
 import { Type } from 'class-transformer';
 import { ApiPropertyOptional } from '@nestjs/swagger';
 import { VazioEhNulo } from '@/core/common/vazio-eh-nulo';
+import { DigitosCpfCnpj } from '@/core/common/documentos';
 
 // Campo vazio ou null apaga o valor gravado (`VazioEhNulo`); campo ausente
 // mantem. So o nome nao pode ser apagado.
@@ -100,6 +101,7 @@ export class UpdatePlantaDto {
   @Matches(/^(\d{2}\.\d{3}\.\d{3}\/\d{4}-\d{2}|\d{3}\.\d{3}\.\d{3}-\d{2}|\d{11}|\d{14})$/, {
     message: 'Informe um CNPJ (14 dígitos) ou CPF (11 dígitos) válido'
   })
+  @DigitosCpfCnpj()
   cnpj?: string | null;
 
   @ApiPropertyOptional({ 
