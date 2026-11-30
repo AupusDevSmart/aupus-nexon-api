@@ -12,6 +12,7 @@ import {
 } from 'class-validator';
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { Type } from 'class-transformer';
+import { CpfCnpj, TelefoneBr } from '@/core/common/documentos';
 
 export enum UsuarioStatus {
   ATIVO = 'Ativo',
@@ -75,10 +76,8 @@ export class CreateUsuarioDto {
     description: 'Telefone do usuário',
     example: '(11) 99999-9999'
   })
-  @IsOptional()
-  @IsString()
-  @Length(10, 20)
-  telefone?: string;
+  @TelefoneBr()
+  telefone?: string | null;
 
   @ApiPropertyOptional({ 
     description: 'Instagram do usuário',
@@ -101,10 +100,8 @@ export class CreateUsuarioDto {
     description: 'CPF ou CNPJ do usuário',
     example: '123.456.789-10'
   })
-  @IsOptional()
-  @IsString()
-  @Length(11, 18)
-  cpfCnpj?: string;
+  @CpfCnpj()
+  cpfCnpj?: string | null;
 
   @ApiPropertyOptional({ 
     description: 'Cidade do usuário',

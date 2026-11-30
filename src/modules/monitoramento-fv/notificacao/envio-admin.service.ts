@@ -1,7 +1,9 @@
-import { ForbiddenException, Injectable, BadRequestException } from '@nestjs/common';
+import { ForbiddenException, Injectable, BadRequestException, Optional } from '@nestjs/common';
+import { AuditoriaAcessosService } from '@/core/modules/usuarios/auditoria-acessos.service';
 import { randomBytes } from 'crypto';
 import { PrismaService, ScopedUser } from '@/core';
 import { papelCanonico } from '@/core/modules/auth/papeis';
+import { erroTelefone, normalizarTelefoneBr } from '@/core/common/documentos';
 
 const CFG_ID = 'cfgdefault0000000000000000';
 
@@ -26,7 +28,34 @@ export interface ConfigInput {
  */
 @Injectable()
 export class EnvioAdminService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    @Optional() private readonly auditoria?: AuditoriaAcessosService,
+  ) {}
+
+  /** Trilha (auditoria_acessos, objeto_tipo 'fv_destinatario'): quem incluiu/mudou/tirou qual número. */
+  private async trilha(user: ScopedUser | undefined, operacao: 'criado' | 'alterado' | 'removido', id: string,
+    antes: Record<string, unknown> | null, depois: Record<string, unknown> | null) {
+    const ref = depois ?? antes ?? {};
+    const unidade = (ref.unidade_id as string | undefined)?.trim();
+    await this.auditoria?.registrar({
+      autorId: user?.id ?? null,
+      alvoUsuarioId: null,
+      acao: 'fv_destinatario',
+      mensagem: `Destinatário do boletim FV ${operacao}: ${ref.nome ?? '?'} (${ref.telefone ?? '?'})`,
+      detalhes: { operacao, antes, depois },
+      unidadeIds: unidade ? [unidade] : [],
+      objetoTipo: 'fv_destinatario',
+      objetoId: id,
+      rota: 'monitoramento-fv/notificacao/envio/destinatarios',
+    }).catch(() => undefined);
+  }
+
+  private async destinatario(id: string) {
+    const r = await this.prisma.$queryRaw<{ unidade_id: string; nome: string; telefone: string; ativo: boolean }[]>`
+      SELECT TRIM(unidade_id) AS unidade_id, nome, telefone, ativo FROM notificacao_destinatarios WHERE id = ${id}`;
+    return r[0] ?? null;
+  }
 
   assertAdmin(user?: ScopedUser): void {
     // Só admin de propósito (ver acima): analista não dispara WhatsApp pra cliente.
@@ -78,22 +107,34 @@ export class EnvioAdminService {
     `;
   }
 
-  async criarDestinatario(d: DestinatarioInput) {
+  async criarDestinatario(d: DestinatarioInput, user?: ScopedUser) {
     if (!d.unidade_id?.trim()) throw new BadRequestException('usina (unidade_id) é obrigatória');
     if (!d.nome?.trim() || !d.telefone?.trim()) {
       throw new BadRequestException('nome e telefone são obrigatórios');
     }
+    const erroTel = erroTelefone(d.telefone);
+    if (erroTel) throw new BadRequestException(erroTel);
+    d = { ...d, telefone: normalizarTelefoneBr(d.telefone) };
     const id = randomBytes(13).toString('hex');
     await this.prisma.$executeRaw`
       INSERT INTO notificacao_destinatarios
         (id, unidade_id, nome, telefone, ativo, created_at, updated_at)
-      VALUES (${id}, ${d.unidade_id.trim()}, ${d.nome.trim()}, ${d.telefone.trim()},
+      VALUES (${id}, ${d.unidade_id.trim()}, ${d.nome.trim()}, ${d.telefone},
               ${d.ativo !== false}, now(), now())
     `;
+    await this.trilha(user, 'criado', id, null, {
+      unidade_id: d.unidade_id.trim(), nome: d.nome.trim(), telefone: d.telefone, ativo: d.ativo !== false,
+    });
     return { id };
   }
 
-  async atualizarDestinatario(id: string, d: DestinatarioInput) {
+  async atualizarDestinatario(id: string, d: DestinatarioInput, user?: ScopedUser) {
+    const antes = await this.destinatario(id);
+    if (d.telefone !== undefined && d.telefone !== null) {
+      const erroTel = erroTelefone(d.telefone) ?? (normalizarTelefoneBr(d.telefone) ? null : 'telefone é obrigatório');
+      if (erroTel) throw new BadRequestException(erroTel);
+      d = { ...d, telefone: normalizarTelefoneBr(d.telefone) };
+    }
     await this.prisma.$executeRaw`
       UPDATE notificacao_destinatarios SET
         unidade_id = COALESCE(${d.unidade_id?.trim() ?? null}, unidade_id),
@@ -103,11 +144,14 @@ export class EnvioAdminService {
         updated_at = now()
       WHERE id = ${id}
     `;
+    if (antes) await this.trilha(user, 'alterado', id, antes, await this.destinatario(id));
     return { id };
   }
 
-  async removerDestinatario(id: string) {
+  async removerDestinatario(id: string, user?: ScopedUser) {
+    const antes = await this.destinatario(id);
     await this.prisma.$executeRaw`DELETE FROM notificacao_destinatarios WHERE id = ${id}`;
+    if (antes) await this.trilha(user, 'removido', id, antes, null);
     return { id };
   }
 }

@@ -112,21 +112,21 @@ export class NotificacaoController {
   @ApiOperation({ summary: 'Cria destinatário (admin)' })
   async criarDest(@Body() body: DestinatarioInput, @CurrentUser() user?: ScopedUser) {
     this.admin.assertAdmin(user);
-    return { data: await this.admin.criarDestinatario(body) };
+    return { data: await this.admin.criarDestinatario(body, user) };
   }
 
   @Put('envio/destinatarios/:id')
   @ApiOperation({ summary: 'Atualiza destinatário (admin)' })
   async atualizarDest(@Param('id') id: string, @Body() body: DestinatarioInput, @CurrentUser() user?: ScopedUser) {
     this.admin.assertAdmin(user);
-    return { data: await this.admin.atualizarDestinatario(id, body) };
+    return { data: await this.admin.atualizarDestinatario(id, body, user) };
   }
 
   @Delete('envio/destinatarios/:id')
   @ApiOperation({ summary: 'Remove destinatário (admin)' })
   async removerDest(@Param('id') id: string, @CurrentUser() user?: ScopedUser) {
     this.admin.assertAdmin(user);
-    return { data: await this.admin.removerDestinatario(id) };
+    return { data: await this.admin.removerDestinatario(id, user) };
   }
 
   @Post('envio/disparar')
