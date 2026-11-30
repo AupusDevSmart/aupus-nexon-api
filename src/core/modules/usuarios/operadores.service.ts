@@ -210,6 +210,13 @@ export class OperadoresService {
       dto.excecoes ?? [],
     );
     await this.gravarComVinculos(userId, linhas, unidades, dto.janela ?? null, req, null, cliente?.dispositivo);
+    // NEXON-153 (ADR 0008): operador convidado pelo titular ou Administrador entra na conta de quem convidou.
+    const contaId = await this.usuariosService
+      .ligarNaConta({ id: userId, nome: dto.nome.trim() }, 'operador', req as any)
+      .catch((e) => {
+        this.logger.warn(`[convite] operador ${userId} não ligado à conta: ${e?.message}`);
+        return null;
+      });
 
     const validade = dto.validade_dias ?? 7;
     const canais = dto.canais ?? ['email'];
@@ -234,7 +241,7 @@ export class OperadoresService {
       alvoUsuarioId: userId,
       acao: 'convite',
       mensagem: `Operador convidado: ${dto.nome.trim()}`,
-      detalhes: { canais, validade_dias: validade, acesso: resumirPermissoes(linhas), janela: dto.janela ?? null },
+      detalhes: { canais, validade_dias: validade, acesso: resumirPermissoes(linhas), janela: dto.janela ?? null, conta_id: contaId },
       plantaIds: [...new Set(unidades.map((u) => u.planta_id))],
       unidadeIds: unidades.map((u) => u.id),
       dispositivo: cliente?.dispositivo ?? null,
@@ -357,10 +364,25 @@ export class OperadoresService {
     });
     if (!alvo) throw new NotFoundException('Usuário não encontrado');
     const escopo = await this.scope.getScope(req);
-    if (this.scope.isScoped(escopo) && alvo.created_by?.trim() !== req.id?.trim()) {
-      throw new ForbiddenException('Você só pode gerir operadores que criou');
+    if (this.scope.isScoped(escopo) && alvo.created_by?.trim() !== req.id?.trim() && !(await this.daMesmaConta(alvo.id, req))) {
+      throw new ForbiddenException('Você só pode gerir operadores que criou ou da sua conta');
     }
     return alvo;
+  }
+
+  /**
+   * NEXON-153 (ADR 0008): titular e Administrador da conta gerem os membros da conta, não só os que
+   * criaram. O que cada um altera continua recortado pelas plantas do escopo dele (gravarAcesso).
+   */
+  private async daMesmaConta(usuarioId: string, req: Requisitante): Promise<boolean> {
+    const conta = await this.scope.getConta(req as any).catch(() => null);
+    if (!conta?.contaId) return false;
+    const r = await this.prisma.$queryRaw<Array<{ ok: number }>>`
+      SELECT 1 AS ok FROM conta_usuarios m
+      WHERE TRIM(m.usuario_id) = ${usuarioId.trim()} AND m.conta_id = ${conta.contaId}::bpchar
+        AND m.removido_em IS NULL AND m.papel IN ('operador', 'morador')
+      LIMIT 1`.catch(() => []);
+    return r.length > 0;
   }
 
   /** Carrega as unidades pedidas e confere que todas existem e estão no escopo. */

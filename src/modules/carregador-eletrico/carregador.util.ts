@@ -92,3 +92,17 @@ export function dataBR(ymd: string): string {
   const [y, m, d] = ymd.slice(0, 10).split('-');
   return `${d}/${m}/${y}`;
 }
+
+/**
+ * Carregadores que o morador enxerga (NEXON-153): os da planta do cadastro dele, e só os da
+ * instalação quando o cadastro tem `unidade_id`. Sem cadastro (ou sem planta), nenhum.
+ */
+export function doMorador<T extends { planta_id?: unknown; unidade_id?: unknown }>(
+  rows: T[], morador: { planta_id?: unknown; unidade_id?: unknown } | null | undefined,
+): T[] {
+  const planta = String(morador?.planta_id ?? '').trim();
+  if (!planta) return [];
+  const unidade = String(morador?.unidade_id ?? '').trim();
+  return rows.filter((r) => String(r.planta_id ?? '').trim() === planta
+    && (!unidade || String(r.unidade_id ?? '').trim() === unidade));
+}
