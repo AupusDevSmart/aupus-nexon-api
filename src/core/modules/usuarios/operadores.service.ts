@@ -384,12 +384,34 @@ export class OperadoresService {
         AND m.removido_em IS NULL AND m.papel = 'operador'
       LIMIT 1`.catch(() => []);
     if (membro.length === 0) return false;
-    const plantas = await this.prisma.$queryRaw<Array<{ planta_id: string }>>`
-      SELECT DISTINCT TRIM(planta_id) AS planta_id FROM planta_operadores WHERE TRIM(usuario_id) = ${usuarioId.trim()}`
-      .catch(() => null);
-    if (!plantas) return false;
+    // Todas as fontes de acesso do operador (vencidas também): vínculo legado por planta, linhas por
+    // instalação e vínculos por instalação/equipamento (ADR 0002). Sem acesso nenhum ou erro: nega.
+    const uid = usuarioId.trim();
+    const plantas = await this.prisma.$queryRaw<Array<{ planta_id: string | null }>>`
+      SELECT DISTINCT TRIM(x.planta_id) AS planta_id FROM (
+        SELECT po.planta_id FROM planta_operadores po WHERE TRIM(po.usuario_id) = ${uid}
+        UNION
+        SELECT un.planta_id FROM usuario_unidade_permissoes up
+          JOIN unidades un ON un.id = up.unidade_id
+          WHERE TRIM(up.usuario_id) = ${uid}
+        UNION
+        SELECT un.planta_id FROM operador_vinculo_unidades vu
+          JOIN operador_vinculos v ON v.id = vu.vinculo_id AND v.removido_em IS NULL
+          JOIN unidades un ON un.id = vu.unidade_id
+          WHERE TRIM(v.operador_id) = ${uid}
+        UNION
+        SELECT COALESCE(e.planta_id, un.planta_id) FROM operador_vinculo_equipamentos ve
+          JOIN operador_vinculos v ON v.id = ve.vinculo_id AND v.removido_em IS NULL
+          JOIN equipamentos e ON e.id = ve.equipamento_id
+          LEFT JOIN unidades un ON un.id = e.unidade_id
+          WHERE TRIM(v.operador_id) = ${uid}
+      ) x`.catch((e) => {
+      this.logger.warn(`[gerir] acesso do operador ${uid} não lido: ${(e as Error)?.message}`);
+      return null;
+    });
+    if (!plantas || plantas.length === 0) return false;
     const meu = new Set(escopo.map((p) => p.trim()));
-    return plantas.every((p) => meu.has(p.planta_id));
+    return plantas.every((p) => !!p.planta_id && meu.has(p.planta_id));
   }
 
   /** Carrega as unidades pedidas e confere que todas existem e estão no escopo. */
