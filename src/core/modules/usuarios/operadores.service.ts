@@ -364,25 +364,32 @@ export class OperadoresService {
     });
     if (!alvo) throw new NotFoundException('Usuário não encontrado');
     const escopo = await this.scope.getScope(req);
-    if (this.scope.isScoped(escopo) && alvo.created_by?.trim() !== req.id?.trim() && !(await this.daMesmaConta(alvo.id, req))) {
+    if (this.scope.isScoped(escopo) && alvo.created_by?.trim() !== req.id?.trim() && !(await this.daMesmaConta(alvo.id, req, escopo))) {
       throw new ForbiddenException('Você só pode gerir operadores que criou ou da sua conta');
     }
     return alvo;
   }
 
   /**
-   * NEXON-153 (ADR 0008): titular e Administrador da conta gerem os membros da conta, não só os que
-   * criaram. O que cada um altera continua recortado pelas plantas do escopo dele (gravarAcesso).
+   * NEXON-153 (ADR 0008): titular e Administrador da conta gerem os operadores da conta, não só os
+   * que criaram — desde que TODO o acesso do operador esteja nas plantas de quem pede. Senão um
+   * Administrador de uma planta reenviaria o convite (e veria o link) de um operador de outra planta.
    */
-  private async daMesmaConta(usuarioId: string, req: Requisitante): Promise<boolean> {
+  private async daMesmaConta(usuarioId: string, req: Requisitante, escopo: string[]): Promise<boolean> {
     const conta = await this.scope.getConta(req as any).catch(() => null);
     if (!conta?.contaId) return false;
-    const r = await this.prisma.$queryRaw<Array<{ ok: number }>>`
+    const membro = await this.prisma.$queryRaw<Array<{ ok: number }>>`
       SELECT 1 AS ok FROM conta_usuarios m
       WHERE TRIM(m.usuario_id) = ${usuarioId.trim()} AND m.conta_id = ${conta.contaId}::bpchar
-        AND m.removido_em IS NULL AND m.papel IN ('operador', 'morador')
+        AND m.removido_em IS NULL AND m.papel = 'operador'
       LIMIT 1`.catch(() => []);
-    return r.length > 0;
+    if (membro.length === 0) return false;
+    const plantas = await this.prisma.$queryRaw<Array<{ planta_id: string }>>`
+      SELECT DISTINCT TRIM(planta_id) AS planta_id FROM planta_operadores WHERE TRIM(usuario_id) = ${usuarioId.trim()}`
+      .catch(() => null);
+    if (!plantas) return false;
+    const meu = new Set(escopo.map((p) => p.trim()));
+    return plantas.every((p) => meu.has(p.planta_id));
   }
 
   /** Carrega as unidades pedidas e confere que todas existem e estão no escopo. */
