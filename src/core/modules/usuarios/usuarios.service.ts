@@ -68,6 +68,24 @@ export class UsuariosService {
     @Optional() private contas?: ContasRepo,
   ) {}
 
+  /** Operador com equipamento liberado (vínculo da conta) ou morador cadastrado numa das plantas. */
+  private async atuaNasPlantas(alvoId: string, titularId: string, plantas: string[]): Promise<boolean> {
+    if (!plantas.length) return false;
+    const [r] = await this.prisma.$queryRaw<Array<{ ok: boolean }>>`
+      SELECT EXISTS (
+        SELECT 1 FROM operador_vinculos v
+        JOIN operador_vinculo_equipamentos ve ON ve.vinculo_id = v.id
+        JOIN equipamentos e ON e.id = ve.equipamento_id
+        LEFT JOIN unidades u ON u.id = e.unidade_id
+        WHERE v.operador_id = ${alvoId.trim()}::bpchar AND v.proprietario_id = ${titularId.trim()}::bpchar
+          AND v.removido_em IS NULL AND TRIM(COALESCE(e.planta_id, u.planta_id)) = ANY(${plantas}::text[])
+      ) OR EXISTS (
+        SELECT 1 FROM moradores m
+        WHERE m.usuario_id = ${alvoId.trim()}::bpchar AND m.deleted_at IS NULL AND TRIM(m.planta_id) = ANY(${plantas}::text[])
+      ) AS ok`.catch(() => [{ ok: false }]);
+    return !!r?.ok;
+  }
+
   /** Usuário é membro ativo da conta (ADR 0008). */
   async membroDaConta(usuarioId: string, contaId: string | null | undefined): Promise<boolean> {
     if (!contaId || !this.contas) return false;
@@ -140,11 +158,26 @@ export class UsuariosService {
     const gestor = !proprio && isGestorConta(autor) && this.scope ? await this.scope.getConta(requester) : null;
     const titular = gestor?.titularId ?? requester.id;
     const donoOperador = !proprio && isGestorConta(autor) && alvo.papel === 'operador';
-    const daConta = !proprio && isGestorConta(autor) && (await this.membroDaConta(alvoId, gestor?.contaId));
-    const ligado = daConta || (donoOperador ? await this.operadorLigadoAo(alvoId, titular) : false)
-      || (!proprio && isGestorConta(autor) && alvo.papel !== 'operador'
-        && (await this.prisma.usuarios.findFirst({ where: { id: alvoId.trim() }, select: { created_by: true } }))?.created_by?.trim() === requester.id.trim());
-    const outroDono = donoOperador ? ((await this.vinculosDoOperador(alvoId, titular))?.outros ?? 0) > 0 : false;
+    let ligado = false;
+    let outroDono = false;
+    if (!proprio && isGestorConta(autor)) {
+      const criadoPorMim = (await this.prisma.usuarios.findFirst({ where: { id: alvoId.trim() }, select: { created_by: true } }))
+        ?.created_by?.trim() === requester.id.trim();
+      const daConta = await this.membroDaConta(alvoId, gestor?.contaId);
+      if (autor === 'admin_conta') {
+        // Administrador da conta: só quem ele criou ou quem atua nas plantas dele.
+        ligado = criadoPorMim || (daConta && (await this.atuaNasPlantas(alvoId, titular, gestor?.plantas ?? [])));
+      } else {
+        ligado = daConta || criadoPorMim || (donoOperador ? await this.operadorLigadoAo(alvoId, titular) : false);
+      }
+      // Quem também é de outra conta (operador ou morador que atende dois clientes)
+      // só tem o cadastro (nome, e-mail, senha) alterado pela equipe Aupus.
+      const vinc = donoOperador ? await this.vinculosDoOperador(alvoId, titular) : null;
+      const outrasContas = this.contas
+        ? (await this.contas.contasDoMembro(alvoId)).filter((c) => c.conta_id !== gestor?.contaId).length
+        : 0;
+      outroDono = (vinc?.outros ?? 0) > 0 || outrasContas > 0;
+    }
     const motivo = avaliarGestao({
       autor, autorRole: requester.role, acao, proprio, alvo: alvo.papel, alvoRole: alvo.role,
       alvoLigadoAoAutor: ligado, novoPapel, novoRoleName, alvoTemOutroDono: outroDono,

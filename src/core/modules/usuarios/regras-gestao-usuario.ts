@@ -31,7 +31,7 @@ export interface CasoGestao {
   novoPapel?: Papel;
   /** Nome cru do papel pedido (para barrar super_admin). */
   novoRoleName?: string | null;
-  /** Operador com vínculo ativo com outro proprietário além do autor. */
+  /** Alvo também é de outra conta (vínculo com outro proprietário ou membro de outra conta). */
   alvoTemOutroDono?: boolean;
 }
 
@@ -68,7 +68,7 @@ export function avaliarGestao(c: CasoGestao): string | null {
   if (!podeCadastrar(c.autor, c.alvo)) return mensagemPapel(c.alvo);
   if (isGestorConta(c.autor) && !c.alvoLigadoAoAutor) return 'Usuário fora do escopo';
   if (isGestorConta(c.autor) && c.alvoTemOutroDono) {
-    return 'Este operador também atende outro proprietário: só a equipe Aupus altera o cadastro dele. Você ajusta só o acesso dele aos seus equipamentos';
+    return 'Este usuário também é de outro cliente: só a equipe Aupus altera o cadastro dele. Você ajusta só o acesso dele na sua conta';
   }
   if (trocaPapel && !podeCadastrar(c.autor, c.novoPapel!)) return mensagemPapel(c.novoPapel!);
   return null;
