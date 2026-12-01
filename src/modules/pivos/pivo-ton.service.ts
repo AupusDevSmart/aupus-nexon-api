@@ -79,6 +79,7 @@ const ESTADO = ['parado', 'aguardando_pressao', 'girando'] as const;
 
 /** Textos da trilha para os eventos da TON (t:x). */
 const TXT_PASSO: Record<string, string> = {
+  libera_aerea: 'Parte aérea liberada (BO "pivô ligado") — aguardando tensão (BI02) e segurança (BI05), até 5 s',
   bomba_ligada: 'Bombeamento ON (BO01) e válvula ON — aguardando pressão (BI01)',
   girar_direita: 'Pressão OK — girar direita ON (BO03), aguardando o giro (BI03)',
   girar_esquerda: 'Pressão OK — girar esquerda ON (BO04), aguardando o giro (BI04)',
@@ -97,7 +98,7 @@ export const TXT_FALHA: Record<string, string> = {
   tensao: 'Sem tensão (BI02)',
   seguranca: 'Segurança atuou (BI05)',
   reinicio_slave: 'A TON reiniciou com o pivô ligado (queda de energia ou reset)',
-  condicao_partida: 'Condição de partida não OK (tensão BI02 ou segurança BI05)',
+  condicao_partida: 'Condição de partida não OK (tensão BI02 ou segurança BI05) — com liberação da parte aérea: não vieram em 5 s',
   nao_girou: 'O pivô não confirmou o sentido (BI03/BI04)',
   lado_caiu: 'O pivô parou sem comando (retorno do sentido caiu)',
   falha_reles: 'Relés da TON sem controle (expansor I2C): a TON desligou o pivô',
@@ -105,6 +106,7 @@ export const TXT_FALHA: Record<string, string> = {
 /** Passo da partida no status (pivo::Passo) — o satélite LoRa não manda eventos, só o status/ack. */
 const TXT_PASSO_N: Record<number, (dir: string) => string> = {
   1: () => 'Bombeamento ON (BO01) e válvula ON — aguardando pressão (BI01)',
+  3: () => 'Parte aérea liberada — aguardando tensão (BI02) e segurança (BI05)',
   2: (d) => `Girar ${d === 'E' ? 'esquerda ON (BO04), aguardando o giro (BI04)' : 'direita ON (BO03), aguardando o giro (BI03)'}`,
 };
 const TXT_AVISO: Record<string, string> = {};
