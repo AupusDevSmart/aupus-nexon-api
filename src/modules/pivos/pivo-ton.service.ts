@@ -32,6 +32,11 @@ export interface AlvoTon {
   inv: string;
   /** BO "pivô ligado" (alta da partida até parar) — ponto de comando "Pivo_ligado"; 0 = o pivô não tem. */
   ligado: number;
+  /**
+   * Bomba REMOTA (03/12/2026, Pivô 11): o dono da bomba (bomba_de) está em OUTRA TON — a TON do pivô
+   * manda `rN pulse` por LoRa para ela (`pivo bomba …`). null = bomba local (bo[0]) ou sem bomba.
+   */
+  bomba?: { mac: string; liga: number; desliga: number; pulso: number } | null;
 }
 
 /**
@@ -208,6 +213,9 @@ export class PivoTonService implements OnModuleInit {
   private readonly cfgEnviada = new Map<string, string>();
   /** CRC da configuração que a TON informou ter (ack do `pivo status`: "k<crc>"). */
   private readonly cfgNaTon = new Map<string, string>();
+  /** `pivo bomba …` aceito por TON (args) e "a TON diz que tem bomba remota" (b1 do ack do `pivo status`). */
+  private readonly bombaEnviada = new Map<string, string>();
+  private readonly bombaRemotaNaTon = new Map<string, boolean>();
   /** A TON parou sozinha (parada programada, falha, segurança): quem registra na trilha do pivô. */
   aoPararSozinho?: (tonId: string, motivo: string, falha: boolean, id: string) => void;
   /** Sequência acompanhada agora por TON (o evento de parada dela não é "sozinho"). */
@@ -281,14 +289,14 @@ export class PivoTonService implements OnModuleInit {
 
   /** Último status da TON (até 15 min). */
   statusDaTon(tonId: string): (StatusTon & { estado: string; em: Date; motivo_ultima_parada: string; motivo_texto: string | null;
-    alertas: { erro_posicao: boolean; falha_canhao: boolean; reinicios_repetidos: boolean } }) | null {
+    alertas: { erro_posicao: boolean; falha_canhao: boolean; reinicios_repetidos: boolean; bomba_remota_sem_resposta: boolean } }) | null {
     const r = this.status.get(tonId.trim());
     if (!r || Date.now() - r.em > 15 * 60_000) return null;
     const at = r.s.at || 0;
     return {
       ...r.s, estado: ESTADO[r.s.e] ?? '?', em: new Date(r.em),
       motivo_ultima_parada: r.s.f || 'nenhuma', motivo_texto: r.s.f ? (TXT_FALHA[r.s.f] ?? r.s.f) : null,
-      alertas: { erro_posicao: !!(at & 1), falha_canhao: !!(at & 2), reinicios_repetidos: !!(at & 4) },
+      alertas: { erro_posicao: !!(at & 1), falha_canhao: !!(at & 2), reinicios_repetidos: !!(at & 4), bomba_remota_sem_resposta: !!(at & 8) },
     };
   }
 
@@ -324,10 +332,15 @@ export class PivoTonService implements OnModuleInit {
     const tonsBo = new Set<string>();
     let tonGiro: string | null = null;
     let ligado = 0, tonLigado: string | null = null;
+    // Bomba de outro equipamento (sistema conjugado / bombeamento): o Bombeamento do próprio pivô não vale.
+    const cfgRow = await this.prisma.$queryRaw<Array<{ de: string | null }>>`
+      SELECT TRIM(bombeamento->>'bomba_de') AS de FROM pivo_config WHERE equipamento_id = ${pivoId}::bpchar LIMIT 1`.catch(() => []);
+    const bombaDe = cfgRow[0]?.de || null;
     for (const r of rows) {
       const n = norm(r.nome);
       if (r.tipo === 'comando' && r.bo_ton && r.bo) {
         const papel = BO.find(([, re]) => re.test(n))?.[0];
+        if (papel === 0 && bombaDe) continue;
         // "Pivo_ligado" (26/11, Pivô 11): saída fora dos 6 papéis, alta enquanto o pivô está ligado.
         if (papel === undefined && /ligad/.test(n) && !ligado) { ligado = r.bo; tonLigado = r.bo_ton; continue; }
         if (papel === undefined || bo[papel]) continue;
@@ -337,6 +350,18 @@ export class PivoTonService implements OnModuleInit {
       }
     }
     if (!tonGiro || tonsBo.size !== 1 || !bo[2] || !bo[3] || !bo[4]) return null;
+    let bomba: AlvoTon['bomba'] = null;
+    if (bombaDe) {
+      const b = await this.bombaDoDono(bombaDe);
+      if (!b) {
+        this.logger.warn(`[pivo-ton] ${pivoId}: bomba de ${bombaDe} sem Ligar/Desligar em BO (ou TON sem MAC) — sequência fica no servidor`);
+        return null;
+      }
+      if (b.tonId === tonGiro) {
+        if (bo.includes(b.liga)) return null;   // BO da bomba já usada num papel do pivô: configuração inválida
+        bo[0] = b.liga;                         // mesma TON: bomba local (o Desligar dela não entra na sequência)
+      } else bomba = { mac: b.mac, liga: b.liga, desliga: b.desliga, pulso: b.pulso };
+    }
     if (tonLigado !== tonGiro || bo.includes(ligado)) ligado = 0;   // outra TON ou BO já usada num papel: ignora
     for (const r of rows) {
       const n = norm(r.nome);
@@ -348,7 +373,27 @@ export class PivoTonService implements OnModuleInit {
       }
     }
     if (!(await this.temFirmware(pivoId, tonGiro, user, cliente))) return null;
-    return { tonId: tonGiro, bo, bi, inv: inv.join(''), ligado };
+    return { tonId: tonGiro, bo, bi, inv: inv.join(''), ligado, bomba };
+  }
+
+  /**
+   * Ligar/Desligar do dono da bomba (ex.: SoftStarter_3: Ligar BO01, Desligar BO02 na TON do bombeamento)
+   * + MAC da TON. Os dois na mesma TON; senão null.
+   */
+  private async bombaDoDono(donoId: string): Promise<{ tonId: string; mac: string; liga: number; desliga: number; pulso: number } | null> {
+    const rows = await this.prisma.$queryRaw<Array<{ nome: string; ton: string; bo: number; pulso_ms: number; mac: string | null }>>`
+      SELECT p.nome, TRIM(b.ton_id) AS ton, b.bo_numero AS bo, b.pulso_ms, UPPER(TRIM(t.mac_address)) AS mac
+      FROM equipamento_pontos p
+      JOIN ton_bo b ON b.equipamento_ponto_id = p.id AND b.deleted_at IS NULL AND b.ativo
+      LEFT JOIN equipamentos t ON t.id = b.ton_id
+      WHERE p.equipamento_id = ${donoId}::bpchar AND p.deleted_at IS NULL AND p.ativo AND p.tipo = 'comando'
+      ORDER BY p.ordem, p.nome`;
+    const liga = rows.find((r) => /^(?!.*deslig).*(ligar|bomb)/.test(norm(r.nome)));
+    if (!liga) return null;
+    const desl = rows.find((r) => /deslig|parar|stop/.test(norm(r.nome)) && r.ton === liga.ton && r.bo !== liga.bo);
+    const mac = liga.mac && /^([0-9A-F]{2}:){5}[0-9A-F]{2}$/.test(liga.mac) ? liga.mac : null;
+    if (!desl || !mac) return null;
+    return { tonId: liga.ton, mac, liga: liga.bo, desliga: desl.bo, pulso: clamp(liga.pulso_ms || 1000, 100, 10000) };
   }
 
   /** Firmware com a sequência local? (já publicou status/evento, ou responde "pivo status"). Cache 30 min / 10 min. */
@@ -371,6 +416,8 @@ export class PivoTonService implements OnModuleInit {
     const r = await this.cmd.comandoTon({ equipamentoId: pivoId, tonId, cmd: 'pivo status', rotulo: 'Estado do pivô na TON', ackOk: /^pivo_st /, silencioso: true }, user, cliente);
     const m = /^pivo_st (\d) (\d) (-?\d+) (\S+)(?: a(\d+))?(?: k([0-9A-F]{4}))?/.exec(r.msg);
     if (!m) throw new Error(`resposta inesperada: ${r.msg}`);
+    const rb = / b([01])\b/.exec(r.msg);   // firmware ≥ 03/12/2026: bomba remota configurada
+    if (rb) this.bombaRemotaNaTon.set(tonId.trim(), rb[1] === '1');
     const est = { e: Number(m[1]), p: Number(m[2]), pm: Number(m[3]), f: motivoDe(m[4]), at: Number(m[5] ?? 0) };
     this.suporte.set(tonId, { ok: true, em: Date.now() });
     if (m[6]) this.cfgNaTon.set(tonId.trim(), m[6]);
@@ -400,6 +447,7 @@ export class PivoTonService implements OnModuleInit {
     // + BO "pivô ligado" só quando o pivô tem (14º arg opcional; sem ele o texto/CRC dos outros pivôs não muda).
     const args = `${alvo.bo.join('')} ${alvo.bi.join('')} ${alvo.inv} ${tempos.join(' ')} ${enc?.resolucao ?? 0}${alvo.ligado ? ` ${alvo.ligado}` : ''}`;
     const t = alvo.tonId.trim();
+    await this.garantirBomba(x, alvo);
     if (this.cfgEnviada.get(t) === args) return;
     // A TON já tem esta config (CRC do ack do "pivo status", feito no alvo()): nada a mandar.
     if (this.cfgNaTon.get(t) === crc16(args)) { this.cfgEnviada.set(t, args); return; }
@@ -418,11 +466,37 @@ export class PivoTonService implements OnModuleInit {
   }
 
   /**
+   * Bomba remota (`pivo bomba <MAC> <liga> <desliga> <pulso>`): manda quando muda. Sem bomba remota só
+   * manda `pivo bomba 0` se a TON tem uma (b1 no status) ou se mandamos antes — firmware antigo não
+   * conhece o comando e os outros pivôs não podem depender dele.
+   */
+  private async garantirBomba(x: ExecutarNaTon, alvo: AlvoTon) {
+    const t = alvo.tonId.trim();
+    const b = alvo.bomba;
+    const args = b ? `${b.mac} ${b.liga} ${b.desliga} ${b.pulso}` : '0';
+    if (this.bombaEnviada.get(t) === args) return;
+    if (!b && !this.bombaEnviada.has(t) && !this.bombaRemotaNaTon.get(t)) return;
+    await x.passo('ton', b ? `Configurando a bomba remota na TON (BO${b.liga} liga / BO${b.desliga} desliga na TON ${b.mac}, por LoRa)` : 'Removendo a bomba remota da TON', null);
+    try {
+      await this.cmd.comandoTon({ equipamentoId: x.pivoId, tonId: t, cmd: `pivo bomba ${args}`, rotulo: 'Bomba remota do pivô na TON', ackOk: /^pivo_bomba_ok/ }, x.user, x.cliente);
+    } catch (e) {
+      const m = String((e as any)?.response?.message ?? (e as any)?.message ?? e);
+      if (/pivo_cmd_desconhecido|pivo_verbo|desconhecid/.test(m)) throw new Error('O firmware desta TON é anterior a 03/12/2026 (sem bomba remota): regrave a TON do pivô.');
+      if (/pivo_ligado/.test(m)) throw new Error('A TON está com o pivô ligado: desligue antes de trocar a bomba remota.');
+      throw e;
+    }
+    this.bombaEnviada.set(t, args);
+    this.bombaRemotaNaTon.set(t, !!b);
+    await x.passo('ton', b ? 'Bomba remota configurada na TON' : 'Bomba remota removida da TON', true);
+  }
+
+  /**
    * A calibração do ângulo (NEXON-103) acabou de gravar `pivo enc` nesta TON: o que estava
    * guardado como "já enviado" deixa de valer e a próxima partida confere a configuração inteira.
    */
   esquecerConfig(tonId: string) {
     this.cfgEnviada.delete(tonId.trim());
+    this.bombaEnviada.delete(tonId.trim());
     this.cfgNaTon.delete(tonId.trim());
   }
 

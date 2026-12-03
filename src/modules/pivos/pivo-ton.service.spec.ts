@@ -18,11 +18,13 @@ const LAB = [
   { tipo: 'status', nome: 'Canhao_ligado', bi_ton: 'T', bi: 6, inv: false },
 ];
 
-function montar(pontos: any[], resposta: (cmd: string) => string | Error) {
+function montar(pontos: any[], resposta: (cmd: string) => string | Error, bomba?: { de: string; pontos: any[] }) {
   const cmds: string[] = [];
   const prisma = {
     $queryRaw: jest.fn(async (s: TemplateStringsArray) => {
       const sql = s.join('?');
+      if (sql.includes("bombeamento->>'bomba_de'")) return bomba ? [{ de: bomba.de }] : [];
+      if (sql.includes('FROM equipamento_pontos') && sql.includes('mac_address')) return bomba?.pontos ?? [];
       if (sql.includes('FROM equipamento_pontos')) return pontos.map((p) => ({ bo_ton: null, bo: null, bi_ton: null, bi: null, inv: null, ...p }));
       return [];
     }),
@@ -47,6 +49,7 @@ const respostaPadrao = (c: string) =>
   : c.startsWith('pivo cfg') ? 'pivo_cfg_ok k0000'
   : c.startsWith('pivo ligar') ? 'pivo_ligando'
   : c.startsWith('pivo desligar') ? 'pivo_parada_executada'
+  : c.startsWith('pivo bomba') ? `pivo_bomba_ok ${c.slice(11)}`
   : 'unknown_cmd';
 
 function exec(seqId: string, acao: 'girar_direita' | 'girar_esquerda' | 'desligar', irr: any = null) {
@@ -71,7 +74,50 @@ const IRR = (parada: any, extra: any = {}) => ({ modo: 'simples', config: { dire
 describe('PivoTonService', () => {
   it('alvo: mapa por papel dos pontos do padrão (com polaridade) na TON das BOs', async () => {
     const { svc } = montar(LAB, respostaPadrao);
-    expect(await svc.alvo('PIV')).toEqual({ tonId: 'T', bo: [1, 2, 3, 4, 5, 6], bi: [1, 2, 3, 4, 5, 6], inv: '000010', ligado: 0 });
+    expect(await svc.alvo('PIV')).toEqual({ tonId: 'T', bo: [1, 2, 3, 4, 5, 6], bi: [1, 2, 3, 4, 5, 6], inv: '000010', ligado: 0, bomba: null });
+  });
+
+  // 03/12/2026, Pivô 11: cabo até a bomba rompido — a bomba é do SoftStarter_3 na TON do bombeamento.
+  const SOFT = [
+    { nome: 'Ligar', ton: 'TB', bo: 1, pulso_ms: 1000, mac: '28:37:2F:9D:82:C0' },
+    { nome: 'Desligar', ton: 'TB', bo: 2, pulso_ms: 1000, mac: '28:37:2F:9D:82:C0' },
+  ];
+  it('alvo: bomba de outro equipamento em OUTRA TON → bomba remota (BO01 do pivô fora do mapa)', async () => {
+    const { svc } = montar(LAB, respostaPadrao, { de: 'SOFT', pontos: SOFT });
+    expect(await svc.alvo('PIV')).toEqual({ tonId: 'T', bo: [0, 2, 3, 4, 5, 6], bi: [1, 2, 3, 4, 5, 6], inv: '000010', ligado: 0,
+      bomba: { mac: '28:37:2F:9D:82:C0', liga: 1, desliga: 2, pulso: 1000 } });
+    // na mesma TON do pivô: bomba local com a BO do dono
+    const mesma = SOFT.map((p) => ({ ...p, ton: 'T', bo: p.bo + 6 }));
+    expect((await montar(LAB, respostaPadrao, { de: 'SOFT', pontos: mesma }).svc.alvo('PIV'))!.bo[0]).toBe(7);
+    // sem Desligar ou TON sem MAC: não dá para a TON comandar → servidor
+    expect(await montar(LAB, respostaPadrao, { de: 'SOFT', pontos: SOFT.slice(0, 1) }).svc.alvo('PIV')).toBeNull();
+    expect(await montar(LAB, respostaPadrao, { de: 'SOFT', pontos: SOFT.map((p) => ({ ...p, mac: null })) }).svc.alvo('PIV')).toBeNull();
+  });
+
+  it('garantirBomba: manda "pivo bomba" uma vez antes do cfg; sem bomba remota não manda nada (firmware antigo)', async () => {
+    const { svc, cmds } = montar(LAB, respostaPadrao, { de: 'SOFT', pontos: SOFT });
+    const alvo = (await svc.alvo('PIV'))!;
+    const e = exec('01KXYZABCDEFGH12345678ABCD', 'girar_direita');
+    await (svc as any).garantirConfig(e.x, alvo);
+    await (svc as any).garantirConfig(e.x, alvo);
+    expect(cmds.filter((c) => c.startsWith('pivo bomba'))).toEqual(['pivo bomba 28:37:2F:9D:82:C0 1 2 1000']);
+    // tirou a bomba remota: "pivo bomba 0"
+    await (svc as any).garantirConfig(e.x, { ...alvo, bomba: null });
+    expect(cmds.filter((c) => c.startsWith('pivo bomba')).pop()).toBe('pivo bomba 0');
+
+    const local = montar(LAB, respostaPadrao);
+    await (local.svc as any).garantirConfig(e.x, (await local.svc.alvo('PIV'))!);
+    expect(local.cmds.some((c) => c.startsWith('pivo bomba'))).toBe(false);
+    // a TON diz que tem bomba remota (b1) e o cadastro não: remove
+    const b1 = montar(LAB, (c) => (c === 'pivo status' ? 'pivo_st 0 0 -1 nenhuma a0 k0000 r00 i0 x0 o00 b1' : respostaPadrao(c)));
+    await (b1.svc as any).garantirConfig(e.x, (await b1.svc.alvo('PIV'))!);
+    expect(b1.cmds).toContain('pivo bomba 0');
+  });
+
+  it('garantirBomba: firmware sem o comando → mensagem de regravar', async () => {
+    const { svc } = montar(LAB, (c) => (c.startsWith('pivo bomba') ? 'pivo_cmd_desconhecido' : respostaPadrao(c)), { de: 'SOFT', pontos: SOFT });
+    const alvo = (await svc.alvo('PIV'))!;
+    await expect((svc as any).garantirConfig(exec('01KXYZABCDEFGH12345678ABCD', 'girar_direita').x, alvo)).rejects.toThrow(/regrave a TON do pivô/);
   });
 
   it('alvo: BOs em duas TONs ou firmware antigo (sem "pivo status") → null (segue no servidor)', async () => {
@@ -239,7 +285,9 @@ describe('PivoTonService', () => {
     const visto: any[] = [];
     svc.aoPararSozinho = (t, m, f) => visto.push([t, m, f]);
     svc.receberStatus('T', ST(2, 0, 0, { at: 3 }));
-    expect(svc.statusDaTon('T')!.alertas).toEqual({ erro_posicao: true, falha_canhao: true, reinicios_repetidos: false });
+    expect(svc.statusDaTon('T')!.alertas).toEqual({ erro_posicao: true, falha_canhao: true, reinicios_repetidos: false, bomba_remota_sem_resposta: false });
+    svc.receberStatus('T', ST(2, 0, 0, { at: 8 }));
+    expect(svc.statusDaTon('T')!.alertas.bomba_remota_sem_resposta).toBe(true);
     svc.receberStatus('T', ST(0, 0, 3));
     svc.receberStatus('T', ST(0, 0, 3));
     expect(visto).toEqual([['T', 'queda_pressao', true]]);

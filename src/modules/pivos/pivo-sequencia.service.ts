@@ -376,12 +376,16 @@ export class PivoSequenciaService implements OnModuleInit {
       const de = nb.bomba_de ? String(nb.bomba_de).trim() : null;
       if (de) {
         if (de === id) throw new BadRequestException('Sistema conjugado: escolha outro pivô.');
-        await this.assertPivo(de, user);
+        // Dono da bomba: outro pivô OU o equipamento do bombeamento (ex.: SoftStarter_3 — 03/12/2026,
+        // Pivô 11 com o cabo rompido: a bomba vai pela TON do bombeamento, por LoRa).
+        if (user) await this.scope.assertEntityInScope('equipamento', de, user);
+        const existe = await this.prisma.equipamentos.findFirst({ where: { id: de, deleted_at: null }, select: { id: true } });
+        if (!existe) throw new BadRequestException('Sistema conjugado: equipamento da bomba não encontrado.');
         const mesmaPlanta = await this.prisma.$queryRaw<Array<{ ok: boolean }>>`
           SELECT (SELECT u.planta_id FROM equipamentos e JOIN unidades u ON u.id = e.unidade_id WHERE e.id = ${id}::bpchar)
                = (SELECT u.planta_id FROM equipamentos e JOIN unidades u ON u.id = e.unidade_id WHERE e.id = ${de}::bpchar) AS ok`;
-        if (!mesmaPlanta[0]?.ok) throw new BadRequestException('Sistema conjugado: o outro pivô tem de ser da mesma planta.');
-        if (!(await this.bombaDosPontos(de))) throw new BadRequestException('O pivô escolhido não tem o Ligar ligado a uma BO na Topologia IoT.');
+        if (!mesmaPlanta[0]?.ok) throw new BadRequestException('Sistema conjugado: a bomba tem de ser da mesma planta.');
+        if (!(await this.bombaDosPontos(de))) throw new BadRequestException('O equipamento escolhido não tem o Ligar ligado a uma BO na Topologia IoT.');
         bomb = { bomba_de: de };
       }
     } else if (nb && nb.ativo !== false) {
@@ -449,9 +453,32 @@ export class PivoSequenciaService implements OnModuleInit {
       const lib = new Set(eqs);
       pivos = pivos.filter((p) => lib.has(p.id));
     }
+    // + equipamentos do bombeamento (soft-starter, painel da bomba…) com Ligar numa BO: a bomba
+    // comandada pela TON de lá (por LoRa quando a sequência roda na TON do pivô).
+    let outros = await this.bombasDaPlanta(id);
+    if (eqs) {
+      const lib = new Set(eqs);
+      outros = outros.filter((p) => lib.has(p.id));
+    }
+    // pivo_id = id do dono da bomba (nome mantido: a ficha lê este campo)
     const bombas: Array<{ pivo_id: string; nome: string }> = [];
-    for (const p of pivos) if (await this.bombaDosPontos(p.id)) bombas.push({ pivo_id: p.id, nome: p.nome });
+    for (const p of [...pivos, ...outros]) if (await this.bombaDosPontos(p.id)) bombas.push({ pivo_id: p.id, nome: p.nome });
     return { bombas };
+  }
+
+  /** Equipamentos NÃO-pivô da planta com ponto de comando ligado a uma BO (candidatos a dono da bomba). */
+  private async bombasDaPlanta(id: string): Promise<Array<{ id: string; nome: string }>> {
+    return this.prisma.$queryRaw<Array<{ id: string; nome: string }>>`
+      SELECT DISTINCT TRIM(e.id) AS id, TRIM(e.nome) AS nome
+      FROM equipamentos e
+      JOIN unidades u ON u.id = e.unidade_id
+      LEFT JOIN tipos_equipamentos te ON te.id = e.tipo_equipamento_id
+      JOIN equipamento_pontos p ON p.equipamento_id = e.id AND p.deleted_at IS NULL AND p.ativo AND p.tipo = 'comando'
+      JOIN ton_bo b ON b.equipamento_ponto_id = p.id AND b.deleted_at IS NULL AND b.ativo
+      WHERE e.deleted_at IS NULL AND e.id <> ${id}::bpchar
+        AND UPPER(COALESCE(te.codigo, e.tipo_equipamento, '')) NOT LIKE '%PIVO%'
+        AND u.planta_id = (SELECT u2.planta_id FROM equipamentos p2 JOIN unidades u2 ON u2.id = p2.unidade_id WHERE p2.id = ${id}::bpchar)
+      ORDER BY 2`;
   }
 
   /** Outros pivôs da mesma planta do pivô. */
