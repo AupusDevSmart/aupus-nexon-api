@@ -114,3 +114,10 @@ export class GravacaoUsbDto {
   versao_firmware!: string;
 }
 
+export class MacUsbDto {
+  @ApiProperty({ description: 'MAC lido pela USB logo após a gravação (linha [BOOT] MAC: do firmware)', example: '28:37:2F:9D:82:B8' })
+  @IsString()
+  @Matches(/^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$/, { message: 'MAC inválido (formato AA:BB:CC:DD:EE:FF)' })
+  mac_address!: string;
+}
+

@@ -7,6 +7,7 @@ import {
   BadRequestException,
   ServiceUnavailableException,
   InternalServerErrorException,
+  ConflictException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { PrismaService } from '@/core';
@@ -166,6 +167,51 @@ export class OtaService implements OnModuleInit {
     });
     if (!id) throw new InternalServerErrorException('Não foi possível registrar a gravação.');
     return { execucao_id: id, versao_firmware: versaoFirmware };
+  }
+
+  /**
+   * MAC lido pela USB logo após gravar (tela de gravação). É a placa que acabou de
+   * receber o firmware desta TON, então é ela que vale: MAC diferente do cadastrado =
+   * troca de placa (substitui, como o auto-discovery do MQTT). MAC que já é de OUTRA
+   * TON ativa NÃO é tomado — volta 409 com o nome dela, para liberar de lá conscientemente.
+   */
+  async registrarMacUsb(equipamentoId: string, macBruto: string) {
+    const eqId = equipamentoId.trim();
+    const mac = macBruto.trim().toUpperCase();
+    if (!/^([0-9A-F]{2}:){5}[0-9A-F]{2}$/.test(mac) || mac === '00:00:00:00:00:00' || mac === 'FF:FF:FF:FF:FF:FF') {
+      throw new BadRequestException(`MAC inválido: ${macBruto}`);
+    }
+    const eq = await this.prisma.equipamentos.findFirst({
+      where: { id: eqId, deleted_at: null },
+      select: { id: true, nome: true, mac_address: true, tipo_equipamento: true },
+    });
+    if (!eq) throw new NotFoundException(`Equipamento ${eqId} não encontrado`);
+    if (!String(eq.tipo_equipamento ?? '').trim().toUpperCase().startsWith('TON')) {
+      throw new BadRequestException(`${eq.nome} não é uma TON.`);
+    }
+    const anterior = (eq.mac_address ?? '').trim().toUpperCase() || null;
+    if (anterior === mac) return { mac_address: mac, anterior, alterado: false };
+
+    const outro = await this.prisma.equipamentos.findFirst({
+      where: { mac_address: { equals: mac, mode: 'insensitive' }, NOT: { id: eqId } },
+      select: { id: true, nome: true, deleted_at: true },
+    });
+    if (outro) {
+      throw new ConflictException(
+        `O MAC ${mac} já está cadastrado em "${outro.nome}"${outro.deleted_at ? ' (equipamento excluído)' : ''}. ` +
+          'Libere o MAC lá antes (ou confira se gravou a placa certa).',
+      );
+    }
+    try {
+      await this.prisma.equipamentos.update({ where: { id: eq.id }, data: { mac_address: mac } });
+    } catch (e: unknown) {
+      if ((e as { code?: string })?.code === 'P2002') {
+        throw new ConflictException(`O MAC ${mac} já está cadastrado em outro equipamento.`);
+      }
+      throw e;
+    }
+    this.logger.log(`MAC pela USB: ${eq.nome} (${eq.id}) ${anterior ?? '—'} → ${mac}`);
+    return { mac_address: mac, anterior, alterado: true };
   }
 
   /** Último OTA da TON (para a tela acompanhar). Aberto há mais de 15 min → sem_resposta. */

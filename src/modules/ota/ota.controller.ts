@@ -21,8 +21,11 @@ import {
   CompilePublishOtaDto,
   OtaStatusResponseDto,
   GravacaoUsbDto,
+  MacUsbDto,
 } from './dto/trigger-ota.dto';
 import { JwtAuthGuard, Permissions } from '@/core';
+import { PlantaScopeGuard } from '@/core/modules/auth/guards/planta-scope.guard';
+import { UsePlantaScope } from '@/core/modules/auth/decorators/planta-scope.decorator';
 
 @ApiTags('OTA')
 @ApiBearerAuth()
@@ -62,6 +65,16 @@ export class OtaController {
   @ApiParam({ name: 'id', description: 'ID do equipamento da TON (CUID)' })
   async gravacaoUsb(@Param('id') id: string, @Body() dto: GravacaoUsbDto) {
     return this.otaService.registrarGravacaoUsb(id, dto.versao_firmware);
+  }
+
+  @Post('mac-usb')
+  @HttpCode(HttpStatus.OK)
+  @UseGuards(PlantaScopeGuard)
+  @UsePlantaScope({ entity: 'equipamento' })
+  @ApiOperation({ summary: 'Anota na TON o MAC lido pela USB logo após a gravação (recusa se o MAC já é de outra TON)' })
+  @ApiParam({ name: 'id', description: 'ID do equipamento da TON (CUID)' })
+  async macUsb(@Param('id') id: string, @Body() dto: MacUsbDto) {
+    return this.otaService.registrarMacUsb(id, dto.mac_address);
   }
 
   @Get('ultima')
