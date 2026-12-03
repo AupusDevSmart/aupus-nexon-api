@@ -237,6 +237,20 @@ export class MqttService extends EventEmitter implements OnModuleInit, OnModuleD
         // ficar tempo demais sem este clientId aparecer.
         console.log(`✅ [MQTT] Conectado com sucesso! sessionPresent=${packet?.sessionPresent ?? 'indisponivel'}`);
       }
+      // Reconexão: reassina TUDO que o mapa já conhece. subscribeTopic só manda SUBSCRIBE
+      // quando o tópico é novo no mapa; se a conexão caiu com o SUBSCRIBE em voo (GYN
+      // 03/12: restart → conecta → cai 12 s depois), o mapa dizia "assinado", o broker
+      // não tinha a assinatura e o reconcile achava tudo ok — a TON publicava e o NexON
+      // nunca via. SUBSCRIBE repetido é idempotente no broker.
+      const conhecidos = [...this.subscriptions.keys()];
+      if (conhecidos.length > 0) {
+        for (let i = 0; i < conhecidos.length; i += 200) {
+          this.client?.subscribe(conhecidos.slice(i, i + 200), { qos: 1 }, (err) => {
+            if (err) console.warn(`⚠️ [MQTT] Falha ao reassinar tópicos na reconexão: ${err.message}`);
+          });
+        }
+        if (this.logLevel !== 'minimal') console.log(`🔁 [MQTT] Reassinados ${conhecidos.length} tópicos na (re)conexão`);
+      }
       this.carregarTopicosEquipamentos();
       // Discovery de bancada (modo simulação): escuta TESTE/# só pra registrar
       // quais boards de bancada estão vivos (MAC em .../satellite/<MAC>/...), pro
