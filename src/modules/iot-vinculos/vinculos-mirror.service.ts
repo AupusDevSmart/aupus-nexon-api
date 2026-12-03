@@ -290,6 +290,19 @@ export class VinculosMirrorService {
         const io = c.io_config;
         if (!eq || !io || typeof io !== 'object') continue;
 
+        // Comando (modbus_bo) é escrito pelo modal do relé — mas se o relé só ganhou equipamento
+        // DEPOIS de configurado (TON sem Tópico Base no 1º save: o device não é criado), o vínculo
+        // nunca era gravado e o comando "configurado" não existia. Sem nenhum modbus_bo do relé,
+        // semeia a partir do io_config.bo (mesma forma que o modal envia).
+        if (io.bo && typeof io.bo === 'object' && Object.keys(io.bo).length) {
+          const tem = await this.prisma.$queryRaw<Array<{ n: number }>>`
+            SELECT count(*)::int AS n FROM iot_vinculos WHERE fonte_tipo = 'modbus_bo' AND TRIM(fonte_equipamento_id) = ${eq}`;
+          if (!(tem[0]?.n > 0)) {
+            const n = await this.escreverModbusBo(eq, io.bo);
+            if (n) this.logger.log(`[vinculos-mirror] relé ${eq}: ${n} comando(s) semeado(s) do io_config.bo`);
+          }
+        }
+
         const mapa = io.bi;
         if (!mapa || typeof mapa !== 'object') continue;
         for (const [chave, val] of Object.entries(mapa as Record<string, any>)) {
