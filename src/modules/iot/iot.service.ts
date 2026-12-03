@@ -1693,9 +1693,12 @@ export class IoTService {
         const id = fila.shift() as string;
         const c = byId.get(id);
         if (c && id !== startId && isTon(c.type)) {
+          // A 1ª TON alcançada é a que LÊ o device: para nela, com ou sem tópico. Seguir
+          // adiante atravessava o roteador WiFi e pegava o tópico de OUTRA TON (GYN: os
+          // inversores da TON_UFV ganharam o tópico da TON_RELE quando a UFV estava vazia).
           if (topicoSatelite.has(id)) return topicoSatelite.get(id) ?? null;
           const t = String(c.props?.mqtt_topic_base ?? '').trim();
-          if (t) return t;
+          return t || null;
         }
         for (const viz of adj.get(id) ?? []) {
           if (!visto.has(viz)) {
@@ -1712,6 +1715,10 @@ export class IoTService {
       select: { unidade_id: true },
     });
     const unidadeId = proj?.unidade_id?.trim() || null;
+    const basesDoDiagrama = comps
+      .filter((c) => isTon(c.type))
+      .map((c) => topicoSatelite.get(String(c.id)) ?? String(c.props?.mqtt_topic_base ?? '').trim().replace(/\/+$/, ''))
+      .filter((t): t is string => !!t);
 
     for (const comp of devices) {
       const rawEquip = this.rawEquipamentoId(comp as unknown as IotDiagramaComponent);
@@ -1732,7 +1739,10 @@ export class IoTService {
           const a966 = ehMedidorA966(comp) ? a966TopicoDe(String(comp.id)) : null;
           const tp = a966 ?? (b ? `${b}/${nm}_${ad}/data` : null);
           const atual = (ok.topico_mqtt ?? '').trim();
-          if (tp && atual !== tp && (ehMedidorSsu(comp) || !!a966 || atual === '')) {
+          // Tópico derivado de OUTRA TON deste diagrama (ex.: o bug do BFS acima) também é
+          // corrigido; tópico de firmware manual/de campo (fora do diagrama) segue intocado.
+          const deOutraTon = atual !== '' && basesDoDiagrama.some((bb) => bb !== b && atual.startsWith(`${bb}/`));
+          if (tp && atual !== tp && (ehMedidorSsu(comp) || !!a966 || atual === '' || deOutraTon)) {
             await tx.equipamentos.update({ where: { id: ok.id }, data: { topico_mqtt: tp, mqtt_habilitado: true } });
           }
           continue;
