@@ -1464,7 +1464,8 @@ export class EquipamentosDadosService {
 
     const pontos = Array.from(pontosMap.values()).sort((a, b) => a.timestamp.getTime() - b.timestamp.getTime());
 
-    // ENERGIA total por device, robusta a glitch: por DIA-BRT usa MAX(daily_yield)
+    // ENERGIA total por device (inversor é sobrescrito logo abaixo pelo contador total):
+    // por DIA-BRT usa MAX(daily_yield)
     // — o contador diario do inversor (= "Geração Diária"), limitado e imune a
     // leitura espuria pra baixo. (Um total_yield zerado de reboot fazia o delta
     // MAX-MIN explodir pra energia de vida toda -> demanda bizarra.) Devices sem
@@ -1498,6 +1499,18 @@ export class EquipamentosDadosService {
       ) t
       GROUP BY equipamento_id
     `;
+
+    // Inversor: energia pelo contador total (sem o resto de ontem nem zeramento fora de
+    // hora) — ver AgregadoDiarioService.energiaInversores. Os demais seguem a soma acima.
+    const utcSql = (d: Date) => d.toISOString().slice(0, 19).replace('T', ' ');
+    const energiaInv = new Map<string, number>();
+    for (const i of await this.agregado.energiaInversores(ids, utcSql(dataInicio), utcSql(dataFim))) {
+      energiaInv.set(i.equipamento_id, (energiaInv.get(i.equipamento_id) ?? 0) + i.energia);
+    }
+    for (const row of totaisDevice) {
+      const id = row.equipamento_id.trim();
+      if (energiaInv.has(id)) row.energia_total = energiaInv.get(id)!;
+    }
 
     let energiaTotal = 0;
     for (const row of totaisDevice) {

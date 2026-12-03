@@ -77,7 +77,7 @@ export class AgregadoDiarioService {
 
   /**
    * Energia do dia por equipamento, direto das leituras. Mesma regra do gráfico do dia:
-   * inversor = MAX(daily_yield); medidor só com potência = média × horas cobertas; senão
+   * inversor = contador total (energiaInversores); medidor só com potência = média × horas cobertas; senão
    * soma de energia_kwh. Dia local = (UTC → America/Sao_Paulo); o
    * `timestamp_dados AT TIME ZONE 'America/Sao_Paulo'` antigo tratava o UTC como hora local
    * e jogava as leituras das 21h–24h no dia seguinte.
@@ -102,7 +102,80 @@ export class AgregadoDiarioService {
         AND timestamp_dados < ${inicioDoDiaUtcSql(fim)}::timestamp
         AND (potencia_ativa_kw IS NULL OR potencia_ativa_kw < ${CAP_POTENCIA_GLITCH_KW})
       GROUP BY 1, 2`;
-    return linhas.map((l) => ({ ...l, equipamento_id: l.equipamento_id.trim() }));
+    // Inversor: energia pelo contador total (ver energiaInversores), não MAX(daily_yield).
+    const inv = await this.energiaInversores(ids, inicioDoDiaUtcSql(inicio), inicioDoDiaUtcSql(fim));
+    const porChave = new Map(inv.map((i) => [`${i.equipamento_id}|${i.dia}`, i.energia]));
+    return linhas.map((l) => {
+      const equipamento_id = l.equipamento_id.trim();
+      const e = porChave.get(`${equipamento_id}|${l.dia}`);
+      return { ...l, equipamento_id, energia_total: e ?? l.energia_total };
+    });
+  }
+
+  /**
+   * Energia do INVERSOR por dia local, em [inicio, fim) (timestamps UTC 'YYYY-MM-DD HH:MM:SS').
+   * Só devolve equipamentos com contador de energia (energy.total_yield / daily_yield).
+   *
+   * Fonte principal: contador TOTAL (vitalício, nunca zera) — energia do dia = maior total
+   * do dia − maior total do dia anterior (o 1º dia compara com as leituras antes de
+   * `inicio`, olhando até 2 dias para trás). Total 0 (reboot) é descartado.
+   *
+   * Por que não MAX(daily_yield): o contador diário zera na hora do relógio do inversor,
+   * não à meia-noite de Brasília. Leitura das 00:00 com o total de ontem virava a geração
+   * de hoje (UFV Aupus II 02/12: 1,99 MWh no lugar de 420 kWh); zeramento no meio do dia
+   * perdia energia (UBS) ou contava em dobro (Prevest 01/12).
+   *
+   * Reserva (sem total, sem leitura anterior, ou total implausível — negativo ou acima de
+   * 14 h × a maior potência do dia): soma dos acréscimos do contador diário, recomeçando a
+   * cada zeramento CONFIRMADO (a leitura seguinte continua baixa; queda isolada = glitch).
+   */
+  async energiaInversores(
+    ids: string[],
+    inicio: string,
+    fim: string,
+  ): Promise<Array<{ equipamento_id: string; dia: string; energia: number }>> {
+    if (!ids.length) return [];
+    const linhas = await this.prisma.$queryRaw<Array<{ equipamento_id: string; dia: string; energia: number }>>`
+      WITH l AS (
+        SELECT equipamento_id AS eq, timestamp_dados AS ts,
+               CASE WHEN timestamp_dados < ${inicio}::timestamp THEN NULL
+                    ELSE ((timestamp_dados AT TIME ZONE 'UTC') AT TIME ZONE 'America/Sao_Paulo')::date END AS dia,
+               NULLIF((dados->'energy'->>'total_yield')::numeric, 0) AS tot,
+               (dados->'energy'->>'daily_yield')::numeric AS dy,
+               potencia_ativa_kw AS pot
+        FROM equipamentos_dados
+        WHERE equipamento_id = ANY(${ids}::bpchar[])
+          AND timestamp_dados >= ${inicio}::timestamp - interval '2 days'
+          AND timestamp_dados < ${fim}::timestamp
+          AND (dados->'energy' ? 'daily_yield' OR dados->'energy' ? 'total_yield')
+          AND (potencia_ativa_kw IS NULL OR potencia_ativa_kw < ${CAP_POTENCIA_GLITCH_KW})
+      ), v AS (
+        SELECT *, LAG(dy) OVER w AS dy_ant, LEAD(dy) OVER w AS dy_prox
+        FROM l WINDOW w AS (PARTITION BY eq ORDER BY ts)
+      ), r AS (
+        SELECT *, (dy_ant IS NOT NULL AND dy < dy_ant AND COALESCE(dy_prox, dy) < dy_ant) AS zerou FROM v
+      ), sg AS (
+        SELECT *, SUM(zerou::int) OVER (PARTITION BY eq ORDER BY ts) AS seg FROM r
+      ), inc AS (
+        SELECT eq, dia, tot, pot, CASE
+            WHEN dy IS NULL OR dy_ant IS NULL THEN 0
+            WHEN zerou THEN dy
+            ELSE GREATEST(dy - COALESCE(MAX(dy) OVER (PARTITION BY eq, seg ORDER BY ts
+                   ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING), dy), 0)
+          END AS d_dy
+        FROM sg
+      ), dias AS (
+        -- dia NULL = leituras antes de "inicio": só servem de base para o 1º dia
+        SELECT eq, dia, SUM(d_dy) AS e_diario, MAX(tot) AS tot_max, MAX(pot) AS pot_max
+        FROM inc GROUP BY eq, dia
+      ), comp AS (
+        SELECT *, tot_max - LAG(tot_max) OVER (PARTITION BY eq ORDER BY dia NULLS FIRST) AS e_total FROM dias
+      )
+      SELECT eq AS equipamento_id, dia::text AS dia,
+        (CASE WHEN e_total IS NOT NULL AND e_total >= 0 AND e_total <= COALESCE(pot_max, 0) * 14 + 2
+              THEN e_total ELSE e_diario END)::float8 AS energia
+      FROM comp WHERE dia IS NOT NULL`;
+    return linhas.map((l) => ({ ...l, equipamento_id: l.equipamento_id.trim(), energia: Number(l.energia) || 0 }));
   }
 
   private async guardar(linhas: LinhaDia[]): Promise<void> {
