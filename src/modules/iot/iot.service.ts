@@ -803,6 +803,7 @@ export class IoTService {
     }
 
     let tonsPivo: string[] = [];
+    let tonsAposentadas: string[] = [];
     const _projetoRow = await this.prisma.$transaction(async (tx) => {
       const existing = await tx.iot_projetos.findFirst({
         where: { id: trimmedId, deleted_at: null },
@@ -815,9 +816,15 @@ export class IoTService {
       const updateData: Prisma.iot_projetosUpdateInput = {};
       if (data.nome !== undefined) updateData.nome = data.nome;
       if (data.diagrama !== undefined) {
+        // TONs do diagrama ANTES deste save (para aposentar as que o usuário excluiu).
+        const antes = await tx.$queryRaw<Array<{ diagrama: any }>>`
+          SELECT diagrama FROM iot_projetos WHERE id = ${trimmedId}::bpchar FOR UPDATE`;
+        const tonsAntes = this.tonEquipIds(antes[0]?.diagrama as IotDiagrama | null);
         // TON e' dominio IoT: auto-cria/vincula o equipamento de cada TON (idempotente)
         // e carimba equipamento_id no JSON ANTES de salvar (unifilar/OTA/syncRelational usam).
         await this.ensureTonEquipamentos(tx, trimmedId, data.diagrama);
+        const tonsDepois = this.tonEquipIds(data.diagrama);
+        tonsAposentadas = await this.aposentarTonsRemovidas(tx, trimmedId, [...tonsAntes].filter((t) => !tonsDepois.has(t)));
         // Devices Modbus (rele/medidor/inversor) tambem viram equipamento sozinhos —
         // depois da TON, pois o topico deles deriva do topico dela.
         await this.ensureDeviceEquipamentos(tx, trimmedId, data.diagrama);
@@ -861,6 +868,7 @@ export class IoTService {
     // Fase 3 (dual-write): espelha os vínculos Modbus (io_config) do projeto para
     // iot_vinculos — DEPOIS do commit (mirror usa this.prisma, não a tx). Best-effort.
     void this.mirror.resyncProjetoModbus(trimmedId);
+    for (const t of tonsAposentadas) this.logger.log(`[iot] TON ${t} excluída do diagrama ${trimmedId}: saiu do cadastro e soltou BO/BI/AI`);
     for (const t of tonsPivo) {
       void this.mirror.resyncTonCanais(t, 'ton_bo');
       void this.mirror.resyncTonCanais(t, 'ton_bi');
@@ -935,6 +943,51 @@ export class IoTService {
       }
     }
     return [...alteradas];
+  }
+
+  /** equipamento_id das TONs de um diagrama. */
+  private tonEquipIds(diagrama: IotDiagrama | null | undefined): Set<string> {
+    const out = new Set<string>();
+    for (const c of Array.isArray(diagrama?.components) ? diagrama!.components : []) {
+      if (!String((c as { type?: string }).type ?? '').toLowerCase().startsWith('ton')) continue;
+      const id = this.rawEquipamentoId(c);
+      if (id) out.add(id);
+    }
+    return out;
+  }
+
+  /**
+   * TON excluída do diagrama (03/12/2026, GYN COMERCIO): a TON é entidade só-IoT criada PELO
+   * nó — sem o nó ela não existe. Antes o equipamento ficava vivo com as BOs/BIs presas aos
+   * pontos (o DJ seguia "vinculado" a uma TON que não existia, ela aparecia nas listas e o MAC
+   * — único — travava a placa para outro nó). Agora, no mesmo save: solta BO/BI/AI (e o espelho
+   * iot_vinculos) e tira o equipamento do cadastro (soft delete, sem MAC/tópico).
+   * Não toca TON que ainda está no diagrama de outro projeto. Devolve as aposentadas.
+   */
+  private async aposentarTonsRemovidas(tx: Prisma.TransactionClient, projetoId: string, ids: string[]): Promise<string[]> {
+    const feitas: string[] = [];
+    for (const raw of ids) {
+      const id = raw.trim();
+      if (!id) continue;
+      const eq = await tx.$queryRaw<Array<{ tipo: string | null; nome: string | null }>>`
+        SELECT e.tipo_equipamento AS tipo, te.nome AS nome FROM equipamentos e
+        LEFT JOIN tipos_equipamentos te ON te.id = e.tipo_equipamento_id
+        WHERE e.id = ${id}::bpchar AND e.deleted_at IS NULL`;
+      if (!eq[0]) continue;
+      const ehTon = /^TON/i.test(String(eq[0].tipo ?? '')) || /^TON$/i.test(String(eq[0].nome ?? '').trim());
+      if (!ehTon) continue;
+      const emOutro = await tx.$queryRaw<Array<{ n: number }>>`
+        SELECT count(*)::int AS n FROM iot_projetos
+        WHERE id <> ${projetoId}::bpchar AND deleted_at IS NULL AND diagrama::text LIKE ${'%' + id + '%'}`;
+      if ((emOutro[0]?.n ?? 0) > 0) continue;
+      await tx.$executeRaw`UPDATE ton_bo SET equipamento_ponto_id = NULL, ativo = false, deleted_at = now(), updated_at = now() WHERE ton_id = ${id}::bpchar AND deleted_at IS NULL`;
+      await tx.$executeRaw`UPDATE ton_bi SET equipamento_ponto_id = NULL, ativo = false, deleted_at = now(), updated_at = now() WHERE ton_id = ${id}::bpchar AND deleted_at IS NULL`;
+      await tx.$executeRaw`UPDATE ton_ai SET equipamento_ponto_id = NULL, ativo = false, deleted_at = now(), updated_at = now() WHERE ton_id = ${id}::bpchar AND deleted_at IS NULL`;
+      await tx.$executeRaw`UPDATE iot_vinculos SET ativo = false, deleted_at = now(), updated_at = now() WHERE fonte_equipamento_id = ${id}::bpchar AND deleted_at IS NULL`;
+      await tx.$executeRaw`UPDATE equipamentos SET deleted_at = now(), mac_address = NULL, topico_mqtt = NULL, mqtt_habilitado = false, updated_at = now() WHERE id = ${id}::bpchar AND deleted_at IS NULL`;
+      feitas.push(id);
+    }
+    return feitas;
   }
 
   async deleteProjeto(id: string, user?: ScopedUser): Promise<void> {

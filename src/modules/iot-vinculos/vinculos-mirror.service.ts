@@ -97,7 +97,71 @@ export class VinculosMirrorService {
       this.logger.log(`[vinculos] ponto ${pid} saiu de ${kind} da TON ${t} (vinculado em outro canal)`);
       await this.resyncTonCanais(t, kind);
     }
+    // ...e de qualquer relé (comando/status Modbus): o comando preferia o relé e o ponto
+    // seguia "preso" à origem antiga sem ninguém ver (03/12/2026).
+    await this.soltarPontoDosReles(kind === 'ton_bo' ? 'bo' : 'bi', pid);
     return tons;
+  }
+
+  /**
+   * Ponto vinculado a um RELÉ (modbus_bo/modbus_bi) sai das BOs/BIs de TON — um ponto, uma
+   * origem, nos dois sentidos. Devolve as TONs de onde saiu (espelho refeito aqui).
+   */
+  async soltarPontoDasTons(kind: 'ton_bo' | 'ton_bi', pontoId: string): Promise<string[]> {
+    const pid = (pontoId ?? '').trim();
+    if (!pid) return [];
+    const rows = kind === 'ton_bo'
+      ? await this.prisma.$queryRaw<Array<{ ton_id: string }>>`
+          UPDATE ton_bo SET equipamento_ponto_id = NULL, updated_at = now()
+          WHERE TRIM(equipamento_ponto_id) = ${pid} AND deleted_at IS NULL RETURNING TRIM(ton_id) AS ton_id`
+      : await this.prisma.$queryRaw<Array<{ ton_id: string }>>`
+          UPDATE ton_bi SET equipamento_ponto_id = NULL, updated_at = now()
+          WHERE TRIM(equipamento_ponto_id) = ${pid} AND deleted_at IS NULL RETURNING TRIM(ton_id) AS ton_id`;
+    const tons = [...new Set(rows.map((r) => r.ton_id.trim()))];
+    for (const t of tons) {
+      this.logger.log(`[vinculos] ponto ${pid} saiu de ${kind} da TON ${t} (vinculado a um relé)`);
+      await this.resyncTonCanais(t, kind);
+    }
+    return tons;
+  }
+
+  /**
+   * Ponto vinculado a uma BO/BI de TON sai do io_config dos relés (bo|bi) e do espelho
+   * modbus_*. O io_config vive em DUAS cópias (iot_componentes.props e o JSON do diagrama,
+   * achado pelo _cid) — as duas são limpas, senão o próximo save do diagrama o traria de volta.
+   */
+  async soltarPontoDosReles(lado: 'bo' | 'bi', pontoId: string): Promise<void> {
+    const pid = (pontoId ?? '').trim();
+    if (!pid) return;
+    await this.prisma.$executeRaw`
+      DELETE FROM iot_vinculos WHERE fonte_tipo = ${'modbus_' + lado} AND TRIM(equipamento_ponto_id) = ${pid}`;
+    const comps = await this.prisma.$queryRaw<Array<{ id: string; projeto_id: string; cid: string | null; io: any }>>`
+      SELECT TRIM(c.id) AS id, TRIM(c.projeto_id) AS projeto_id, c.props->>'_cid' AS cid, c.props->'io_config' AS io
+      FROM iot_componentes c
+      WHERE EXISTS (SELECT 1 FROM jsonb_each(COALESCE(c.props->'io_config'->${lado}, '{}'::jsonb)) kv
+                    WHERE TRIM(COALESCE(kv.value->>'ponto_id', '')) = ${pid})`;
+    for (const c of comps) {
+      const limpar = (io: any) => {
+        if (!io || typeof io !== 'object' || !io[lado] || typeof io[lado] !== 'object') return io;
+        const m: Record<string, any> = { ...io[lado] };
+        for (const [k, v] of Object.entries(m)) if (String((v as any)?.ponto_id ?? '').trim() === pid) delete m[k];
+        return { ...io, [lado]: m };
+      };
+      await this.prisma.$transaction(async (tx) => {
+        await tx.$executeRaw`
+          UPDATE iot_componentes SET props = jsonb_set(props, '{io_config}', ${JSON.stringify(limpar(c.io))}::jsonb), updated_at = now()
+          WHERE TRIM(id) = ${c.id}`;
+        if (!c.cid) return;
+        const proj = await tx.$queryRaw<Array<{ diagrama: any }>>`
+          SELECT diagrama FROM iot_projetos WHERE id = ${c.projeto_id}::bpchar FOR UPDATE`;
+        const d = proj[0]?.diagrama;
+        const alvo = Array.isArray(d?.components) ? d.components.find((x: any) => String(x.id) === c.cid) : null;
+        if (!alvo?.props?.io_config) return;
+        alvo.props = { ...alvo.props, io_config: limpar(alvo.props.io_config) };
+        await tx.$executeRaw`UPDATE iot_projetos SET diagrama = ${JSON.stringify(d)}::jsonb, updated_at = now() WHERE id = ${c.projeto_id}::bpchar`;
+      });
+      this.logger.log(`[vinculos] ponto ${pid} saiu do io_config.${lado} do relé ${c.id} (vinculado a uma TON)`);
+    }
   }
 
   // ==========================================================================
@@ -234,6 +298,7 @@ export class VinculosMirrorService {
           // Ponto precisa existir (FK). Se não existir, pula silenciosamente.
           const existe = await this.prisma.equipamento_pontos.findFirst({ where: { id: ponto, deleted_at: null }, select: { id: true } });
           if (!existe) continue;
+          await this.soltarPontoDasTons('ton_bi', ponto);   // um ponto, uma origem
           const papel = /aberto/i.test(chave) ? 'aberto' : /fechado/i.test(chave) ? 'fechado' : null;
           const params = { ...val }; delete params.equipamento_id; delete params.ponto_id;
           await this.prisma.$executeRaw`
@@ -268,6 +333,7 @@ export class VinculosMirrorService {
       if (!ponto) continue;
       const existe = await this.prisma.equipamento_pontos.findFirst({ where: { id: ponto, deleted_at: null }, select: { id: true } });
       if (!existe) continue;
+      await this.soltarPontoDasTons('ton_bo', ponto);   // um ponto, uma origem
       const params = { ...val };
       delete (params as any).equipamento_id;
       delete (params as any).ponto_id;
