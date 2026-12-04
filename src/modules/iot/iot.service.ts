@@ -204,7 +204,16 @@ export class IoTService {
         SELECT ep.nome AS ponto, TRIM(ep.id) AS ponto_id, tb.bo_numero, tb.pulso_ms, TRIM(tb.ton_id) AS ton_id
         FROM equipamento_pontos ep
         JOIN ton_bo tb ON TRIM(tb.equipamento_ponto_id) = TRIM(ep.id) AND tb.ativo = true AND tb.deleted_at IS NULL
-        WHERE TRIM(ep.equipamento_id) = ${id} AND ep.tipo = 'comando' AND ep.ativo = true AND ep.deleted_at IS NULL`,
+        WHERE TRIM(ep.equipamento_id) = ${id} AND ep.tipo = 'comando' AND ep.ativo = true AND ep.deleted_at IS NULL
+        UNION ALL
+        -- DJ comandado pelo RELÉ de proteção (coil Modbus, ex.: URP6000 na GYN): sem ton_bo,
+        -- o vínculo é modbus_bo. Sem isto o sheet mostrava Abrir/Fechar desabilitado.
+        -- bo_numero/pulso_ms = 0 (o pulso é do relé); ton_id = o relé (fonte do vínculo).
+        SELECT ep.nome AS ponto, TRIM(ep.id) AS ponto_id, 0 AS bo_numero, 0 AS pulso_ms, TRIM(v.fonte_equipamento_id) AS ton_id
+        FROM equipamento_pontos ep
+        JOIN iot_vinculos v ON v.equipamento_ponto_id = ep.id AND v.fonte_tipo = 'modbus_bo' AND v.ativo = true AND v.deleted_at IS NULL
+        WHERE TRIM(ep.equipamento_id) = ${id} AND ep.tipo = 'comando' AND ep.ativo = true AND ep.deleted_at IS NULL
+          AND NOT EXISTS (SELECT 1 FROM ton_bo tb2 WHERE TRIM(tb2.equipamento_ponto_id) = TRIM(ep.id) AND tb2.ativo = true AND tb2.deleted_at IS NULL)`,
       this.statusPontosDoDisjuntor(id),
     ]);
     const [cadastro, manobras, pmHoje] = await Promise.all([
