@@ -1942,6 +1942,12 @@ export class MqttService extends EventEmitter implements OnModuleInit, OnModuleD
       } else {
         // Adicionar ao buffer para outros equipamentos (inversores, etc)
         this.addToBuffer(equipamentoId, timestampDados, dados, qualidade);
+        // Estado discreto mudou (DJ aberto/fechado, seletora Local/Remoto)? Grava JÁ — o buffer
+        // de 1 min fazia a tela levar ~65 s para mostrar a troca, mesmo com a TON publicando na hora.
+        if (this.estadoDiscretoMudou(equipamentoId, dados)) {
+          const buf = this.buffers.get(equipamentoId);
+          if (buf) await this.flushBuffer(equipamentoId, buf).catch((e) => console.error(`❌ [Buffer] flush por mudança de estado (${equipamentoId}):`, e));
+        }
       }
 
       // Emitir evento para WebSocket (com dados em tempo real)
@@ -2681,6 +2687,26 @@ export class MqttService extends EventEmitter implements OnModuleInit, OnModuleD
   /**
    * Adiciona dados ao buffer de agregação
    */
+  /** Campos de ESTADO (0/1) cuja troca precisa aparecer na hora — não esperam o flush de 1 min. */
+  private static readonly CAMPOS_ESTADO = ['dj_aberto', 'dj_fechado', 'sel_local', 'sel_remoto', 'local', 'remoto', 'mola_carregada'];
+  private ultimoEstado = new Map<string, string>();
+
+  /** true quando algum campo de estado mudou desde a última mensagem deste equipamento (a 1ª só memoriza). */
+  private estadoDiscretoMudou(equipamentoId: string, dados: any): boolean {
+    if (!dados || typeof dados !== 'object') return false;
+    const partes: string[] = [];
+    for (const k of MqttService.CAMPOS_ESTADO) {
+      const v = dados[k];
+      if (v === undefined || v === null || v === '') continue;
+      partes.push(`${k}=${Number(v) > 0.5 ? 1 : 0}`);
+    }
+    if (partes.length === 0) return false;
+    const assinatura = partes.join(',');
+    const anterior = this.ultimoEstado.get(equipamentoId);
+    this.ultimoEstado.set(equipamentoId, assinatura);
+    return anterior !== undefined && anterior !== assinatura;
+  }
+
   private addToBuffer(
     equipamentoId: string,
     timestamp: Date,
