@@ -2688,7 +2688,7 @@ export class MqttService extends EventEmitter implements OnModuleInit, OnModuleD
    * Adiciona dados ao buffer de agregação
    */
   /** Campos de ESTADO (0/1) cuja troca precisa aparecer na hora — não esperam o flush de 1 min. */
-  private static readonly CAMPOS_ESTADO = ['dj_aberto', 'dj_fechado', 'sel_local', 'sel_remoto', 'local', 'remoto', 'mola_carregada'];
+  private static readonly CAMPOS_ESTADO = ['dj_aberto', 'dj_fechado', 'sel_local', 'sel_remoto', 'local', 'remoto', 'mola_carregada', 'lib_86'];
   private ultimoEstado = new Map<string, string>();
 
   /** true quando algum campo de estado mudou desde a última mensagem deste equipamento (a 1ª só memoriza). */
