@@ -1,0 +1,149 @@
+import { Injectable, Logger } from '@nestjs/common';
+import { Interval } from '@nestjs/schedule';
+import { PrismaService } from '@/core';
+
+/** Chave do advisory lock deste tick (única entre os serviços com tick). */
+const LOCK_KEY = 71_205_001;
+/** Leitura do relé mais velha que isso não decide nada (relé/TON offline ≠ proteção normalizou). */
+const FRESCO_MS = 5 * 60_000;
+
+/**
+ * Funções de proteção pelas bandeirolas que o relé publica (URP6000: f27a, f51n, f86, fba…).
+ * Fase no sufixo (a/b/c/n). Mesma tabela da ficha do DJ (DisjuntorSheet.tsx, PROTECOES).
+ */
+const PROTECOES: Array<{ re: RegExp; codigo: string; nome: string; severidade: 'ALTA' | 'CRITICA' }> = [
+  { re: /^f27([abcn])?$/, codigo: '27', nome: '27 · Subtensão', severidade: 'CRITICA' },
+  { re: /^f59([abcn])?$/, codigo: '59', nome: '59 · Sobretensão', severidade: 'CRITICA' },
+  { re: /^f50([abcn])?$/, codigo: '50', nome: '50 · Sobrecorrente instantânea', severidade: 'CRITICA' },
+  { re: /^f51([abcn])?$/, codigo: '51', nome: '51 · Sobrecorrente temporizada', severidade: 'CRITICA' },
+  { re: /^f67([abcn])?$/, codigo: '67', nome: '67 · Direcional de sobrecorrente', severidade: 'CRITICA' },
+  { re: /^f32([abcn])?$/, codigo: '32', nome: '32 · Direcional de potência', severidade: 'CRITICA' },
+  { re: /^f46()$/, codigo: '46', nome: '46 · Desequilíbrio de corrente', severidade: 'CRITICA' },
+  { re: /^f47()$/, codigo: '47', nome: '47 · Sequência de fase', severidade: 'CRITICA' },
+  { re: /^f78()$/, codigo: '78', nome: '78 · Salto vetorial', severidade: 'CRITICA' },
+  { re: /^f81()$/, codigo: '81', nome: '81 · Frequência', severidade: 'CRITICA' },
+  { re: /^f86()$/, codigo: '86', nome: '86 · Bloqueio (selo de trip)', severidade: 'CRITICA' },
+  { re: /^fba()$/, codigo: 'fba', nome: 'Falha da bobina de abertura', severidade: 'ALTA' },
+];
+
+export interface ProtecaoAtiva { codigo: string; nome: string; severidade: 'ALTA' | 'CRITICA'; fases: string[] }
+
+/** Proteções atuadas numa telemetria de relé. `lib_86 = 0` (RL2 caído) = 86 do painel BLOQUEADO. */
+export function protecoesAtivas(d: Record<string, unknown> | null | undefined): Map<string, ProtecaoAtiva> {
+  const out = new Map<string, ProtecaoAtiva>();
+  if (!d) return out;
+  if (d.lib_86 != null && !Number(d.lib_86)) {
+    out.set('86_painel', { codigo: '86_painel', nome: '86 · Bloqueio do painel (RL2)', severidade: 'CRITICA', fases: [] });
+  }
+  for (const [k, v] of Object.entries(d)) {
+    if (!Number(v)) continue;
+    for (const p of PROTECOES) {
+      const m = p.re.exec(k);
+      if (!m) continue;
+      const a = out.get(p.codigo) ?? { codigo: p.codigo, nome: p.nome, severidade: p.severidade, fases: [] };
+      if (m[1]) a.fases.push(m[1].toUpperCase());
+      out.set(p.codigo, a);
+      break;
+    }
+  }
+  for (const a of out.values()) a.fases.sort();
+  return out;
+}
+
+/** Algum campo de proteção na telemetria? (separa relé de proteção de qualquer outro equipamento) */
+export function ehTelemetriaDeRele(d: Record<string, unknown> | null | undefined): boolean {
+  if (!d) return false;
+  return Object.keys(d).some((k) => k === 'lib_86' || PROTECOES.some((p) => p.re.test(k)));
+}
+
+interface Aberto { id: string; snapshot: Record<string, any> }
+
+/**
+ * Alarmes de PROTEÇÃO ATUADA do relé (pedido 07/12, GYN COMERCIO): cada função atuada
+ * (bandeirola do relé, ou 86 do painel pelo RL2) vira uma linha em logs_mqtt
+ * (tipo 'alerta', dados_snapshot.kind = 'protecao_rele', .codigo) — aparece em "Alarmes ativos"
+ * como os demais. Um aberto por relé e função; resolve sozinho quando a bandeirola volta a 0
+ * (reset). Leitura velha não abre nem resolve. NÃO notifica (nenhum envio WhatsApp/e-mail).
+ */
+@Injectable()
+export class ProtecaoReleAlarmeService {
+  private readonly logger = new Logger('ProtecaoReleAlarme');
+  private rodando = false;
+
+  constructor(private readonly prisma: PrismaService) {}
+
+  @Interval(30_000)
+  async tick() {
+    if (this.rodando || process.env.PROTECAO_RELE_ALARME === 'off') return;
+    this.rodando = true;
+    try {
+      const lock = await this.prisma.$queryRaw<Array<{ ok: boolean }>>`SELECT pg_try_advisory_lock(${LOCK_KEY}) AS ok`;
+      if (!lock[0]?.ok) return;
+      try {
+        await this.avaliarTodos();
+      } finally {
+        await this.prisma.$queryRaw`SELECT pg_advisory_unlock(${LOCK_KEY})`;
+      }
+    } catch (e: any) {
+      this.logger.warn(`[protecao-rele] tick: ${e?.message ?? e}`);
+    } finally {
+      this.rodando = false;
+    }
+  }
+
+  async avaliarTodos(agora = Date.now()) {
+    // Última leitura de cada equipamento que publicou campo de proteção na última hora.
+    const rows = await this.prisma.$queryRaw<Array<{ id: string; nome: string | null; ts: Date; dados: any }>>`
+      SELECT DISTINCT ON (d.equipamento_id) TRIM(d.equipamento_id) AS id, e.nome, d.timestamp_dados AS ts, d.dados
+      FROM equipamentos_dados d
+      JOIN equipamentos e ON e.id = d.equipamento_id AND e.deleted_at IS NULL
+      WHERE d.timestamp_dados > (now() AT TIME ZONE 'UTC') - interval '60 minutes'
+        AND (d.dados ? 'lib_86' OR d.dados ? 'f86' OR d.dados ? 'f27a' OR d.dados ? 'f51a' OR d.dados ? 'f50a')
+      ORDER BY d.equipamento_id, d.timestamp_dados DESC`;
+    if (!rows.length) return;
+    const abertos = await this.abertos();
+    for (const r of rows) {
+      try {
+        const ts = r.ts instanceof Date ? r.ts.getTime() : new Date(`${String(r.ts).replace(' ', 'T')}Z`).getTime();
+        if (!Number.isFinite(ts) || agora - ts > FRESCO_MS) continue; // velha: não decide
+        if (!ehTelemetriaDeRele(r.dados)) continue;
+        await this.avaliar(r.id, r.nome?.trim() || 'Relé', r.dados, abertos);
+      } catch (e: any) {
+        this.logger.warn(`[protecao-rele] ${r.id}: ${e?.message ?? e}`);
+      }
+    }
+  }
+
+  private async avaliar(id: string, nome: string, dados: Record<string, unknown>, abertos: Map<string, Aberto>) {
+    const ativas = protecoesAtivas(dados);
+    for (const p of ativas.values()) {
+      if (abertos.has(`${id}|${p.codigo}`)) continue;
+      const fases = p.fases.length ? ` (fase${p.fases.length > 1 ? 's' : ''} ${p.fases.join(', ')})` : '';
+      const txt = p.codigo === '86_painel' ? 'BLOQUEADO' : 'atuada';
+      await this.prisma.logs_mqtt.create({
+        data: {
+          tipo: 'alerta', equipamento_id: id, severidade: p.severidade,
+          mensagem: `${nome}: ${p.nome} ${txt}${fases}`.slice(0, 500),
+          dados_snapshot: { kind: 'protecao_rele', codigo: p.codigo, fases: p.fases, desde: new Date().toISOString() } as any,
+        },
+      });
+      this.logger.warn(`[protecao-rele] alarme aberto: ${nome} ${p.nome}${fases}`);
+    }
+    for (const [chave, a] of abertos) {
+      const [eq, codigo] = chave.split('|');
+      if (eq !== id || ativas.has(codigo)) continue;
+      const snap = { ...a.snapshot, normalizado_em: new Date().toISOString(), normalizado_por: 'Bandeirola normalizou (reset do relé)' };
+      await this.prisma.$executeRaw`
+        UPDATE logs_mqtt SET resolvido_em = now(), dados_snapshot = ${JSON.stringify(snap)}::jsonb WHERE id = ${a.id}::bpchar`;
+      this.logger.log(`[protecao-rele] resolvido: ${nome} ${codigo}`);
+    }
+  }
+
+  private async abertos(): Promise<Map<string, Aberto>> {
+    const rows = await this.prisma.$queryRaw<any[]>`
+      SELECT TRIM(id) AS id, TRIM(equipamento_id) AS equipamento_id, dados_snapshot
+      FROM logs_mqtt
+      WHERE tipo = 'alerta' AND resolvido_em IS NULL AND (dados_snapshot->>'kind') = 'protecao_rele'`;
+    return new Map(rows.map((r) => [`${r.equipamento_id}|${r.dados_snapshot?.codigo}`, { id: r.id, snapshot: r.dados_snapshot ?? {} }]));
+  }
+}
