@@ -94,6 +94,18 @@ describe('PivoTonService', () => {
     expect(await montar(LAB, respostaPadrao, { de: 'SOFT', pontos: SOFT.map((p) => ({ ...p, mac: null })) }).svc.alvo('PIV')).toBeNull();
   });
 
+  // 08/12/2026, Pivô 11: o cabo único de ligar/segurança rompeu — a BO01 da TON da bomba fica ALTA
+  // enquanto o pivô quer a bomba (Ligar com pulso_ms = 0) e não há Desligar.
+  it('alvo: Ligar mantido (pulso 0) na TON da bomba → bomba remota mantida, sem Desligar', async () => {
+    const mantido = [{ nome: 'Ligar', ton: 'TB', bo: 1, pulso_ms: 0, mac: '28:37:2F:9D:82:C0' }];
+    expect((await montar(LAB, respostaPadrao, { de: 'SOFT', pontos: mantido }).svc.alvo('PIV'))!.bomba)
+      .toEqual({ mac: '28:37:2F:9D:82:C0', liga: 1, desliga: 0, pulso: 0 });
+    const m = montar(LAB, respostaPadrao, { de: 'SOFT', pontos: mantido });
+    const alvo = (await m.svc.alvo('PIV'))!;
+    await (m.svc as any).garantirConfig(exec('01KXYZABCDEFGH12345678ABCD', 'girar_direita').x, alvo);
+    expect(m.cmds.filter((c) => c.startsWith('pivo bomba'))).toEqual(['pivo bomba 28:37:2F:9D:82:C0 1 0 0']);
+  });
+
   it('garantirBomba: manda "pivo bomba" uma vez antes do cfg; sem bomba remota não manda nada (firmware antigo)', async () => {
     const { svc, cmds } = montar(LAB, respostaPadrao, { de: 'SOFT', pontos: SOFT });
     const alvo = (await svc.alvo('PIV'))!;

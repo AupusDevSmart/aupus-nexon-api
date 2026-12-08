@@ -392,7 +392,11 @@ export class PivoTonService implements OnModuleInit {
     if (!liga) return null;
     const desl = rows.find((r) => /deslig|parar|stop/.test(norm(r.nome)) && r.ton === liga.ton && r.bo !== liga.bo);
     const mac = liga.mac && /^([0-9A-F]{2}:){5}[0-9A-F]{2}$/.test(liga.mac) ? liga.mac : null;
-    if (!desl || !mac) return null;
+    if (!mac) return null;
+    // Ligar MANTIDO (pulso_ms = 0, 08/12/2026 Pivô 11: a BO01 da TON da bomba substitui o cabo único de
+    // ligar/segurança): alta enquanto o pivô quer a bomba, sem Desligar. Firmware: "pivo bomba <MAC> <bo> 0 0".
+    if (liga.pulso_ms === 0) return { tonId: liga.ton, mac, liga: liga.bo, desliga: 0, pulso: 0 };
+    if (!desl) return null;
     return { tonId: liga.ton, mac, liga: liga.bo, desliga: desl.bo, pulso: clamp(liga.pulso_ms || 1000, 100, 10000) };
   }
 
