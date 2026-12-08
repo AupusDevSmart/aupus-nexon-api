@@ -24,7 +24,7 @@ function montar(pontos: any[], resposta: (cmd: string) => string | Error, bomba?
     $queryRaw: jest.fn(async (s: TemplateStringsArray) => {
       const sql = s.join('?');
       if (sql.includes("bombeamento->>'bomba_de'")) return bomba ? [{ de: bomba.de }] : [];
-      if (sql.includes('FROM equipamento_pontos') && sql.includes('mac_address')) return bomba?.pontos ?? [];
+      if (sql.includes('FROM equipamento_pontos') && sql.includes('mac_address') && !sql.includes('bo_mac')) return bomba?.pontos ?? [];
       if (sql.includes('FROM equipamento_pontos')) return pontos.map((p) => ({ bo_ton: null, bo: null, bi_ton: null, bi: null, inv: null, ...p }));
       return [];
     }),
@@ -104,6 +104,18 @@ describe('PivoTonService', () => {
     const alvo = (await m.svc.alvo('PIV'))!;
     await (m.svc as any).garantirConfig(exec('01KXYZABCDEFGH12345678ABCD', 'girar_direita').x, alvo);
     expect(m.cmds.filter((c) => c.startsWith('pivo bomba'))).toEqual(['pivo bomba 28:37:2F:9D:82:C0 1 0 0']);
+  });
+
+  // 08/12/2026 (decisão do usuário): tudo pelo modal do PIVÔ — o Bombeamento do próprio Pivô 11 vai na
+  // BO01 da TON do bombeamento (outra TON), ON/OFF. Sem equipamento de bomba (SS só visual).
+  it('alvo: Bombeamento do pivô em OUTRA TON (ON/OFF) → bomba remota mantida; com pulso → servidor', async () => {
+    const remoto = LAB.map((p) => (p.nome === 'Bombeamento' ? { ...p, bo_ton: 'TB', bo: 1, pulso_ms: 0, bo_mac: '28:37:2F:9D:82:C0' } : p));
+    expect(await montar(remoto, respostaPadrao).svc.alvo('PIV')).toEqual({ tonId: 'T', bo: [0, 2, 3, 4, 5, 6], bi: [1, 2, 3, 4, 5, 6], inv: '000010', ligado: 0,
+      bomba: { mac: '28:37:2F:9D:82:C0', liga: 1, desliga: 0, pulso: 0 } });
+    const comPulso = remoto.map((p) => (p.nome === 'Bombeamento' ? { ...p, pulso_ms: 1000 } : p));
+    expect(await montar(comPulso, respostaPadrao).svc.alvo('PIV')).toBeNull();
+    const semMac = remoto.map((p) => (p.nome === 'Bombeamento' ? { ...p, bo_mac: null } : p));
+    expect(await montar(semMac, respostaPadrao).svc.alvo('PIV')).toBeNull();
   });
 
   it('garantirBomba: manda "pivo bomba" uma vez antes do cfg; sem bomba remota não manda nada (firmware antigo)', async () => {

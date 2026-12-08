@@ -320,10 +320,12 @@ export class PivoTonService implements OnModuleInit {
    * giro (dir/esq) e percentímetro obrigatórios; todas as BOs do pivô numa TON só; firmware novo.
    */
   async alvo(pivoId: string, user?: Autor, cliente?: ClienteInfo): Promise<AlvoTon | null> {
-    const rows = await this.prisma.$queryRaw<Array<{ tipo: string; nome: string; bo_ton: string | null; bo: number | null; bi_ton: string | null; bi: number | null; inv: boolean | null }>>`
-      SELECT p.tipo, p.nome, TRIM(b.ton_id) AS bo_ton, b.bo_numero AS bo, TRIM(i.ton_id) AS bi_ton, i.bi_numero AS bi, i.invertido AS inv
+    const rows = await this.prisma.$queryRaw<Array<{ tipo: string; nome: string; bo_ton: string | null; bo: number | null; bi_ton: string | null; bi: number | null; inv: boolean | null; pulso_ms: number | null; bo_mac: string | null }>>`
+      SELECT p.tipo, p.nome, TRIM(b.ton_id) AS bo_ton, b.bo_numero AS bo, TRIM(i.ton_id) AS bi_ton, i.bi_numero AS bi, i.invertido AS inv,
+             b.pulso_ms, UPPER(TRIM(tb.mac_address)) AS bo_mac
       FROM equipamento_pontos p
       LEFT JOIN ton_bo b ON b.equipamento_ponto_id = p.id AND b.deleted_at IS NULL AND b.ativo
+      LEFT JOIN equipamentos tb ON tb.id = b.ton_id
       LEFT JOIN ton_bi i ON i.equipamento_ponto_id = p.id AND i.deleted_at IS NULL AND i.ativo
       WHERE p.equipamento_id = ${pivoId}::bpchar AND p.deleted_at IS NULL AND p.ativo`;
     const BO: Array<[number, RegExp]> = [[5, /canha/], [1, /valvul|solenoid/], [4, /percent/], [3, /esquerd|anti.?horario/], [2, /direit|horario/], [0, /^(?!.*deslig).*(bomb|ligar)/]];
@@ -332,6 +334,7 @@ export class PivoTonService implements OnModuleInit {
     const tonsBo = new Set<string>();
     let tonGiro: string | null = null;
     let ligado = 0, tonLigado: string | null = null;
+    let bombaPropria: (typeof rows)[number] | null = null;
     // Bomba de outro equipamento (sistema conjugado / bombeamento): o Bombeamento do próprio pivô não vale.
     const cfgRow = await this.prisma.$queryRaw<Array<{ de: string | null }>>`
       SELECT TRIM(bombeamento->>'bomba_de') AS de FROM pivo_config WHERE equipamento_id = ${pivoId}::bpchar LIMIT 1`.catch(() => []);
@@ -341,6 +344,8 @@ export class PivoTonService implements OnModuleInit {
       if (r.tipo === 'comando' && r.bo_ton && r.bo) {
         const papel = BO.find(([, re]) => re.test(n))?.[0];
         if (papel === 0 && bombaDe) continue;
+        // Bombeamento do próprio pivô: decide depois (pode estar na TON do bombeamento — bomba remota).
+        if (papel === 0) { if (!bombaPropria) bombaPropria = r; continue; }
         // "Pivo_ligado" (26/11, Pivô 11): saída fora dos 6 papéis, alta enquanto o pivô está ligado.
         if (papel === undefined && /ligad/.test(n) && !ligado) { ligado = r.bo; tonLigado = r.bo_ton; continue; }
         if (papel === undefined || bo[papel]) continue;
@@ -351,6 +356,22 @@ export class PivoTonService implements OnModuleInit {
     }
     if (!tonGiro || tonsBo.size !== 1 || !bo[2] || !bo[3] || !bo[4]) return null;
     let bomba: AlvoTon['bomba'] = null;
+    if (bombaPropria) {
+      const b = bombaPropria;
+      if (b.bo_ton === tonGiro) {
+        if (!bo.includes(b.bo!)) bo[0] = b.bo!;
+      } else {
+        // 08/12/2026, Pivô 11: o Bombeamento do PIVÔ ligado na BO da TON do bombeamento (cabo único de
+        // ligar/segurança rompido). Só em ON/OFF (pulso 0 = mantido, a TON do pivô renova e a outra
+        // derruba sozinha sem renovação); pulso aqui não tem Desligar → sequência fica no servidor.
+        const mac = b.bo_mac && /^([0-9A-F]{2}:){5}[0-9A-F]{2}$/.test(b.bo_mac) ? b.bo_mac : null;
+        if (!mac || (b.pulso_ms ?? 0) !== 0) {
+          this.logger.warn(`[pivo-ton] ${pivoId}: Bombeamento em outra TON precisa de MAC nela e saída ON/OFF (pulso 0) — sequência fica no servidor`);
+          return null;
+        }
+        bomba = { mac, liga: b.bo!, desliga: 0, pulso: 0 };
+      }
+    }
     if (bombaDe) {
       const b = await this.bombaDoDono(bombaDe);
       if (!b) {
