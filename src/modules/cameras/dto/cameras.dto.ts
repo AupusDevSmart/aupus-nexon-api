@@ -406,6 +406,13 @@ export class MarcarLidosDto {
   camera_id?: string;
 }
 
+/** NEXON-179: apagar a instalação inteira de um aparelho exige digitar o nome dele. */
+export class ApagarInstalacaoDto {
+  @IsString()
+  @MaxLength(120)
+  confirmar_nome!: string;
+}
+
 export class ListarAgentesDto {
   @IsString()
   @IsNotEmpty()

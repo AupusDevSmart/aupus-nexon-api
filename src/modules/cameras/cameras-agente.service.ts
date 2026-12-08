@@ -35,7 +35,7 @@ import {
 import { CamerasStorageService } from './cameras-storage.service';
 import type { AgenteInfo, Usuario } from './cameras.tipos';
 import type { ClassificacaoEventoDto, EventoAgenteDto, FimEventoDto, HeartbeatDto, MiniaturaDto, ResultadoComandoDto } from './dto/cameras-agente.dto';
-import type { CriarAgenteDto, ListarAgentesDto } from './dto/cameras.dto';
+import type { ApagarInstalacaoDto, CriarAgenteDto, ListarAgentesDto } from './dto/cameras.dto';
 
 /**
  * Agentes locais (nexon-camera-agent): cadastro pelo admin (cadastroTecnico) e as rotas que o
@@ -284,6 +284,87 @@ export class CamerasAgenteService {
       extra: { agente: { id: a.id, nome: a.nome }, acao: 'removido', cameras_desvinculadas: desvinculadas.count },
     });
     return { id: a.id, removido: true, cameras_desvinculadas: desvinculadas.count };
+  }
+
+  /**
+   * POST /cameras/agentes/:id/apagar-instalacao (NEXON-179) — só admin, com o nome do aparelho digitado.
+   * Apaga tudo o que o aparelho trouxe: câmeras (excluídas, sem miniatura), eventos com foto e clipe,
+   * comandos e trechos gravados, câmeras encontradas na rede e o próprio aparelho. O token deixa de valer:
+   * o Raspberry recebe 401, esquece o vínculo e volta a mostrar o código de pareamento.
+   * O que fica: a auditoria (com a lista do que foi apagado) e o HD do Raspberry, que apaga o que passa de 7 dias.
+   */
+  async apagarInstalacao(id: string, dto: ApagarInstalacaoDto, user?: Usuario, cliente?: ClienteInfo) {
+    if (!user || papelCanonico(user.role) !== 'admin') throw new ForbiddenException('Só o administrador apaga a instalação de câmeras');
+    const a = await this.buscarAgente(id, user);
+    if ((dto.confirmar_nome ?? '').trim().toLowerCase() !== a.nome.trim().toLowerCase()) {
+      throw new BadRequestException(`Digite o nome do aparelho ("${a.nome}") para confirmar`);
+    }
+    const agora = new Date();
+    const cameras = await this.prisma.cameras.findMany({
+      where: { agente_id: a.id, deleted_at: null },
+      select: { id: true, nome: true, ip: true, mac: true, canal: true, unidade_id: true },
+    });
+    const camIds = cameras.map((c) => c.id);
+    const [eventos, comandos] = await Promise.all([
+      camIds.length
+        ? this.prisma.cameras_eventos.findMany({ where: { camera_id: { in: camIds } }, select: { id: true, snapshot_path: true, clipe_path: true } })
+        : Promise.resolve([] as { id: string; snapshot_path: string | null; clipe_path: string | null }[]),
+      this.prisma.cameras_comandos.findMany({ where: { agente_id: a.id }, select: { id: true } }),
+    ]);
+    const [ev, cmd, desc, cams] = await this.prisma.$transaction([
+      this.prisma.cameras_eventos.deleteMany({ where: { camera_id: { in: camIds } } }),
+      this.prisma.cameras_comandos.deleteMany({ where: { agente_id: a.id } }),
+      this.prisma.cameras_descobertas.deleteMany({ where: { agente_id: a.id } }),
+      this.prisma.cameras.updateMany({
+        where: { id: { in: camIds } },
+        data: { deleted_at: agora, ativa: false, publicando: false },
+      }),
+      this.prisma.cameras_agentes.update({ where: { id: a.id }, data: { deleted_at: agora, ativo: false, sistema: Prisma.DbNull } }),
+    ]);
+    // arquivos depois do banco: arquivo que sobrar não aparece em lugar nenhum; registro sem arquivo daria erro na tela
+    let arquivos = 0;
+    const remover = async (caminho: string | null | undefined) => {
+      if (!caminho) return;
+      try {
+        await this.storage.remover(caminho);
+        arquivos++;
+      } catch (e) {
+        this.logger.warn(`[cameras] apagar instalação ${a.nome}: arquivo ${caminho} não apagado: ${(e as Error).message}`);
+      }
+    };
+    for (const c of cameras) await remover(this.storage.caminhoMiniatura(c.id));
+    for (const e of eventos) {
+      await remover(e.snapshot_path);
+      await remover(e.clipe_path);
+    }
+    for (const c of comandos) await remover(this.storage.caminhoTrecho(c.id));
+
+    const ctx = await this.auditoria.contextoUnidade(a.unidade_id);
+    const local = `${ctx.unidade?.nome ?? a.unidade_id}${ctx.planta ? ` (${ctx.planta.nome})` : ''}`;
+    await this.auditoria.registrar('camera_instalacao_apagada', {
+      mensagem: `Instalação de câmeras apagada: aparelho "${a.nome}", ${cams.count} câmera(s), ${ev.count} evento(s) — ${local}`,
+      user,
+      cliente,
+      unidade: ctx.unidade,
+      planta: ctx.planta,
+      objetoTipo: 'camera_agente',
+      objetoId: a.id,
+      extra: {
+        acao: 'instalacao_apagada',
+        agente: { id: a.id, nome: a.nome, host: a.host, versao: a.versao, ultimo_contato_em: a.ultimo_contato_em?.toISOString() ?? null },
+        cameras: cameras.map((c) => ({ id: c.id, nome: c.nome, ip: c.ip, mac: c.mac, canal: c.canal })),
+        apagados: { cameras: cams.count, eventos: ev.count, comandos: cmd.count, descobertas: desc.count, arquivos },
+      },
+    });
+    return {
+      id: a.id,
+      apagado: true,
+      cameras: cams.count,
+      eventos: ev.count,
+      comandos: cmd.count,
+      descobertas: desc.count,
+      arquivos,
+    };
   }
 
   private async buscarAgente(id: string, user?: Usuario) {
