@@ -62,6 +62,7 @@ export type AcaoAuditoria =
   | 'camera_comando'
   | 'camera_config'
   | 'camera_agente'
+  | 'camera_instalacao_apagada'
   | 'camera_agente_token'
   // NEXON-108: aparelho pareado por código (agente criado sem copiar token)
   | 'camera_agente_pareado'

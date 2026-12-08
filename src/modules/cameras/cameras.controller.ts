@@ -30,6 +30,7 @@ import {
   AcionarDto,
   ArmarDto,
   ConfigUnidadeDto,
+  ApagarInstalacaoDto,
   CriarAgenteDto,
   CriarCameraDto,
   EditarCameraDto,
@@ -281,6 +282,21 @@ export class CamerasController {
   @Delete('agentes/:id')
   removerAgente(@Param('id') id: string, @CurrentUser() user?: Usuario, @Cliente() cliente?: ClienteInfo) {
     return this.agentes.remover(id, user, cliente);
+  }
+
+  @Post('agentes/:id/apagar-instalacao')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({
+    summary:
+      'Só admin: apaga a instalação inteira do aparelho (aparelho, câmeras, eventos, fotos, clipes, trechos e câmeras encontradas). O Raspberry volta a mostrar o código de pareamento.',
+  })
+  apagarInstalacao(
+    @Param('id') id: string,
+    @Body() dto: ApagarInstalacaoDto,
+    @CurrentUser() user?: Usuario,
+    @Cliente() cliente?: ClienteInfo,
+  ) {
+    return this.agentes.apagarInstalacao(id, dto, user, cliente);
   }
 
   // ---------------------------------------------------------------------------
