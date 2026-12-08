@@ -127,6 +127,15 @@ export class HeartbeatDto {
   @ValidateNested({ each: true })
   @Type(() => HeartbeatDescobertaDto)
   descobertas?: HeartbeatDescobertaDto[];
+
+  /**
+   * NEXON-179: memória e armazenamento do aparelho
+   * ({ memoria: { total_mb, usada_mb, disponivel_mb }, armazenamento|hd: { total_gb, usado_gb, livre_gb } }).
+   * Saneado por normalizarSistemaAgente (valor ruim vira null, não derruba o heartbeat). Ausente = não mexe.
+   */
+  @IsOptional()
+  @IsObject()
+  sistema?: Record<string, unknown>;
 }
 
 /** multipart: campo camera_id + arquivo `arquivo` (JPEG). */

@@ -9,6 +9,8 @@ import { CamerasEventosService } from './cameras-eventos.service';
 import { CamerasMidiaService } from './cameras-midia.service';
 import {
   agenteOnline,
+  apresentarSistemaAgente,
+  normalizarSistemaAgente,
   analiseNovaCamera,
   gerarSenhaCamera,
   normalizarGravacaoConfig,
@@ -84,6 +86,8 @@ export class CamerasAgenteService {
       cameras: totalCameras,
       /** NEXON-108: câmeras encontradas na rede (24 h) que ainda não foram cadastradas. */
       descobertas_pendentes: pendentes,
+      /** NEXON-179: memória e armazenamento do último heartbeat (null = aparelho ainda não mandou). */
+      sistema: apresentarSistemaAgente(a.sistema),
       token_gerado_em: a.token_gerado_em,
       created_at: a.created_at,
       updated_at: a.updated_at,
@@ -347,6 +351,9 @@ export class CamerasAgenteService {
         ultimo_contato_em: agora,
         ...(dto.versao?.trim() ? { versao: dto.versao.trim().slice(0, 40) } : {}),
         ...(dto.host?.trim() ? { host: dto.host.trim().slice(0, 120) } : {}),
+        ...(dto.sistema !== undefined
+          ? { sistema: normalizarSistemaAgente(dto.sistema, agora) as unknown as Prisma.InputJsonValue }
+          : {}),
       },
     });
     const ids = [...new Set(dto.cameras.map((c) => c.id.trim()).filter(Boolean))];

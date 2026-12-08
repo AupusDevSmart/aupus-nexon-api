@@ -1041,3 +1041,68 @@ export function gerarSenhaCamera(tamanho = 16): string {
   }
   return chars.join('');
 }
+
+// ---------------------------------------------------------------------------
+// NEXON-179 — memória (RAM) e armazenamento do aparelho, do último heartbeat
+// ---------------------------------------------------------------------------
+
+export interface DiscoAgente {
+  total_gb: number;
+  usado_gb: number;
+  livre_gb: number;
+}
+
+export interface SistemaAgente {
+  memoria: { total_mb: number; usada_mb: number; disponivel_mb: number } | null;
+  /** Disco do sistema (cartão microSD ou pendrive). */
+  armazenamento: DiscoAgente | null;
+  /** HD/SSD USB da gravação, quando é outro disco. */
+  hd: DiscoAgente | null;
+  /** Quando o aparelho mandou. */
+  em: string | null;
+}
+
+const NUM_MAX = 1e7; // 10 TB / 10 TB de RAM em MB: acima disso é lixo
+
+/**
+ * Saneia o `sistema` do heartbeat: só números finitos, ≥ 0 e com o total presente; arredonda
+ * (MB inteiro, GB com 1 casa). Bloco incompleto vira null.
+ */
+export function normalizarSistemaAgente(v: unknown, em?: Date | string | null): SistemaAgente {
+  const o = objeto(v);
+  const n = (x: unknown, casas: number) =>
+    typeof x === 'number' && Number.isFinite(x) && x >= 0 && x < NUM_MAX ? Math.round(x * 10 ** casas) / 10 ** casas : null;
+  const disco = (x: unknown): DiscoAgente | null => {
+    const d = objeto(x);
+    const total = n(d.total_gb, 1);
+    const usado = n(d.usado_gb, 1);
+    const livre = n(d.livre_gb, 1);
+    if (!total || usado === null || livre === null) return null;
+    return { total_gb: total, usado_gb: Math.min(usado, total), livre_gb: Math.min(livre, total) };
+  };
+  const m = objeto(o.memoria);
+  const total = n(m.total_mb, 0);
+  const usada = n(m.usada_mb, 0);
+  const disp = n(m.disponivel_mb, 0);
+  const data = (x: unknown) => {
+    if (typeof x !== 'string' && !(x instanceof Date)) return null;
+    const d = new Date(x);
+    return Number.isNaN(d.getTime()) ? null : d.toISOString();
+  };
+  return {
+    memoria:
+      total && usada !== null && disp !== null
+        ? { total_mb: total, usada_mb: Math.min(usada, total), disponivel_mb: Math.min(disp, total) }
+        : null,
+    armazenamento: disco(o.armazenamento),
+    hd: disco(o.hd),
+    em: data(em !== undefined ? em : o.em),
+  };
+}
+
+/** Lê a coluna `cameras_agentes.sistema` para a tela; nada gravado ainda = null. */
+export function apresentarSistemaAgente(v: unknown): SistemaAgente | null {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return null;
+  const s = normalizarSistemaAgente(v);
+  return s.memoria || s.armazenamento || s.hd ? s : null;
+}
