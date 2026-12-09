@@ -1,6 +1,7 @@
 import { Controller, Get, Param, Query, UseGuards, HttpCode, HttpStatus, Logger } from '@nestjs/common';
 import { ApiTags, ApiOperation, ApiResponse, ApiQuery } from '@nestjs/swagger';
 import { CoaService, DashboardData } from './coa.service';
+import { EnergiaPeriodoService, EnergiaPeriodoResposta } from './energia-periodo.service';
 import { JwtAuthGuard } from '@/core';
 import { UserProprietarioId, CurrentUser, Cliente, ExportacaoAuditoriaService } from '@/core';
 import type { ClienteInfo } from '@/core';
@@ -13,6 +14,7 @@ export class CoaController {
 
   constructor(
     private readonly coaService: CoaService,
+    private readonly energiaPeriodo: EnergiaPeriodoService,
     private readonly exportacoes: ExportacaoAuditoriaService,
   ) {}
 
@@ -42,6 +44,19 @@ export class CoaController {
     const result = await this.coaService.getDashboardData(effectiveClienteId, user);
     this.logger.log(`[COA Controller] Dashboard data returned - ${result.plantas.length} plantas, ${result.resumoGeral.totalUnidades} unidades`);
     return result;
+  }
+
+  @Get('energia-periodo')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({
+    summary: 'Totais de energia Hoje / Mês / Ano (Início dos apps)',
+    description:
+      'NEXON-184. Só plantas com status "ativa" no escopo do usuário. Geração = Σ inversores; ' +
+      'consumo = Σ Power Meters (dia negativo vale 0). Dias pelo resumo diário (ADR 0003). Traz o total e cada planta.',
+  })
+  @ApiResponse({ status: 200, description: '{ dia, hoje, mes, ano, temGeracao, temConsumo, plantas[] } em kWh' })
+  async getEnergiaPeriodo(@CurrentUser() user?: any): Promise<EnergiaPeriodoResposta> {
+    return this.energiaPeriodo.totais(user);
   }
 
   @Get('dashboard/refresh')

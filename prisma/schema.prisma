@@ -1008,6 +1008,8 @@ model plantas {
   updated_at            DateTime?              @db.Timestamp(0)
   deleted_at            DateTime?              @db.Timestamp(0)
   numero_uc             String?                @db.VarChar(255)
+  /// NEXON-184: ativa | prototipo | inativa. Só "ativa" aparece no Início dos apps (SQL 2026-12-09b).
+  status                String                 @default("ativa") @db.VarChar(20)
   anomalias             anomalias[]
   configuracao_plantas  configuracao_plantas[]
   equipamentos          equipamentos[]

@@ -1,5 +1,5 @@
 // src/modules/plantas/plantas.service.ts - CORRIGIDO
-import { Injectable, Logger, NotFoundException, BadRequestException, ConflictException, ForbiddenException, HttpException } from '@nestjs/common';
+import { Injectable, Logger, Optional, NotFoundException, BadRequestException, ConflictException, ForbiddenException, HttpException } from '@nestjs/common';
 import { apagarComDescendentes, compartilhadosNaCascata, descreverCompartilhados } from '../sincronizacao/arvore';
 import { PrismaService } from '../../prisma/prisma.service';
 import { Planta } from './entities/planta.entity';
@@ -7,7 +7,14 @@ import { PrismaClientKnownRequestError } from '@prisma/client/runtime/library';
 import { CreatePlantaDto } from './dto/create-planta.dto';
 import { UpdatePlantaDto } from './dto/update-planta.dto';
 import { FindAllPlantasDto } from './dto/find-all-plantas.dto';
-import { PermissionScopeService, ScopedUser } from '../auth/permission-scope.service';
+import { PermissionScopeService, ScopedUser, normalizarPapel } from '../auth/permission-scope.service';
+import { AuditoriaAcessosService } from '../usuarios/auditoria-acessos.service';
+import type { ClienteInfo } from '../../common/cliente-info';
+
+/** NEXON-184: status do cadastro. Só "ativa" aparece no Início dos apps. */
+export const STATUS_PLANTA = ['ativa', 'prototipo', 'inativa'] as const;
+export type StatusPlanta = (typeof STATUS_PLANTA)[number];
+const ROTULO_STATUS: Record<StatusPlanta, string> = { ativa: 'Ativa', prototipo: 'Protótipo', inativa: 'Inativa' };
 
 export interface PaginatedResponse<T> {
   data: T[];
@@ -26,7 +33,62 @@ export class PlantasService {
   constructor(
     private prisma: PrismaService,
     private scopeService: PermissionScopeService,
+    @Optional() private auditoria?: AuditoriaAcessosService,
   ) {}
+
+  /**
+   * NEXON-184: troca o status da planta (ativa | prototipo | inativa). Quem pode
+   * (capacidade marcarPlantaTeste) é conferido no controller. Grava na trilha de acesso
+   * (acao 'planta_status') com antes → depois e o nome da planta para a busca.
+   */
+  async alterarStatus(
+    id: string,
+    status: StatusPlanta,
+    user?: ScopedUser & { nome?: string | null; email?: string | null },
+    cliente?: ClienteInfo,
+  ): Promise<{ id: string; nome: string; status: StatusPlanta; anterior: StatusPlanta }> {
+    if (!STATUS_PLANTA.includes(status)) {
+      throw new BadRequestException(`Status inválido: use ${STATUS_PLANTA.join(', ')}`);
+    }
+    const planta = await this.prisma.plantas.findFirst({
+      where: { id, deleted_at: null },
+      select: { id: true, nome: true, status: true, numero_uc: true },
+    });
+    if (!planta) throw new NotFoundException(`Planta com ID ${id} não encontrada`);
+    const anterior = (planta.status ?? 'ativa') as StatusPlanta;
+    const plantaId = planta.id.trim();
+    if (anterior === status) return { id: plantaId, nome: planta.nome, status, anterior };
+
+    await this.prisma.plantas.update({ where: { id: planta.id }, data: { status, updated_at: new Date() } });
+
+    await this.auditoria?.registrar({
+      autorId: user?.id ?? null,
+      alvoUsuarioId: null,
+      autorNome: user?.nome ?? null,
+      acao: 'planta_status',
+      mensagem: `Status da planta ${planta.nome}: ${ROTULO_STATUS[anterior] ?? anterior} → ${ROTULO_STATUS[status]}`,
+      plantaIds: [plantaId],
+      objetoTipo: 'planta',
+      objetoId: plantaId,
+      dispositivo: cliente?.dispositivo ?? null,
+      rota: `PATCH /plantas/${plantaId}/status`,
+      resultado: 'ok',
+      detalhes: {
+        usuario: user
+          ? { id: user.id?.trim() ?? null, nome: user.nome ?? null, email: user.email ?? null, papel: user.role ? normalizarPapel(user.role) : null }
+          : null,
+        planta: { id: plantaId, nome: planta.nome, numero_uc: planta.numero_uc ?? null },
+        campos_alterados: ['status'],
+        alteracoes: [{ campo: 'status', antes: anterior, depois: status }],
+        status_anterior: anterior,
+        status_novo: status,
+        ip: cliente?.ip ?? null,
+        user_agent: cliente?.userAgent ?? null,
+      },
+    });
+    this.logger.log(`[plantas] status ${plantaId} (${planta.nome}): ${anterior} → ${status} por ${user?.id ?? '?'}`);
+    return { id: plantaId, nome: planta.nome, status, anterior };
+  }
 
   async create(createPlantaDto: CreatePlantaDto): Promise<Planta> {
     const { endereco, proprietarioId, cnpj, numero_uc, ...plantaData } = createPlantaDto;

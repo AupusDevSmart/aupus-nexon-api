@@ -3,9 +3,10 @@ import { Module } from '@nestjs/common';
 import { PlantasController } from './plantas.controller';
 import { PlantasService } from './plantas.service';
 import { PrismaModule } from '../../prisma/prisma.module';
+import { UsuariosModule } from '../usuarios/usuarios.module';
 
 @Module({
-  imports: [PrismaModule],
+  imports: [PrismaModule, UsuariosModule],
   controllers: [PlantasController],
   providers: [PlantasService],
   exports: [PlantasService], // Exportar caso outros módulos precisem usar

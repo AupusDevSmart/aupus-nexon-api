@@ -44,6 +44,10 @@ export interface PlantaResumo {
   id: string;
   nome: string;
   cliente: string | null;
+  /** NEXON-184: status do cadastro (ativa | prototipo | inativa). */
+  status: string;
+  /** NEXON-184: planta fora de "ativa". Os apps tiram da lista e dos totais do Início (HOME-07). */
+  teste: boolean;
   unidades: UnidadeResumo[];
   totais: {
     geracao: number;
@@ -254,6 +258,7 @@ export class CoaService {
       select: {
         id: true,
         nome: true,
+        status: true,
         proprietario: {
           select: {
             nome: true,
@@ -883,6 +888,8 @@ export class CoaService {
         nome: planta.nome,
         // Planta sem proprietario existe desde nov/2026 (campo opcional)
         cliente: planta.proprietario?.nome ?? null,
+        status: planta.status ?? 'ativa',
+        teste: (planta.status ?? 'ativa') !== 'ativa',
         unidades: unidadesProcessadas,
         totais: {
           geracao: Math.round(geracaoPlanta * 100) / 100,
