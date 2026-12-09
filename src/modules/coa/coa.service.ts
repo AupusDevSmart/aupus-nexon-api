@@ -48,6 +48,10 @@ export interface PlantaResumo {
   totais: {
     geracao: number;
     consumo: number;
+    /** NEXON-186: algum medidor (não inversor) da planta tem leitura de potência
+     * de agora (< 30 min). false = `consumo` é 0 por falta de medição, não por
+     * consumo zero — os apps mostram a Carga como "--" em vez de repetir a geração. */
+    consumoMedido: boolean;
     unidadesAtivas: number;
   };
 }
@@ -572,6 +576,7 @@ export class CoaService {
       const unidadesProcessadas: UnidadeResumo[] = [];
       let geracaoPlanta = 0;
       let consumoPlanta = 0;
+      let consumoMedidoPlanta = false;
       let unidadesAtivasPlanta = 0;
 
       for (const unidade of unidadesPlanta) {
@@ -606,6 +611,8 @@ export class CoaService {
         for (const leitura of leiturasUnidade) {
           // Extrair potência - tentar coluna primeiro, depois JSON
           let potencia = Number(leitura.potencia_ativa_kw) || 0;
+          // NEXON-186: a leitura trouxe potência de fato (não só "sem campo → 0").
+          let potenciaMedida = leitura.potencia_ativa_kw !== null && leitura.potencia_ativa_kw !== undefined;
 
           // A966 (gateway SSU): a potência do card é o LÍQUIDO do medidor de entrada,
           // importação − exportação (import +), derivado na ingestão em P_direto/P_rev
@@ -614,6 +621,7 @@ export class CoaService {
           const ehGatewayA966 = !!(_a966 && (_a966.P_direto !== undefined || _a966.P_rev !== undefined || _a966.phf !== undefined));
           if (ehGatewayA966) {
             potencia = (Number(_a966.P_direto) || 0) - (Number(_a966.P_rev) || 0);
+            potenciaMedida = _a966.P_direto !== undefined || _a966.P_rev !== undefined;
           }
 
           // Se potência não estiver na coluna, extrair do JSON (inversores e M-160)
@@ -623,10 +631,12 @@ export class CoaService {
               // Formato inversores: power.active_total (em W, converter para kW)
               if (dados?.power?.active_total) {
                 potencia = Number(dados.power.active_total) / 1000;
+                potenciaMedida = true;
               }
               // ✅ Formato M-160 NOVO (flat): Pt na raiz (em W, converter para kW)
               else if (dados?.Pt !== undefined) {
                 potencia = Number(dados.Pt) / 1000;
+                potenciaMedida = true;
               }
               // ✅ Formato M-160 LEGADO (nested): Dados.Pa/Pb/Pc (em W, converter para kW)
               else if (dados?.Dados) {
@@ -634,6 +644,7 @@ export class CoaService {
                 const Pb = Number(dados.Dados.Pb) || 0;
                 const Pc = Number(dados.Dados.Pc) || 0;
                 potencia = (Pa + Pb + Pc) / 1000;
+                potenciaMedida = true;
               }
             } catch (e) {
               // Ignorar erro de parsing
@@ -723,6 +734,7 @@ export class CoaService {
           } else {
             consumoPlanta += potencia;
             totalConsumo += potencia;
+            if (potenciaMedida && tempoDesdeUltimaLeitura < 30 * 60 * 1000) consumoMedidoPlanta = true;
             totalReativo += reativo;
             // Contar carga apenas uma vez por equipamento
             if (!equipamentosContados.has(leitura.equipamento_id)) {
@@ -875,6 +887,7 @@ export class CoaService {
         totais: {
           geracao: Math.round(geracaoPlanta * 100) / 100,
           consumo: Math.round(consumoPlanta * 100) / 100,
+          consumoMedido: consumoMedidoPlanta,
           unidadesAtivas: unidadesAtivasPlanta,
         },
       });
@@ -899,8 +912,10 @@ export class CoaService {
         custoTotalHoje: custosPorUnidade.size > 0 ? Math.round(custoTotalHoje * 100) / 100 : undefined,
         // Carga real: geração + líquido dos medidores (import +, export −), só nas plantas com
         // carga instrumentada. Usina sem carga não é consumo. Mesma conta dos apps.
+        // NEXON-186: planta sem leitura de medidor fica de fora (senão Carga = Geração).
         cargaTotal: Math.round(Math.max(
           plantasProcessadas
+            .filter((p) => p.totais.consumoMedido)
             .filter((p) => p.unidades.some((u) => !ehUnidadeGeracao(u.tipo) && u.equipamentosScs !== 0))
             .reduce((soma, p) => soma + p.totais.geracao + p.totais.consumo, 0),
           0,
