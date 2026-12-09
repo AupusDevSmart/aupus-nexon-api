@@ -1464,15 +1464,22 @@ export class MqttService extends EventEmitter implements OnModuleInit, OnModuleD
         if (upAnt !== null && uptimeNum + 5 < upAnt) {
           const bruto = stringOrNull((dados as any).rr ?? (dados as any).reset, 24);
           const { texto, severidade } = motivoDoReinicio(bruto);
+          // NEXON-185: reinício é evento — só é detectado quando a TON já voltou a comunicar, então
+          // nasce resolvido (vai direto ao histórico, não fica "ativo" por 7 dias inflando o contador).
+          // Severidade na escala de alerta (BAIXA/MEDIA/ALTA), não na de comando (INFO/WARN).
           await this.prisma.logs_mqtt.create({
             data: {
               equipamento_id: equipamento.id,
               mensagem: `${equipamento.nome.trim()} reiniciou: ${texto}`.slice(0, 500),
-              severidade,
+              severidade: severidadeDeAlerta(severidade),
               valor_lido: Math.trunc(uptimeNum),
               dados_snapshot: { reinicio: true, motivo: bruto, uptime_anterior_s: upAnt, uptime_s: Math.trunc(uptimeNum) },
             },
-          }).catch((e) => console.warn(`⚠️ [MQTT] log de reinício falhou (${topico}): ${e?.message ?? e}`));
+            select: { id: true },
+          })
+            .then((log) => this.prisma.$executeRaw`
+              UPDATE logs_mqtt SET resolvido_em = created_at WHERE id = ${log.id}::bpchar`)
+            .catch((e) => console.warn(`⚠️ [MQTT] log de reinício falhou (${topico}): ${e?.message ?? e}`));
         }
       }
 
@@ -3300,6 +3307,7 @@ export class MqttService extends EventEmitter implements OnModuleInit, OnModuleD
 export function motivoDoReinicio(rr: string | null): { texto: string; severidade: string } {
   if (!rr) return { texto: 'motivo não informado (firmware sem esse dado)', severidade: 'WARN' };
   const r = rr.toLowerCase();
+  if (r === 'unknown') return { texto: 'motivo não informado', severidade: 'WARN' };
   if (r.startsWith('brownout')) return { texto: 'queda de tensão na alimentação (brownout)', severidade: 'ALTA' };
   if (r.startsWith('watchdog')) return { texto: 'travou e o watchdog reiniciou', severidade: 'ALTA' };
   if (r.startsWith('panic')) return { texto: 'falha do firmware (panic)', severidade: 'ALTA' };
@@ -3314,6 +3322,13 @@ export function motivoDoReinicio(rr: string | null): { texto: string; severidade
   }
   if (r.startsWith('software')) return { texto: 'reinício por software', severidade: 'WARN' };
   return { texto: `motivo ${rr}`, severidade: 'WARN' };
+}
+
+/** Severidade do motivo (escala de comando) → escala de alerta do logs_mqtt (BAIXA/MEDIA/ALTA/CRITICA). */
+export function severidadeDeAlerta(s: string): string {
+  if (s === 'INFO') return 'BAIXA';
+  if (s === 'WARN') return 'MEDIA';
+  return s;
 }
 
 /** Duração da parcial da SSU em s ("dur" do firmware; sem o campo = 60, formato antigo). */
