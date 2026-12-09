@@ -93,7 +93,9 @@ export type AcaoAuditoria =
   | 'carregador_config'
   | 'carregador_ocpp'
   // NEXON-150: número de WhatsApp que recebe o boletim FV (cadastro, alteração, remoção)
-  | 'fv_destinatario';
+  | 'fv_destinatario'
+  // NEXON-184: status da planta no cadastro (ativa / protótipo / inativa)
+  | 'planta_status';
 
 export interface RegistroAcesso {
   autorId: string | null;

@@ -13,6 +13,7 @@ import {
   ValidationPipe,
   UseGuards,
   ForbiddenException,
+  Patch,
 } from '@nestjs/common';
 import {
   ApiTags,
@@ -22,7 +23,9 @@ import {
   ApiParam,
   ApiQuery
 } from '@nestjs/swagger';
-import { PlantasService, PaginatedResponse } from './plantas.service';
+import { PlantasService, PaginatedResponse, STATUS_PLANTA, StatusPlanta } from './plantas.service';
+import { capacidades, papelCanonico } from '../auth/papeis';
+import { Cliente, type ClienteInfo } from '../../common/cliente-info';
 import { CreatePlantaDto } from './dto/create-planta.dto';
 import { UpdatePlantaDto } from './dto/update-planta.dto';
 import { FindAllPlantasDto } from './dto/find-all-plantas.dto';
@@ -281,6 +284,27 @@ export class PlantasController {
   }
 
   // ✅ ROTA: PUT /api/v1/plantas/:id (Atualizar planta)
+  // NEXON-184: status da planta (ativa | prototipo | inativa). Só "ativa" aparece no Início dos apps.
+  @Patch(':id/status')
+  @Permissions('plantas.manage')
+  @ApiOperation({
+    summary: 'Alterar o status da planta',
+    description: 'ativa | prototipo | inativa. Só admin e analista de automação (marcarPlantaTeste). Vai para a trilha de auditoria (planta_status).',
+  })
+  @ApiParam({ name: 'id', description: 'ID da planta' })
+  @ApiBody({ schema: { type: 'object', properties: { status: { type: 'string', enum: [...STATUS_PLANTA] } }, required: ['status'] } })
+  async alterarStatus(
+    @Param('id') id: string,
+    @Body('status') status: StatusPlanta,
+    @CurrentUser() user?: any,
+    @Cliente() cliente?: ClienteInfo,
+  ) {
+    if (!capacidades(papelCanonico(user?.role)).marcarPlantaTeste) {
+      throw new ForbiddenException('Só administrador ou analista de automação altera o status da planta');
+    }
+    return this.plantasService.alterarStatus(id, status, user, cliente);
+  }
+
   @Put(':id')
   @Permissions('plantas.manage')
   @ApiOperation({
