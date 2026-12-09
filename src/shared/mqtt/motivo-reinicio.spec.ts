@@ -1,4 +1,4 @@
-import { motivoDoReinicio } from './mqtt.service';
+import { motivoDoReinicio, severidadeDeAlerta } from './mqtt.service';
 
 describe('motivoDoReinicio (12/11)', () => {
   it('traduz o motivo que a TON informa', () => {
@@ -8,5 +8,17 @@ describe('motivoDoReinicio (12/11)', () => {
     expect(motivoDoReinicio('SW:rede').texto).toMatch(/sem rede/);
     expect(motivoDoReinicio('Power-on').texto).toMatch(/energia/);
     expect(motivoDoReinicio(null).texto).toMatch(/não informado/);
+  });
+
+  it('"Unknown" do firmware sai como motivo não informado (NEXON-185)', () => {
+    expect(motivoDoReinicio('Unknown').texto).toBe('motivo não informado');
+  });
+});
+
+describe('severidadeDeAlerta (NEXON-185)', () => {
+  it('leva a escala de comando para a de alerta', () => {
+    expect(severidadeDeAlerta('INFO')).toBe('BAIXA');
+    expect(severidadeDeAlerta('WARN')).toBe('MEDIA');
+    expect(severidadeDeAlerta('ALTA')).toBe('ALTA');
   });
 });

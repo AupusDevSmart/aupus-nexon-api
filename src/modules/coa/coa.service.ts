@@ -7,6 +7,7 @@ import { ehUnidadeGeracao, energiaDaUnidade, type ParcelaInversores } from './en
 import { CATEGORIA_SINAL_PAIRS } from '../../shared/util/categoria-fluxo.backend';
 import { condicaoStatus } from '../logs-mqtt/logs-mqtt-filtros';
 import { DiaFonteCalc, FonteGeracaoService, InversorFonte } from '../geracao-analise/fonte-geracao.service';
+import { cargaPorInstalacao, type CargaInstalacao } from './carga-instalacao';
 
 /** Energia de ontem por unidade + parcela dos inversores (cache de 10 min). */
 interface EnergiaOntem {
@@ -56,6 +57,10 @@ export interface PlantaResumo {
      * de agora (< 30 min). false = `consumo` é 0 por falta de medição, não por
      * consumo zero — os apps mostram a Carga como "--" em vez de repetir a geração. */
     consumoMedido: boolean;
+    /** NEXON-185: carga por instalação — Σ (geração + líquido do medidor) só das instalações com
+     * medidor lendo agora. Geração de instalação sem medidor fica fora (senão a Carga repete a
+     * geração de outra instalação). null = nenhuma instalação com medidor ativo. */
+    carga: number | null;
     unidadesAtivas: number;
   };
 }
@@ -582,10 +587,14 @@ export class CoaService {
       let geracaoPlanta = 0;
       let consumoPlanta = 0;
       let consumoMedidoPlanta = false;
+      const cargaUnidades: CargaInstalacao[] = [];
       let unidadesAtivasPlanta = 0;
 
       for (const unidade of unidadesPlanta) {
         totalUnidades++;
+        let geracaoUnidade = 0;
+        let consumoUnidade = 0;
+        let consumoMedidoUnidade = false;
 
         const leiturasUnidade = leiturasPorUnidade.get(unidade.id) || [];
 
@@ -730,6 +739,7 @@ export class CoaService {
 
           if (isInversor) {
             geracaoPlanta += potencia;
+            geracaoUnidade += potencia;
             totalGeracao += potencia;
             // Contar gerador apenas uma vez por equipamento
             if (!inversorDuplicado && !equipamentosContados.has(leitura.equipamento_id)) {
@@ -738,8 +748,12 @@ export class CoaService {
             }
           } else {
             consumoPlanta += potencia;
+            consumoUnidade += potencia;
             totalConsumo += potencia;
-            if (potenciaMedida && tempoDesdeUltimaLeitura < 30 * 60 * 1000) consumoMedidoPlanta = true;
+            if (potenciaMedida && tempoDesdeUltimaLeitura < 30 * 60 * 1000) {
+              consumoMedidoPlanta = true;
+              consumoMedidoUnidade = true;
+            }
             totalReativo += reativo;
             // Contar carga apenas uma vez por equipamento
             if (!equipamentosContados.has(leitura.equipamento_id)) {
@@ -804,6 +818,7 @@ export class CoaService {
           // Snapshot com mais de 2h = coleta parada: não finge potência atual.
           potenciaNuvem = nuvemHoje.idadeMin <= 120 ? nuvemHoje.potenciaKw : 0;
           geracaoPlanta += potenciaNuvem;
+          geracaoUnidade += potenciaNuvem;
           totalGeracao += potenciaNuvem;
         }
         // Monitorada pela nuvem (hoje ou nos últimos 2 dias): conta como instalação
@@ -817,6 +832,8 @@ export class CoaService {
         const uidT = unidade.id.trim();
         const escHoje = fontes.get(uidT)?.get(hojeSP);
         const escOntem = fontes.get(uidT)?.get(ontemSP);
+
+        cargaUnidades.push({ geracao: geracaoUnidade, consumo: consumoUnidade, medido: consumoMedidoUnidade });
 
         unidadesProcessadas.push({
           id: unidade.id,
@@ -895,6 +912,7 @@ export class CoaService {
           geracao: Math.round(geracaoPlanta * 100) / 100,
           consumo: Math.round(consumoPlanta * 100) / 100,
           consumoMedido: consumoMedidoPlanta,
+          carga: cargaPorInstalacao(cargaUnidades),
           unidadesAtivas: unidadesAtivasPlanta,
         },
       });
@@ -920,11 +938,11 @@ export class CoaService {
         // Carga real: geração + líquido dos medidores (import +, export −), só nas plantas com
         // carga instrumentada. Usina sem carga não é consumo. Mesma conta dos apps.
         // NEXON-186: planta sem leitura de medidor fica de fora (senão Carga = Geração).
+        // NEXON-185: por instalação (totais.carga), não geração da planta inteira + medidores.
         cargaTotal: Math.round(Math.max(
           plantasProcessadas
-            .filter((p) => p.totais.consumoMedido)
             .filter((p) => p.unidades.some((u) => !ehUnidadeGeracao(u.tipo) && u.equipamentosScs !== 0))
-            .reduce((soma, p) => soma + p.totais.geracao + p.totais.consumo, 0),
+            .reduce((soma, p) => soma + (p.totais.carga ?? 0), 0),
           0,
         ) * 100) / 100,
         totalReativo: Math.round(totalReativo * 100) / 100,
