@@ -80,7 +80,7 @@ export class ContasRepo {
       await this.prisma.$executeRaw`
         INSERT INTO conta_usuarios (id, conta_id, usuario_id, papel, criado_por)
         VALUES (${novoId26()}, ${id}, ${titular.id.trim()}, 'titular', ${autor?.id?.trim() ?? null})`;
-      await this.trilha(autor, 'conta_criada', id, titular, `Conta ${nomeConta} criada; super usuário ${titular.nome}`, {
+      await this.trilha(autor, 'conta_criada', id, titular, `${titular.nome} liberado para gerir usuários (${nomeConta})`, {
         conta_nome: nomeConta,
         titular_id: titular.id.trim(),
       }, await this.plantasDoTitular(titular.id));
@@ -100,7 +100,7 @@ export class ContasRepo {
     if (nome === conta.nome && documento === conta.documento) return;
     await this.prisma.$executeRaw`
       UPDATE contas SET nome = ${nome}, documento = ${documento}, updated_at = now() WHERE id = ${conta.id}::bpchar`;
-    await this.trilha(autor, 'conta_alterada', conta.id, null, `Conta ${conta.nome} alterada`, {
+    await this.trilha(autor, 'conta_alterada', conta.id, null, `Cadastro do proprietário ${conta.nome} alterado`, {
       antes: { nome: conta.nome, documento: conta.documento },
       depois: { nome, documento },
     }, await this.plantasDoTitular(conta.titular_id));
@@ -168,7 +168,7 @@ export class ContasRepo {
       }
       const conta = await this.porId(contaId);
       await this.trilha(autor ?? undefined, 'conta_membro_incluido', contaId, usuario,
-        `${usuario.nome ?? usuario.id} incluído na conta ${conta?.nome ?? contaId} como ${ROTULO_NA_CONTA[papel]}`,
+        `${usuario.nome ?? usuario.id} incluído em ${conta?.nome ?? contaId} como ${ROTULO_NA_CONTA[papel]}`,
         { papel, papel_antes: atual }, plantaIds);
     } catch (e) {
       if (tabelaContasAusente(e)) return;
@@ -188,7 +188,7 @@ export class ContasRepo {
         DELETE FROM conta_admin_plantas WHERE conta_id = ${contaId.trim()}::bpchar AND usuario_id = ${usuario.id.trim()}::bpchar`;
       const conta = await this.porId(contaId);
       await this.trilha(autor ?? undefined, 'conta_membro_removido', contaId, usuario,
-        `${usuario.nome ?? usuario.id} removido da conta ${conta?.nome ?? contaId} (${ROTULO_NA_CONTA[atual]})`,
+        `${usuario.nome ?? usuario.id} removido de ${conta?.nome ?? contaId} (${ROTULO_NA_CONTA[atual]})`,
         { papel: atual, plantas_admin: plantas }, plantas);
     } catch (e) {
       if (tabelaContasAusente(e)) return;
@@ -237,7 +237,7 @@ export class ContasRepo {
     const nomes = await this.nomesPlantas([...entram, ...saem]);
     const rotulo = (ids: string[]) => ids.map((i) => nomes.get(i) ?? i).join(', ');
     await this.trilha(autor, 'conta_admin_plantas', conta.id, usuario,
-      `Plantas de ${usuario.nome ?? usuario.id} na conta ${conta.nome}: `
+      `Plantas de ${usuario.nome ?? usuario.id} em ${conta.nome}: `
         + [entram.length ? `+ ${rotulo(entram)}` : '', saem.length ? `− ${rotulo(saem)}` : ''].filter(Boolean).join(' · '),
       { entram, saem, plantas: [...depois] }, [...new Set([...entram, ...saem])]);
     return { entram, saem };
@@ -274,7 +274,7 @@ export class ContasRepo {
 }
 
 export const ROTULO_NA_CONTA: Record<PapelNaConta, string> = {
-  titular: 'Super usuário',
+  titular: 'Proprietário',
   admin: 'Administrador',
   operador: 'Operador',
   morador: 'Morador',
