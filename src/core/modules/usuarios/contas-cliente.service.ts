@@ -70,7 +70,7 @@ export class ContasClienteService {
       const g = await this.scope.getConta(req);
       if (!g?.contaId) {
         if (isGestorConta(papel)) return [];
-        throw new ForbiddenException('Seu perfil não administra contas');
+        throw new ForbiddenException('Seu perfil não administra usuários de proprietário');
       }
       filtro = g.contaId;
     }
@@ -181,8 +181,8 @@ export class ContasClienteService {
 
   async atualizar(contaId: string, dados: { nome?: string; documento?: string | null }, req: Requisitante) {
     const { conta, papelReq } = await this.acesso(contaId, req);
-    if (papelReq === 'admin_conta') throw new ForbiddenException('Só o super usuário da conta ou a equipe Aupus alteram a conta');
-    if (dados.nome !== undefined && !dados.nome.trim()) throw new BadRequestException('Nome da conta obrigatório');
+    if (papelReq === 'admin_conta') throw new ForbiddenException('Só o proprietário ou a equipe Aupus alteram este cadastro');
+    if (dados.nome !== undefined && !dados.nome.trim()) throw new BadRequestException('Informe o nome');
     if (dados.documento !== undefined && dados.documento !== null) {
       const erro = erroCpfCnpj(dados.documento);
       if (erro) throw new BadRequestException(erro);
@@ -212,7 +212,7 @@ export class ContasClienteService {
     if (dto.papel === 'admin') {
       plantasAdmin = [...new Set((dto.plantaIds ?? []).map((p) => p.trim()).filter(Boolean))];
       const fora = plantasAdmin.filter((p) => !alcance.includes(p));
-      if (fora.length) throw new ForbiddenException('Planta fora da conta');
+      if (fora.length) throw new ForbiddenException('Planta de outro proprietário');
     }
     if (dto.papel === 'morador') {
       const pid = dto.morador?.plantaId?.trim();
@@ -262,12 +262,12 @@ export class ContasClienteService {
   /** Plantas do Administrador da conta (só titular e equipe Aupus). */
   async definirPlantasAdmin(contaId: string, usuarioId: string, plantaIds: string[], req: Requisitante) {
     const { conta, papelReq } = await this.acesso(contaId, req);
-    if (papelReq === 'admin_conta') throw new ForbiddenException('Só o super usuário da conta aloca administradores');
+    if (papelReq === 'admin_conta') throw new ForbiddenException('Só o proprietário escolhe as plantas dos administradores');
     const membro = await this.membro(conta, usuarioId);
-    if (membro.papel !== 'admin') throw new BadRequestException('Só Administrador da conta tem plantas alocadas');
+    if (membro.papel !== 'admin') throw new BadRequestException('Só Administrador tem plantas escolhidas');
     const plantasConta = await this.repo.plantasDoTitular(conta.titular_id);
     const pedidas = [...new Set((plantaIds ?? []).map((p) => p.trim()).filter(Boolean))];
-    if (pedidas.some((p) => !plantasConta.includes(p))) throw new ForbiddenException('Planta fora da conta');
+    if (pedidas.some((p) => !plantasConta.includes(p))) throw new ForbiddenException('Planta de outro proprietário');
     const r = await this.repo.definirPlantasAdmin(conta, membro, pedidas, req);
     this.scope.invalidarAcesso(membro.id);
     return { ...r, plantas: pedidas };
@@ -284,7 +284,7 @@ export class ContasClienteService {
     const { conta, plantasPermitidas, papelReq } = await this.acesso(contaId, req);
     const membro = await this.membro(conta, usuarioId);
     if (membro.id === req.id?.trim()) throw new ForbiddenException('Você não pode remover o próprio usuário');
-    if (membro.papel === 'titular') throw new ForbiddenException('O super usuário não sai da conta (fale com a Aupus para trocar)');
+    if (membro.papel === 'titular') throw new ForbiddenException('O proprietário não pode ser removido (fale com a Aupus para trocar)');
     const papelAlvo: Papel = PAPEL_DO_MEMBRO[membro.papel as PapelNovoMembro].papel;
     if (!podeCadastrar(papelReq, papelAlvo)) throw new ForbiddenException(mensagemPapel(papelAlvo));
 
@@ -333,7 +333,7 @@ export class ContasClienteService {
   private async acesso(contaId: string, req: Requisitante): Promise<{ conta: ContaLinha; plantasPermitidas: string[] | null; papelReq: Papel }> {
     const papelReq = papelCanonico(req.role);
     const id = contaId?.trim();
-    if (!id) throw new NotFoundException('Conta não encontrada');
+    if (!id) throw new NotFoundException('Proprietário não encontrado');
     let conta: ContaLinha | null;
     try {
       conta = await this.repo.porId(id);
@@ -342,7 +342,7 @@ export class ContasClienteService {
       throw e;
     }
     if (isGlobal(papelReq)) {
-      if (!conta) throw new NotFoundException('Conta não encontrada');
+      if (!conta) throw new NotFoundException('Proprietário não encontrado');
       return { conta, plantasPermitidas: null, papelReq };
     }
     const g = await this.scope.getConta(req);
@@ -353,7 +353,7 @@ export class ContasClienteService {
   private async membro(conta: ContaLinha, usuarioId: string) {
     const id = usuarioId?.trim();
     const papel = id ? await this.repo.papelNaConta(conta.id, id) : null;
-    if (!papel) throw new NotFoundException('Usuário não é desta conta');
+    if (!papel) throw new NotFoundException('Usuário não é deste proprietário');
     const u = await this.prisma.usuarios.findFirst({ where: { id }, select: { nome: true, status: true } });
     return { id: id!, nome: u?.nome ?? id!, status: u?.status ?? null, papel };
   }
