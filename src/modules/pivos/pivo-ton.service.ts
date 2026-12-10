@@ -319,7 +319,7 @@ export class PivoTonService implements OnModuleInit {
    * TON que executa a sequência deste pivô, com o mapa de I/O por papel — ou null (fica no servidor):
    * giro (dir/esq) e percentímetro obrigatórios; todas as BOs do pivô numa TON só; firmware novo.
    */
-  async alvo(pivoId: string, user?: Autor, cliente?: ClienteInfo): Promise<AlvoTon | null> {
+  async alvo(pivoId: string, user?: Autor, cliente?: ClienteInfo, opts?: { retentar?: boolean }): Promise<AlvoTon | null> {
     const rows = await this.prisma.$queryRaw<Array<{ tipo: string; nome: string; bo_ton: string | null; bo: number | null; bi_ton: string | null; bi: number | null; inv: boolean | null; pulso_ms: number | null; bo_mac: string | null }>>`
       SELECT p.tipo, p.nome, TRIM(b.ton_id) AS bo_ton, b.bo_numero AS bo, TRIM(i.ton_id) AS bi_ton, i.bi_numero AS bi, i.invertido AS inv,
              b.pulso_ms, UPPER(TRIM(tb.mac_address)) AS bo_mac
@@ -393,7 +393,7 @@ export class PivoTonService implements OnModuleInit {
         inv[papel] = r.inv ? '1' : '0';
       }
     }
-    if (!(await this.temFirmware(pivoId, tonGiro, user, cliente))) return null;
+    if (!(await this.temFirmware(pivoId, tonGiro, user, cliente, opts?.retentar))) return null;
     return { tonId: tonGiro, bo, bi, inv: inv.join(''), ligado, bomba };
   }
 
@@ -422,9 +422,10 @@ export class PivoTonService implements OnModuleInit {
   }
 
   /** Firmware com a sequência local? (já publicou status/evento, ou responde "pivo status"). Cache 30 min / 10 min. */
-  private async temFirmware(pivoId: string, tonId: string, user?: Autor, cliente?: ClienteInfo): Promise<boolean> {
+  private async temFirmware(pivoId: string, tonId: string, user?: Autor, cliente?: ClienteInfo, retentar = false): Promise<boolean> {
     const c = this.suporte.get(tonId);
-    if (c && Date.now() - c.em < (c.ok ? 30 : 10) * 60_000) return c.ok;
+    // retentar (clique do usuário, ex.: "Ler encoder"): a falha guardada não vale — pergunta de novo à TON.
+    if (c && Date.now() - c.em < (c.ok ? 30 : 10) * 60_000 && (c.ok || !retentar)) return c.ok;
     try {
       await this.lerEstadoPeloAck(pivoId, tonId, user, cliente);
       return true;

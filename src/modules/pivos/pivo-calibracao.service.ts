@@ -374,7 +374,7 @@ export class PivoCalibracaoService {
 
   /** TON que executa o pivô, com o encoder no RS485 dela (é quem lê e quem guarda a calibração). */
   private async tonDoEncoder(id: string, user?: Autor, cliente?: ClienteInfo): Promise<string> {
-    const alvo = await this.ton.alvo(id, user, cliente);
+    const alvo = await this.ton.alvo(id, user, cliente, { retentar: true });   // clique: não usa a falha guardada
     if (!alvo) throw new ConflictException(await this.porQueSemTon(id));
     if (!(await this.ton.encoderNaTon(id, alvo.tonId, false))) throw new ConflictException(await this.porQueEncoderFora(id, alvo.tonId));
     return alvo.tonId;
