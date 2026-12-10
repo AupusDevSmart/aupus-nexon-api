@@ -107,3 +107,73 @@ export function agruparPorMes(linhas: LinhaDia[]) {
       num_leituras: g.n,
     }));
 }
+
+/** Medidas do dia de um equipamento (não inversor), lidas de `equipamentos_dados`. */
+export interface MedidasEnergiaDia {
+  num_leituras: number;
+  /** Contador acumulado de energia ativa importada (`dados.phf`, kWh): maior do dia e maior antes do dia. */
+  phf_fim: number | null;
+  phf_antes: number | null;
+  phf_inicio: number | null;
+  /** Idem para a exportada (`dados.phr`), quando o medidor manda. */
+  phr_fim: number | null;
+  phr_antes: number | null;
+  phr_inicio: number | null;
+  /** Integral da potência positiva (importação) e negativa (exportação), em kWh. */
+  integral_import: number | null;
+  integral_export: number | null;
+  pot_max_kw: number | null;
+}
+
+export type FonteEnergiaDia = 'contador' | 'integral' | 'sem_leitura';
+
+export interface EnergiaDia {
+  energia_kwh: number | null;
+  exportado_kwh: number | null;
+  estimado: boolean;
+  fonte: FonteEnergiaDia;
+  num_leituras: number;
+}
+
+/**
+ * Delta do contador no dia: maior do dia − maior antes do dia (ou, sem leitura anterior, menor do dia).
+ * Inválido (null) quando negativo ou acima de 24 h × a maior potência do dia (+2 kWh de folga): contador que
+ * reiniciou ou troca de medidor não vira energia do dia.
+ */
+export function deltaContador(fim: number | null, antes: number | null, inicio: number | null, potMaxKw: number | null) {
+  if (fim == null) return null;
+  const base = antes ?? inicio;
+  if (base == null) return null;
+  const delta = fim - base;
+  const teto = Math.max(potMaxKw ?? 0, 0) * 24 + 2;
+  return delta >= 0 && delta <= teto ? delta : null;
+}
+
+/**
+ * Energia do dia de disjuntor/medidor (NEXON-189). Sentido: `energia_kwh` = importada (consumo), `exportado_kwh`
+ * = devolvida à rede. Preferência é o registrador do próprio medidor (`phf`/`phr`); sem ele, a integral da
+ * potência amostrada, marcada como estimada. Não usa a coluna `energia_kwh`: no Power Meter M160 ela mistura
+ * `consumo_phf` (degraus de 1 kWh) com Pt × 30 s e soma ~50% a mais (Prevest Centro 10/12/2026: 96 × 63 kWh).
+ */
+export function escolherEnergiaDia(m: MedidasEnergiaDia): EnergiaDia {
+  const num_leituras = Number(m.num_leituras) || 0;
+  if (num_leituras === 0) {
+    return { energia_kwh: null, exportado_kwh: null, estimado: false, fonte: 'sem_leitura', num_leituras };
+  }
+  const imp = deltaContador(m.phf_fim, m.phf_antes, m.phf_inicio, m.pot_max_kw);
+  if (imp != null) {
+    const exp = deltaContador(m.phr_fim, m.phr_antes, m.phr_inicio, m.pot_max_kw);
+    return { energia_kwh: imp, exportado_kwh: exp, estimado: false, fonte: 'contador', num_leituras };
+  }
+  // Sem potência no dia não há o que integrar: fica sem valor, nunca 0 inventado.
+  if (m.integral_import == null) {
+    return { energia_kwh: null, exportado_kwh: null, estimado: false, fonte: 'sem_leitura', num_leituras };
+  }
+  return {
+    energia_kwh: Math.max(m.integral_import, 0),
+    exportado_kwh: Math.max(m.integral_export ?? 0, 0),
+    estimado: true,
+    fonte: 'integral',
+    num_leituras,
+  };
+}

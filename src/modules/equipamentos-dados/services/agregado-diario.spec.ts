@@ -1,5 +1,7 @@
 import {
   agruparPorMes,
+  deltaContador,
+  escolherEnergiaDia,
   diaLocal,
   diasEntre,
   dividirIntervalo,
@@ -84,5 +86,40 @@ describe('agregado-diario', () => {
     expect(periodoValido(NaN, undefined, agora)).toBe(false);
     expect(periodoValido(2026, 13, agora)).toBe(false);
     expect(periodoValido(2026, 0, agora)).toBe(false);
+  });
+
+  describe('energia do dia de disjuntor/medidor (NEXON-189)', () => {
+    const base = {
+      num_leituras: 552, phf_fim: null, phf_antes: null, phf_inicio: null,
+      phr_fim: null, phr_antes: null, phr_inicio: null,
+      integral_import: 63.0, integral_export: 0, pot_max_kw: 30,
+    };
+
+    it('usa o registrador phf (maior do dia − maior de antes), não a integral', () => {
+      const e = escolherEnergiaDia({ ...base, phf_fim: 96221, phf_antes: 96158, phf_inicio: 96159 });
+      expect(e).toMatchObject({ energia_kwh: 63, estimado: false, fonte: 'contador' });
+    });
+
+    it('sem leitura anterior, compara com a menor do dia', () => {
+      expect(deltaContador(120, null, 100, 10)).toBe(20);
+    });
+
+    it('contador que reiniciou ou salto impossível cai na integral estimada', () => {
+      expect(deltaContador(5, 96000, 3, 30)).toBeNull();
+      expect(deltaContador(5000, 100, 100, 10)).toBeNull();
+      const e = escolherEnergiaDia({ ...base, phf_fim: 5, phf_antes: 96000, phf_inicio: 3 });
+      expect(e).toMatchObject({ energia_kwh: 63, estimado: true, fonte: 'integral' });
+    });
+
+    it('sem registrador: integral da potência, estimada; exportação separada', () => {
+      const e = escolherEnergiaDia({ ...base, integral_import: 12.5, integral_export: 3.2 });
+      expect(e).toEqual({ energia_kwh: 12.5, exportado_kwh: 3.2, estimado: true, fonte: 'integral', num_leituras: 552 });
+    });
+
+    it('dia com leitura e consumo zero é 0 kWh; sem leitura é null', () => {
+      expect(escolherEnergiaDia({ ...base, integral_import: 0 }).energia_kwh).toBe(0);
+      expect(escolherEnergiaDia({ ...base, num_leituras: 0 }).energia_kwh).toBeNull();
+      expect(escolherEnergiaDia({ ...base, integral_import: null }).energia_kwh).toBeNull();
+    });
   });
 });

@@ -1,4 +1,4 @@
-import { Controller, ForbiddenException, Get, Param, Query, Logger, Post, Put, Body } from '@nestjs/common';
+import { BadRequestException, Controller, ForbiddenException, Get, Param, Query, Logger, Post, Put, Body } from '@nestjs/common';
 import { capacidades, MSG_SOMENTE_LEITURA, papelCanonico } from '@/core/modules/auth/papeis';
 import { CurrentUser, PermissionScopeService } from '@/core';
 import { EquipamentosDadosService, EquipamentoAgregacaoConfig } from './equipamentos-dados.service';
@@ -13,6 +13,8 @@ import { ConfiguracaoCustoService } from './services/configuracao-custo.service'
 import { GatewayGraficosService } from './services/gateway-graficos.service';
 import { GatewayDashboardService } from './services/gateway-dashboard.service';
 import { MedidorResumoService } from './services/medidor-resumo.service';
+import { AgregadoDiarioService } from './services/agregado-diario.service';
+import { diaLocal } from './services/agregado-diario';
 import { EquipamentoDadosQueryDto } from './dto/equipamento-dados-query.dto';
 import { CustosEnergiaQueryDto, PeriodoTipo } from './dto/custos-energia-query.dto';
 import { UpsertConfiguracaoCustoDto } from './dto/configuracao-custo.dto';
@@ -30,6 +32,7 @@ export class EquipamentosDadosController {
     private readonly gatewayDashboardService: GatewayDashboardService,
     private readonly medidorResumoService: MedidorResumoService,
     private readonly scopeService: PermissionScopeService,
+    private readonly agregadoDiario: AgregadoDiarioService,
   ) {}
 
   /** Helper: garante que o equipamento (single id) esta no escopo do user. */
@@ -95,6 +98,23 @@ export class EquipamentosDadosController {
   ) {
     this.logger.log(`GET /equipamentos-dados/${id}/grafico-dia?intervalo=${intervalo || '30'}`);
     return this.service.getGraficoDia(id, data, intervalo, inicio, fim, user);
+  }
+
+  /**
+   * GET /equipamentos-dados/:id/energia-dia?data=YYYY-MM-DD (default: hoje em Brasília)
+   * Energia de um dia de UM equipamento (campo Energia do card expandido nos apps, NEXON-189).
+   * `energia_kwh` = gerada (inversor) ou importada (disjuntor/medidor); `exportado_kwh` = devolvida à rede;
+   * `estimado` = integral da potência, sem registrador de energia; `energia_kwh` null = sem leitura no dia.
+   */
+  @Get(':id/energia-dia')
+  async getEnergiaDia(@Param('id') id: string, @Query('data') data?: string, @CurrentUser() user?: any) {
+    const hoje = diaLocal(new Date());
+    const dia = data?.slice(0, 10) || hoje;
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(dia) || dia < '2020-01-01' || dia > hoje) {
+      throw new BadRequestException(`Data inválida: ${data}`);
+    }
+    await this.assertEqInScope(id, user);
+    return this.agregadoDiario.energiaDoDia(id.trim(), dia);
   }
 
   /**
