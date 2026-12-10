@@ -256,14 +256,15 @@ describe('saídas mantidas (sequencia.comandos_mantidos)', () => {
     expect(saidas).toEqual(['r1 liga', 'r4 liga', 'r3 desliga', 'r2 liga']);
     saidas.length = 0;
     await m.svc.executar('PIV', 'desligar', { seqId: 'S2', cancelar: false });
-    // a água corta antes: bomba e válvula, e só depois o canhão (a espera dele não segura a bomba)
-    expect(saidas).toEqual(['r2 desliga', 'r3 desliga', 'r1 desliga', 'r4 desliga', 'r6 desliga']);
+    // a água corta antes: bomba (JUNTO com o pare do pivô, 10/12/2026) e válvula depois dela; o canhão por último
+    expect(saidas).toEqual(['r2 desliga', 'r1 desliga', 'r3 desliga', 'r4 desliga', 'r6 desliga']);
   });
 
   it('desligar sem ponto Desligar: baixa os dois sentidos, o Ligar e o canhão', async () => {
     const { svc, saidas, acionados } = mantido({ 'T:2': 1, 'T:3': 0 });
     await svc.executar('PIV', 'desligar', { seqId: 'S', cancelar: false });
-    expect(saidas).toEqual(['r2 desliga', 'r3 desliga', 'r1 desliga', 'r6 desliga']);
+    // bomba de Ligar mantido desliga JUNTO com o pare do pivô (10/12/2026), não depois
+    expect(saidas).toEqual(['r2 desliga', 'r1 desliga', 'r3 desliga', 'r6 desliga']);
     expect(acionados).toEqual([]);
   });
 
@@ -616,11 +617,13 @@ describe('irrigando parado sem o ponto Percentímetro (só a bomba)', () => {
     expect((svc.prisma.$executeRaw.mock.calls as unknown[][]).map((c) => c[1])).toContain('concluida');
   });
 
-  it('pivô que pode estar girando: Desligar sem resposta continua abortando, sem mexer na bomba', async () => {
+  // 10/12/2026 (Pivô 11): mudou de propósito — operador apertando Desligar com a bomba ligada é pior que o
+  // risco de girar a seco. O pivô sem resposta não impede mais de desligar a bomba; a sequência falha com aviso.
+  it('pivô que pode estar girando: Desligar sem resposta DESLIGA a bomba mesmo assim e falha com aviso', async () => {
     const { svc, saidas } = pivo({ 'TB:1': 1 });
     svc.cmd.acionarPonto = jest.fn(async () => { throw Object.assign(new Error('TON não respondeu'), { status: 504 }); });
     await svc.executar('PIV', 'desligar', { seqId: 'S', cancelar: false });
-    expect(saidas).not.toContain('TB r2 pulso');   // desligar a bomba deixaria o pivô girando a seco
+    expect(saidas).toContain('TB r2 pulso');   // bomba desligada mesmo com o pivô sem resposta
     expect((svc.prisma.$executeRaw.mock.calls as unknown[][]).map((c) => c[1])).toContain('falhou');
   });
 

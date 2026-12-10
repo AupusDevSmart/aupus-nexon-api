@@ -85,6 +85,9 @@ const ESTADO = ['parado', 'aguardando_pressao', 'girando'] as const;
 /** Textos da trilha para os eventos da TON (t:x). */
 const TXT_PASSO: Record<string, string> = {
   libera_aerea: 'Parte aérea liberada (BO "pivô ligado") — aguardando tensão (BI02) e segurança (BI05), até 5 s',
+  // Fockink Supremo (10/12/2026)
+  tempo_morto: 'Fockink Supremo: aguardando 16 s com a parte aérea desligada (inversores das torres)',
+  seguranca_ok: 'Segurança OK (BI05) — percentímetro começa em 3 s',
   bomba_ligada: 'Bombeamento ON (BO01) e válvula ON — aguardando pressão (BI01)',
   girar_direita: 'Pressão OK — girar direita ON (BO03), aguardando o giro (BI03)',
   girar_esquerda: 'Pressão OK — girar esquerda ON (BO04), aguardando o giro (BI04)',
@@ -104,6 +107,7 @@ export const TXT_FALHA: Record<string, string> = {
   seguranca: 'Segurança atuou (BI05)',
   reinicio_slave: 'A TON reiniciou com o pivô ligado (queda de energia ou reset)',
   condicao_partida: 'Condição de partida não OK (tensão BI02 ou segurança BI05) — com liberação da parte aérea: não vieram em 5 s',
+  // (Fockink Supremo: segurança que não sobe em 15 s depois de liberar a parte aérea chega como "seguranca")
   nao_girou: 'O pivô não confirmou o sentido (BI03/BI04)',
   lado_caiu: 'O pivô parou sem comando (retorno do sentido caiu)',
   falha_reles: 'Relés da TON sem controle (expansor I2C): a TON desligou o pivô',
@@ -113,6 +117,8 @@ const TXT_PASSO_N: Record<number, (dir: string) => string> = {
   1: () => 'Bombeamento ON (BO01) e válvula ON — aguardando pressão (BI01)',
   3: () => 'Parte aérea liberada — aguardando tensão (BI02) e segurança (BI05)',
   2: (d) => `Girar ${d === 'E' ? 'esquerda ON (BO04), aguardando o giro (BI04)' : 'direita ON (BO03), aguardando o giro (BI03)'}`,
+  4: () => 'Fockink Supremo: tempo morto de 16 s com a parte aérea desligada',
+  5: () => 'Segurança OK — aguardando 3 s para o percentímetro',
 };
 const TXT_AVISO: Record<string, string> = {};
 const TXT_RECUSA: Record<string, string> = {
@@ -469,9 +475,13 @@ export class PivoTonService implements OnModuleInit {
       clamp(x.cicloPercS || 60, 5, 600),
     ];
     const enc = await this.encoderNaTon(x.pivoId, alvo.tonId, false);
+    // Perfil do painel (10/12/2026): Fockink Supremo vai como 15º arg (exige o 14º, BO "pivô ligado" = K5).
+    // Padrão não manda nada: o texto/CRC dos outros pivôs não muda e firmware antigo segue aceitando.
+    const supremo = await this.painelSupremo(x.pivoId);
+    if (supremo && !alvo.ligado) throw new Error('Painel Fockink Supremo precisa do ponto "Pivô ligado" (contator K5, libera parte aérea) numa BO desta TON.');
     // Um comando só (cabe no LoRa): BOs e BIs em 6 dígitos, polaridade, 9 tempos e a resolução do encoder.
     // + BO "pivô ligado" só quando o pivô tem (14º arg opcional; sem ele o texto/CRC dos outros pivôs não muda).
-    const args = `${alvo.bo.join('')} ${alvo.bi.join('')} ${alvo.inv} ${tempos.join(' ')} ${enc?.resolucao ?? 0}${alvo.ligado ? ` ${alvo.ligado}` : ''}`;
+    const args = `${alvo.bo.join('')} ${alvo.bi.join('')} ${alvo.inv} ${tempos.join(' ')} ${enc?.resolucao ?? 0}${alvo.ligado ? ` ${alvo.ligado}` : ''}${supremo ? ' 1' : ''}`;
     const t = alvo.tonId.trim();
     await this.garantirBomba(x, alvo);
     if (this.cfgEnviada.get(t) === args) return;
@@ -484,11 +494,19 @@ export class PivoTonService implements OnModuleInit {
       if (k) this.cfgNaTon.set(t, k);
     } catch (e) {
       const m = String((e as any)?.response?.message ?? (e as any)?.message ?? e);
+      if (supremo && /pivo_cfg_invalido/.test(m)) throw new Error('O firmware desta TON não conhece o painel Fockink Supremo (anterior a 10/12/2026): regrave a TON do pivô.');
       if (/pivo_cmd_desconhecido|pivo_cfg_invalido|pivo_tempos/.test(m)) throw new Error('O firmware desta TON é anterior a 12/11/2026: regrave a TON para usar a sequência nova do pivô.');
       throw e;
     }
     this.cfgEnviada.set(t, args);
     await x.passo('ton', 'Configuração aplicada na TON', true);
+  }
+
+  /** Painel Fockink Supremo (pivo_config.parametros.painel_modelo). */
+  private async painelSupremo(pivoId: string): Promise<boolean> {
+    const r = await this.prisma.$queryRaw<Array<{ m: string | null }>>`
+      SELECT parametros->>'painel_modelo' AS m FROM pivo_config WHERE equipamento_id = ${pivoId}::bpchar LIMIT 1`.catch(() => []);
+    return r[0]?.m === 'fockink_supremo';
   }
 
   /**

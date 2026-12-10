@@ -101,6 +101,7 @@ export class PivosService {
         encoder_invertido: parametros.encoder_invertido === true,
         travado_min: num(parametros.travado_min),
         direcionamento: parametros.direcionamento === 'fisico' ? 'fisico' : 'valvula',
+        painel_modelo: parametros.painel_modelo === 'fockink_supremo' ? 'fockink_supremo' : 'padrao',
         valvula_ton_id: typeof parametros.valvula_ton_id === 'string' ? parametros.valvula_ton_id : null,
         valvula_bo: num(parametros.valvula_bo),
         // Horímetro (12/11): conta a partir desta data (histórico antes dela não vale) + horas iniciais

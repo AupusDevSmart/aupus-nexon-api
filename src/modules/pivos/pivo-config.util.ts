@@ -76,6 +76,7 @@ export const PARAMETROS_TECNICOS_PIVO = [
   'encoder_resolucao',
   'encoder_invertido',
   'travado_min',
+  'painel_modelo',
   'direcionamento',
   'valvula_ton_id',
   'valvula_bo',

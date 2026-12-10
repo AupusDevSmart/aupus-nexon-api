@@ -1425,8 +1425,11 @@ export class PivoSequenciaService implements OnModuleInit {
         // 10/12/2026 (Pivô 11): bomba de Ligar MANTIDO (saída própria, em qualquer TON) desliga JUNTO
         // com o pare do pivô — não espera a TON do pivô (que pode estar lenta ou sem resposta).
         // Pulso/legado seguem em série: lá o Desligar do pivô é o que para a bomba.
+        // Só no DESLIGAR: o reinício (mudar opções com o pivô girando) que não conseguiu parar o pivô
+        // não pode cortar a água — o pivô seguiria girando a seco (testes de reinício em pivo-pontos.spec).
+        const pararBomba = acao === 'desligar';
         let bombaJunto: Promise<boolean> | null = null;
-        if (b && b.origem === 'pontos' && b.modo === 'mantido') {
+        if (pararBomba && b && b.origem === 'pontos' && b.modo === 'mantido') {
           bombaTentada = true;
           bombaJunto = desligaBomba();
         }
@@ -1439,7 +1442,7 @@ export class PivoSequenciaService implements OnModuleInit {
           // OUTRA TON, que responde) ficava ligada. Agora a bomba desliga mesmo assim (melhor esforço).
           let ok: boolean | null = null;
           if (bombaJunto) ok = await bombaJunto;
-          else if (b && !bombaTentada) {
+          else if (pararBomba && b && !bombaTentada) {
             bombaTentada = true;
             await passo('pivo', `O pivô não respondeu ao Desligar (${msgErro(e)}) — desligando a bomba mesmo assim`, false).catch(() => undefined);
             ok = await desligaBomba();
@@ -1457,12 +1460,9 @@ export class PivoSequenciaService implements OnModuleInit {
         let parou: boolean | null = null;
         if (mant && (pts.cmd.direita || pts.cmd.esquerda)) {
           // Saídas mantidas: baixa as BOs de giro (o pivô para); a bomba desliga em desligarBomba.
-          // Tenta as duas mesmo se a primeira falhar; o erro sobe depois.
-          let erroGiro: unknown = null;
           for (const k of ['direita', 'esquerda'] as const) {
-            if (pts.cmd[k]) await mandarParada(() => this.saidaMantida(id, pts.cmd[k], false, `Girar ${k} desligado`, user, cliente)).catch((x) => { erroGiro ??= x; });
+            if (pts.cmd[k]) await mandarParada(() => this.saidaMantida(id, pts.cmd[k], false, `Girar ${k} desligado`, user, cliente));
           }
-          if (erroGiro) throw erroGiro;
           await passo('pivo', 'Saídas de giro desligadas', true);
           parou = await this.esperar(async () => {
             const t = await this.estadoTrava(pts);

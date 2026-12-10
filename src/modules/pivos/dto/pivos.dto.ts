@@ -112,6 +112,10 @@ export class ParametrosPivoDto {
   @IsOptional() @ValidateIf((_, v) => v !== null) @IsInt() @Min(1) @Max(240)
   travado_min?: number | null;
 
+  @ApiPropertyOptional({ enum: ['padrao', 'fockink_supremo'], description: 'Modelo do painel do pivô: padrão ou Fockink Supremo (percentímetro por pulso no fio AM, docs/IOT-PIVO-FOCKINK-SUPREMO.md)' })
+  @IsOptional() @IsIn(['padrao', 'fockink_supremo'])
+  painel_modelo?: 'padrao' | 'fockink_supremo';
+
   @ApiPropertyOptional({ enum: ['valvula', 'fisico'], description: 'Sistema conjugado: válvula pelo NexON ou intertravamento físico' })
   @IsOptional() @IsIn(['valvula', 'fisico'])
   direcionamento?: 'valvula' | 'fisico';
