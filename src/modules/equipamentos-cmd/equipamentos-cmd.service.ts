@@ -551,7 +551,7 @@ export class EquipamentosCmdService {
     let tecnico = cmdOn;
     try {
       const pr = onOff
-        ? { ack: await this.mqtt.publishCommand(topico, cmdOn), tecnico: cmdOn }
+        ? { ack: await this.publicarOnOff(topico, cmdOn), tecnico: cmdOn }
         : await this.pulsoRele(topico, bo.bo_numero, bo.pulso_ms);
       ack = pr.ack;
       tecnico = pr.tecnico;
@@ -675,7 +675,7 @@ export class EquipamentosCmdService {
         ack = pr.ack;
         tecnico = pr.tecnico;
       } else {
-        ack = await this.mqtt.publishCommand(topico, cmd);
+        ack = await this.publicarOnOff(topico, cmd);
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Erro desconhecido';
@@ -698,6 +698,22 @@ export class EquipamentosCmdService {
       user, cliente,
     );
     return { status: ack.status, latency_ms };
+  }
+
+  /**
+   * ON/OFF (rN on|off — idempotente). Satélite LoRa: o ack às vezes colide no rádio com o repasse das
+   * outras TONs (a TON aplicou, a mestre não ouviu) → lora_no_ack; repetir é seguro (10/12/2026, Pivô 11).
+   * Pulso NÃO passa aqui: repetir um pulso que a TON já aplicou alternaria de novo (ex.: canhão).
+   */
+  private async publicarOnOff(topico: string, cmd: string): Promise<CmdAckResult> {
+    const sat = topico.includes('/satellite/');
+    const opcoes = sat ? { timeoutMs: 15000, maxAttempts: 2 } : {};
+    let ack = await this.mqtt.publishCommand(topico, cmd, opcoes);
+    if (sat && ack.status === 'error' && String(ack.msg ?? '') === 'lora_no_ack') {
+      this.logger.warn(`[cmd] ${cmd} @ ${topico}: lora_no_ack, repetindo (ON/OFF é idempotente)`);
+      ack = await this.mqtt.publishCommand(topico, cmd, opcoes);
+    }
+    return ack;
   }
 
   /**
