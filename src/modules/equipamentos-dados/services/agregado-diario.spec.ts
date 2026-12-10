@@ -7,6 +7,7 @@ import {
   dividirIntervalo,
   faltantes,
   inicioDoDiaUtcSql,
+  montarEnergiaPeriodo,
   periodoValido,
 } from './agregado-diario';
 
@@ -120,6 +121,31 @@ describe('agregado-diario', () => {
       expect(escolherEnergiaDia({ ...base, integral_import: 0 }).energia_kwh).toBe(0);
       expect(escolherEnergiaDia({ ...base, num_leituras: 0 }).energia_kwh).toBeNull();
       expect(escolherEnergiaDia({ ...base, integral_import: null }).energia_kwh).toBeNull();
+    });
+  });
+
+  describe('montarEnergiaPeriodo (NEXON-190)', () => {
+    const base = {
+      num_leituras: 10, phf_fim: null, phf_antes: null, phf_inicio: null, phr_fim: null, phr_antes: null,
+      phr_inicio: null, integral_import: null, integral_export: null, pot_max_kw: 50,
+    };
+    it('um item por dia: registrador, integral estimada e dia sem leitura', () => {
+      const r = montarEnergiaPeriodo(
+        ['2026-12-07', '2026-12-08', '2026-12-09'],
+        [
+          { ...base, dia: '2026-12-07', phf_fim: 1300, phf_antes: 1000, phf_inicio: 1001, phr_fim: 5, phr_antes: 5 },
+          { ...base, dia: '2026-12-09', integral_import: 12.5, integral_export: 0 },
+        ],
+        [],
+      );
+      expect(r.map((d) => d.dia)).toEqual(['2026-12-07', '2026-12-08', '2026-12-09']);
+      expect(r[0]).toMatchObject({ energia_kwh: 300, exportado_kwh: 0, estimado: false, fonte: 'contador' });
+      expect(r[1]).toMatchObject({ energia_kwh: null, fonte: 'sem_leitura', num_leituras: 0 });
+      expect(r[2]).toMatchObject({ energia_kwh: 12.5, estimado: true, fonte: 'integral' });
+    });
+    it('inversor usa o contador do dia', () => {
+      const r = montarEnergiaPeriodo(['2026-12-07'], [{ ...base, dia: '2026-12-07' }], [{ dia: '2026-12-07', energia: 80 }]);
+      expect(r[0]).toMatchObject({ energia_kwh: 80, fonte: 'contador', num_leituras: 10 });
     });
   });
 });

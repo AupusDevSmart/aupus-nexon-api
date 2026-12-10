@@ -177,3 +177,26 @@ export function escolherEnergiaDia(m: MedidasEnergiaDia): EnergiaDia {
     num_leituras,
   };
 }
+
+/**
+ * Energia por dia de um período (NEXON-190): um item por dia de `dias`. Inversor = contador do dia
+ * (`inversor`); disjuntor/medidor = `escolherEnergiaDia` das medidas do dia; dia sem linha = sem leitura.
+ */
+export function montarEnergiaPeriodo(
+  dias: string[],
+  medidas: Array<MedidasEnergiaDia & { dia: string }>,
+  inversor: Array<{ dia: string; energia: number }>,
+): Array<EnergiaDia & { dia: string }> {
+  const porDia = new Map(medidas.map((m) => [m.dia, m]));
+  const invDia = new Map(inversor.map((i) => [i.dia, i.energia]));
+  return dias.map((dia) => {
+    const m = porDia.get(dia);
+    const num_leituras = Number(m?.num_leituras) || 0;
+    const inv = invDia.get(dia);
+    if (inv != null) {
+      return { dia, energia_kwh: inv, exportado_kwh: null, estimado: false, fonte: 'contador' as const, num_leituras };
+    }
+    if (!m) return { dia, energia_kwh: null, exportado_kwh: null, estimado: false, fonte: 'sem_leitura' as const, num_leituras: 0 };
+    return { dia, ...escolherEnergiaDia(m) };
+  });
+}
