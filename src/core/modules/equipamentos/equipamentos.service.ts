@@ -1254,6 +1254,36 @@ export class EquipamentosService {
     };
   }
 
+  /**
+   * NEXON-191: retrato do cadastro antes/depois de um PATCH, para a trilha de auditoria
+   * (acao 'equipamento_cadastro'). Campos simples da linha + dados técnicos por campo, com
+   * planta/unidade para a busca. null quando o equipamento não existe.
+   */
+  async retratoParaAuditoria(id: string): Promise<{
+    linha: Record<string, unknown>;
+    dadosTecnicos: Record<string, string>;
+    plantaId: string | null;
+    unidadeId: string | null;
+  } | null> {
+    const eq = await this.prisma.equipamentos.findFirst({
+      where: { id, deleted_at: null },
+      include: {
+        dados_tecnicos: { select: { campo: true, valor: true } },
+        unidade: { select: { id: true, planta_id: true } },
+      },
+    });
+    if (!eq) return null;
+    const { dados_tecnicos, unidade, ...linha } = eq as any;
+    const dadosTecnicos: Record<string, string> = {};
+    for (const d of dados_tecnicos ?? []) dadosTecnicos[String(d.campo).trim()] = String(d.valor ?? '');
+    return {
+      linha,
+      dadosTecnicos,
+      plantaId: unidade?.planta_id?.trim?.() ?? null,
+      unidadeId: unidade?.id?.trim?.() ?? null,
+    };
+  }
+
   async update(id: string, updateDto: UpdateEquipamentoDto) {
     const equipamentoExists = await this.prisma.equipamentos.findFirst({
       where: { id, deleted_at: null },
