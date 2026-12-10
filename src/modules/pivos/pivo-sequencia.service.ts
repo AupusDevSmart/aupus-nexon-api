@@ -1386,6 +1386,10 @@ export class PivoSequenciaService implements OnModuleInit {
     // que nada saiu (recusa 400/403/404 ou broker fora, 503) e nenhum outro já foi aceito.
     let paradaEnviada = false;
     let paradaAceita = false;
+    // Ligar (10/12/2026): bomba ligada por ESTA sequência e comando de giro ainda não mandado → qualquer
+    // falha (válvula, TON do pivô sem resposta…) desliga a bomba; antes só FalhaBomba/Giro/Partida desligavam.
+    let ligueiBomba = false;
+    let giroEnviado = false;
     const naoSaiu = (e: any) => [400, 403, 404, 503].includes(Number(e?.getStatus?.() ?? e?.status));
     const mandarParada = async (fn: () => Promise<unknown>) => {
       paradaEnviada = true;
@@ -1415,12 +1419,35 @@ export class PivoSequenciaService implements OnModuleInit {
        * parada — true = parado, false = não confirmou no tempo, null = sem status para confirmar.
        */
       const parar = async (): Promise<boolean | null> => {
+        try {
+          return await pararPivoEBomba();
+        } catch (e) {
+          // 10/12/2026 (Pivô 11): a TON do pivô não respondeu ao Desligar. Antes a sequência abortava
+          // aqui e a bomba (em OUTRA TON, que responde) ficava ligada com o operador apertando Desligar.
+          // Agora a bomba desliga mesmo assim (melhor esforço) e a falha segue para o catch/trilha.
+          if (b && !bombaTentada) {
+            await passo('pivo', `O pivô não respondeu ao Desligar (${msgErro(e)}) — desligando a bomba mesmo assim`, false).catch(() => undefined);
+            const ok = await this.desligarBomba(id, b, passo, user, cliente, false).then(() => true)
+              .catch(async (x) => { await passo('bomba', `Bomba não desligou: ${msgErro(x)}`, false).catch(() => undefined); return false; });
+            await this.trilha(id, ok
+              ? `Desligar: o pivô não respondeu (${msgErro(e)}) — bomba desligada; confira o pivô no painel`
+              : `Desligar: o pivô não respondeu (${msgErro(e)}) e a bomba também não desligou — confira o painel`,
+            (user as Autor | undefined)?.id?.trim() || null, origemSeq, 'ALTA').catch(() => undefined);
+          }
+          throw e;
+        }
+      };
+      let bombaTentada = false;
+      const pararPivoEBomba = async (): Promise<boolean | null> => {
         let parou: boolean | null = null;
         if (mant && (pts.cmd.direita || pts.cmd.esquerda)) {
           // Saídas mantidas: baixa as BOs de giro (o pivô para); a bomba desliga em desligarBomba.
+          // Tenta as duas mesmo se a primeira falhar; o erro sobe depois.
+          let erroGiro: unknown = null;
           for (const k of ['direita', 'esquerda'] as const) {
-            if (pts.cmd[k]) await mandarParada(() => this.saidaMantida(id, pts.cmd[k], false, `Girar ${k} desligado`, user, cliente));
+            if (pts.cmd[k]) await mandarParada(() => this.saidaMantida(id, pts.cmd[k], false, `Girar ${k} desligado`, user, cliente)).catch((x) => { erroGiro ??= x; });
           }
+          if (erroGiro) throw erroGiro;
           await passo('pivo', 'Saídas de giro desligadas', true);
           parou = await this.esperar(async () => {
             const t = await this.estadoTrava(pts);
@@ -1462,11 +1489,11 @@ export class PivoSequenciaService implements OnModuleInit {
         if (mant) {
           // Saídas mantidas (TON no lugar do painel): a água corta ANTES. A espera do canhão
           // (até confirma_giro_s) não pode segurar a bomba ligada com o pivô já parado.
-          try { if (b) await this.desligarBomba(id, b, passo, user, cliente, desligarPivoEnviado); }
+          try { if (b) { bombaTentada = true; await this.desligarBomba(id, b, passo, user, cliente, desligarPivoEnviado); } }
           finally { await desligarCanhao(); }
         } else {
           await desligarCanhao();
-          if (b) await this.desligarBomba(id, b, passo, user, cliente, desligarPivoEnviado);
+          if (b) { bombaTentada = true; await this.desligarBomba(id, b, passo, user, cliente, desligarPivoEnviado); }
         }
         return parou;
       };
@@ -1543,6 +1570,7 @@ export class PivoSequenciaService implements OnModuleInit {
             user, cliente,
           );
           liguei = true;
+          ligueiBomba = true;
           await passo('bomba', 'Comando Ligar bomba enviado', true);
           if (await this.saidaMantida(id, pts.cmd.valvula, true, 'Válvula ON', user, cliente)) await passo('valvula', 'Válvula aberta (ON)', true);
           if (b.bi_confirma) {
@@ -1616,6 +1644,7 @@ export class PivoSequenciaService implements OnModuleInit {
         }
 
         if (ctl.cancelar) return await this.interrompida(passo, fim);
+        giroEnviado = true;   // daqui em diante o pivô pode estar girando: falha não corta a água sozinha
         if (mant) {
           // Saídas mantidas: o outro sentido em baixo ANTES (nunca os dois em alto), depois este em alto.
           const outro = sentido === 'direita' ? 'esquerda' : 'direita';
@@ -1748,7 +1777,7 @@ export class PivoSequenciaService implements OnModuleInit {
         if (ptsP) await this.percentimetro(id, ptsP, 'off', user, cliente).catch(() => undefined);
       }
       // falhou depois de ligar a bomba: não deixa bomba ligada à toa
-      if ((e instanceof FalhaBomba || ((e instanceof FalhaGiro || e instanceof FalhaPartida) && e.liguei)) && acao !== 'desligar') {
+      if ((e instanceof FalhaBomba || ((e instanceof FalhaGiro || e instanceof FalhaPartida) && e.liguei) || (ligueiBomba && !giroEnviado)) && acao !== 'desligar') {
         const cfg = await this.lerConfig(id).catch(() => null);
         if (cfg?.bombeamento) await this.desligarBomba(id, cfg.bombeamento, passo, user, cliente, desligarEnviado).catch(() => undefined);
       }
