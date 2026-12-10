@@ -424,6 +424,9 @@ export class PivoSequenciaService implements OnModuleInit {
       confirma_giro_s: Math.max(5, Math.min(300, Number(body.sequencia?.confirma_giro_s ?? atual.sequencia.confirma_giro_s))),
       confirma_bomba_s: Math.max(5, Math.min(300, Number(body.sequencia?.confirma_bomba_s ?? atual.sequencia.confirma_bomba_s))),
       comandos_mantidos: typeof body.sequencia?.comandos_mantidos === 'boolean' ? body.sequencia.comandos_mantidos : atual.sequencia.comandos_mantidos,
+      // Tolerâncias de queda na TON: ausentes no corpo → mantém as gravadas (antes eram descartadas a cada salvar — Pivô 11, 10/12/2026).
+      tol_pressao_s: Math.max(0, Math.min(60, Math.round(Number(body.sequencia?.tol_pressao_s ?? atual.sequencia.tol_pressao_s ?? 0) || 0))),
+      tol_tensao_s: Math.max(0, Math.min(60, Math.round(Number(body.sequencia?.tol_tensao_s ?? atual.sequencia.tol_tensao_s ?? 0) || 0))),
     };
     // Trocar o modo com o pivô ligado deixaria saída presa (mantido → pulso) ou sem selo (pulso → mantido).
     if (seq.comandos_mantidos !== atual.sequencia.comandos_mantidos && (this.rodando.has(id) || (await this.irrigacaoAtiva(id)))) {
