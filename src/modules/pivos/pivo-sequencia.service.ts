@@ -1419,22 +1419,37 @@ export class PivoSequenciaService implements OnModuleInit {
        * parada — true = parado, false = não confirmou no tempo, null = sem status para confirmar.
        */
       const parar = async (): Promise<boolean | null> => {
+        const autorT = (user as Autor | undefined)?.id?.trim() || null;
+        const desligaBomba = () => this.desligarBomba(id, b!, passo, user, cliente, false).then(() => true)
+          .catch(async (x) => { await passo('bomba', `Desligar da bomba sem confirmação da TON (${msgErro(x)}) — confira se ela parou`, false).catch(() => undefined); return false; });
+        // 10/12/2026 (Pivô 11): bomba de Ligar MANTIDO (saída própria, em qualquer TON) desliga JUNTO
+        // com o pare do pivô — não espera a TON do pivô (que pode estar lenta ou sem resposta).
+        // Pulso/legado seguem em série: lá o Desligar do pivô é o que para a bomba.
+        let bombaJunto: Promise<boolean> | null = null;
+        if (b && b.origem === 'pontos' && b.modo === 'mantido') {
+          bombaTentada = true;
+          bombaJunto = desligaBomba();
+        }
         try {
-          return await pararPivoEBomba();
+          const r = await pararPivoEBomba();
+          if (bombaJunto) await bombaJunto;
+          return r;
         } catch (e) {
-          // 10/12/2026 (Pivô 11): a TON do pivô não respondeu ao Desligar. Antes a sequência abortava
-          // aqui e a bomba (em OUTRA TON, que responde) ficava ligada com o operador apertando Desligar.
-          // Agora a bomba desliga mesmo assim (melhor esforço) e a falha segue para o catch/trilha.
-          if (b && !bombaTentada) {
+          // A TON do pivô não respondeu ao Desligar. Antes a sequência abortava aqui e a bomba (em
+          // OUTRA TON, que responde) ficava ligada. Agora a bomba desliga mesmo assim (melhor esforço).
+          let ok: boolean | null = null;
+          if (bombaJunto) ok = await bombaJunto;
+          else if (b && !bombaTentada) {
+            bombaTentada = true;
             await passo('pivo', `O pivô não respondeu ao Desligar (${msgErro(e)}) — desligando a bomba mesmo assim`, false).catch(() => undefined);
-            const ok = await this.desligarBomba(id, b, passo, user, cliente, false).then(() => true)
-              .catch(async (x) => { await passo('bomba', `Bomba não desligou: ${msgErro(x)}`, false).catch(() => undefined); return false; });
-            await this.trilha(id, ok
-              ? `Desligar: o pivô não respondeu (${msgErro(e)}) — bomba desligada; confira o pivô no painel`
-              : `Desligar: o pivô não respondeu (${msgErro(e)}) e a bomba também não desligou — confira o painel`,
-            (user as Autor | undefined)?.id?.trim() || null, origemSeq, 'ALTA').catch(() => undefined);
+            ok = await desligaBomba();
           }
-          throw e;
+          if (ok === null) throw e;
+          const txt = ok
+            ? `Pivô sem resposta (${msgErro(e)}) — bomba desligada; confira o pivô no painel`
+            : `Pivô sem resposta (${msgErro(e)}) e a bomba sem confirmação — confira o painel`;
+          await this.trilha(id, `Desligar: ${txt}`, autorT, origemSeq, 'ALTA').catch(() => undefined);
+          throw new Error(txt);
         }
       };
       let bombaTentada = false;
@@ -1489,11 +1504,11 @@ export class PivoSequenciaService implements OnModuleInit {
         if (mant) {
           // Saídas mantidas (TON no lugar do painel): a água corta ANTES. A espera do canhão
           // (até confirma_giro_s) não pode segurar a bomba ligada com o pivô já parado.
-          try { if (b) { bombaTentada = true; await this.desligarBomba(id, b, passo, user, cliente, desligarPivoEnviado); } }
+          try { if (b && !bombaTentada) { bombaTentada = true; await this.desligarBomba(id, b, passo, user, cliente, desligarPivoEnviado); } }
           finally { await desligarCanhao(); }
         } else {
           await desligarCanhao();
-          if (b) { bombaTentada = true; await this.desligarBomba(id, b, passo, user, cliente, desligarPivoEnviado); }
+          if (b && !bombaTentada) { bombaTentada = true; await this.desligarBomba(id, b, passo, user, cliente, desligarPivoEnviado); }
         }
         return parou;
       };
