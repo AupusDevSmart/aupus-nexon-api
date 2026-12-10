@@ -14,7 +14,7 @@ import { GatewayGraficosService } from './services/gateway-graficos.service';
 import { GatewayDashboardService } from './services/gateway-dashboard.service';
 import { MedidorResumoService } from './services/medidor-resumo.service';
 import { AgregadoDiarioService } from './services/agregado-diario.service';
-import { diaLocal } from './services/agregado-diario';
+import { diaLocal, diasEntre, somarDias } from './services/agregado-diario';
 import { EquipamentoDadosQueryDto } from './dto/equipamento-dados-query.dto';
 import { CustosEnergiaQueryDto, PeriodoTipo } from './dto/custos-energia-query.dto';
 import { UpsertConfiguracaoCustoDto } from './dto/configuracao-custo.dto';
@@ -115,6 +115,36 @@ export class EquipamentosDadosController {
     }
     await this.assertEqInScope(id, user);
     return this.agregadoDiario.energiaDoDia(id.trim(), dia);
+  }
+
+  /**
+   * GET /equipamentos-dados/:id/energia-periodo?inicio=YYYY-MM-DD&fim=YYYY-MM-DD (fim incluso, até 62 dias)
+   * Energia de cada dia do período de UM equipamento (barras de Semana/Mês do modal nos apps, NEXON-190), com a
+   * mesma regra do `energia-dia`. `fluxo` = fluxo da categoria (CONSUMO = carga, não injeta; BIDIRECIONAL).
+   */
+  @Get(':id/energia-periodo')
+  async getEnergiaPeriodo(
+    @Param('id') id: string,
+    @Query('inicio') inicio?: string,
+    @Query('fim') fim?: string,
+    @CurrentUser() user?: any,
+  ) {
+    const hoje = diaLocal(new Date());
+    const ini = inicio?.slice(0, 10) ?? '';
+    const ult = fim?.slice(0, 10) || hoje;
+    const valida = (d: string) => /^\d{4}-\d{2}-\d{2}$/.test(d) && d >= '2020-01-01';
+    if (!valida(ini) || !valida(ult) || ini > ult) {
+      throw new BadRequestException(`Período inválido: ${inicio}..${fim}`);
+    }
+    const ate = (ult > hoje ? hoje : ult);
+    if (diasEntre(ini, somarDias(ate, 1)).length > 62) throw new BadRequestException('Período acima de 62 dias');
+    await this.assertEqInScope(id, user);
+    const eqId = id.trim();
+    const [dias, fluxo] = await Promise.all([
+      ini > ate ? Promise.resolve([]) : this.agregadoDiario.energiaPorPeriodo(eqId, ini, somarDias(ate, 1)),
+      this.agregadoDiario.fluxoDe(eqId),
+    ]);
+    return { equipamento_id: eqId, inicio: ini, fim: ult, fluxo, dias };
   }
 
   /**

@@ -9,11 +9,13 @@ import {
   faltantes,
   escolherEnergiaDia,
   inicioDoDiaUtcSql,
+  montarEnergiaPeriodo,
   somarDias,
   type EnergiaDia,
   type LinhaDia,
   type MedidasEnergiaDia,
 } from './agregado-diario';
+import { CATEGORIA_FLUXO, type FluxoEnergia } from '@/shared/util/categoria-fluxo.backend';
 
 /**
  * Resumo diário por equipamento (energia, potência média, leituras) para os gráficos
@@ -87,6 +89,56 @@ export class AgregadoDiarioService {
       };
     }
     return { equipamento_id: id, dia, ...escolherEnergiaDia(m) };
+  }
+
+  /**
+   * Energia de cada dia local em [inicio, fim) de UM equipamento (barras de Semana/Mês do modal do
+   * equipamento nos apps, NEXON-190). Mesma regra do `energiaDoDia`, numa consulta só: o "antes" de cada dia é
+   * o maior registrador dos dias anteriores da janela (que começa 2 dias antes do período).
+   */
+  async energiaPorPeriodo(id: string, inicio: string, fim: string): Promise<Array<EnergiaDia & { dia: string }>> {
+    const ini = inicioDoDiaUtcSql(inicio);
+    const ate = inicioDoDiaUtcSql(fim);
+    const ids = [id];
+    const inv = await this.energiaInversores(ids, ini, ate);
+    const medidas = await this.prisma.$queryRaw<Array<MedidasEnergiaDia & { dia: string }>>`
+      WITH l AS (
+        SELECT timestamp_dados AS ts, potencia_ativa_kw AS pot,
+               (timestamp_dados - interval '3 hours')::date AS dia,
+               CASE WHEN dados->>'phf' ~ '^[0-9]+([.][0-9]+)?$' THEN NULLIF((dados->>'phf')::numeric, 0) END AS phf,
+               CASE WHEN dados->>'phr' ~ '^[0-9]+([.][0-9]+)?$' THEN NULLIF((dados->>'phr')::numeric, 0) END AS phr
+        FROM equipamentos_dados
+        WHERE equipamento_id = ANY(${ids}::bpchar[])
+          AND timestamp_dados >= ${ini}::timestamp - interval '2 days'
+          AND timestamp_dados < ${ate}::timestamp
+          AND (potencia_ativa_kw IS NULL OR potencia_ativa_kw < ${CAP_POTENCIA_GLITCH_KW})
+      ), h AS (
+        SELECT *, LEAST(EXTRACT(EPOCH FROM (LEAD(ts) OVER (ORDER BY ts) - ts)), 300) / 3600 AS dt FROM l
+      ), d AS (
+        SELECT dia, COUNT(*)::int AS num_leituras,
+               MAX(phf) AS phf_fim, MIN(phf) AS phf_inicio, MAX(phr) AS phr_fim, MIN(phr) AS phr_inicio,
+               SUM(GREATEST(pot, 0) * dt) FILTER (WHERE pot IS NOT NULL AND dt IS NOT NULL) AS integral_import,
+               SUM(GREATEST(-pot, 0) * dt) FILTER (WHERE pot IS NOT NULL AND dt IS NOT NULL) AS integral_export,
+               MAX(ABS(pot)) AS pot_max_kw
+        FROM h GROUP BY dia
+      )
+      SELECT dia::text AS dia, num_leituras,
+             phf_fim::float8, phf_inicio::float8, phr_fim::float8, phr_inicio::float8,
+             (MAX(phf_fim) OVER (ORDER BY dia ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING))::float8 AS phf_antes,
+             (MAX(phr_fim) OVER (ORDER BY dia ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING))::float8 AS phr_antes,
+             integral_import::float8, integral_export::float8, pot_max_kw::float8
+      FROM d ORDER BY dia`;
+    return montarEnergiaPeriodo(diasEntre(inicio, fim), medidas, inv);
+  }
+
+  /** Fluxo de energia do equipamento pela categoria (CONSUMO = carga; BIDIRECIONAL = importa e exporta). */
+  async fluxoDe(id: string): Promise<FluxoEnergia | null> {
+    const eq = await this.prisma.equipamentos.findFirst({
+      where: { id, deleted_at: null },
+      select: { tipo_equipamento_rel: { select: { categoria: { select: { nome: true } } } } },
+    });
+    const nome = eq?.tipo_equipamento_rel?.categoria?.nome;
+    return (nome && CATEGORIA_FLUXO[nome]) || null;
   }
 
   private async fechados(ids: string[], inicio: string, fim: string): Promise<LinhaDia[]> {
