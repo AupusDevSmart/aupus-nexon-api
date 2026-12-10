@@ -3175,7 +3175,7 @@ model regras_notificacao {
 /// Campos que nao se aplicam ao tipo ficam NULL.
 model logs_mqtt {
   id             String   @id @default(cuid()) @db.Char(26)
-  /// 'alerta' (telemetria que cruzou regra) | 'comando' (acao enviada via NexOn).
+  /// 'alerta' (telemetria que cruzou regra) | 'comando' (acao enviada via NexOn) | 'reconhecimento' (operador reconheceu um evento, NEXON-197).
   /// Default 'alerta' por compatibilidade com linhas legadas.
   tipo           String   @default("alerta") @db.VarChar(20)
   /// Equipamento alvo (alerta) OU equipamento controlado pelo comando.

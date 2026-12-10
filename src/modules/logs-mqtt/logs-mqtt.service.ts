@@ -2,6 +2,8 @@ import { BadRequestException, ForbiddenException, Injectable, Logger, NotFoundEx
 import { PrismaService, PermissionScopeService, ScopedUser, Prisma } from '@/core';
 import { isGlobal, papelCanonico } from '@/core/modules/auth/papeis';
 import { QueryLogsMqttDto } from './dto/query-logs-mqtt.dto';
+import { AuditoriaAcessosService } from '@/core/modules/usuarios/auditoria-acessos.service';
+import type { ClienteInfo } from '@/core/common/cliente-info';
 import { colunaTrilhaAusente, condicaoStatus, juntarE, parseTipos, StatusAlarme } from './logs-mqtt-filtros';
 
 type Usuario = ScopedUser & { nome?: string; email?: string };
@@ -42,6 +44,7 @@ export class LogsMqttService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly scopeService: PermissionScopeService,
+    private readonly auditoria: AuditoriaAcessosService,
   ) {}
 
   /**
@@ -313,7 +316,7 @@ export class LogsMqttService {
     return log;
   }
 
-  async remove(id: string, user?: ScopedUser) {
+  async remove(id: string, user?: Usuario, cliente?: ClienteInfo) {
     const log = await this.findOne(id, user);
     // PER-44: a trilha de comando não se apaga, nem pelo Admin. Alarme só a
     // equipe Aupus (papel global) remove; proprietário e operador reconhecem.
@@ -323,7 +326,9 @@ export class LogsMqttService {
     if (!isGlobal(papelCanonico(user?.role))) {
       throw new ForbiddenException('Somente a equipe Aupus remove alarmes');
     }
-    return this.prisma.logs_mqtt.delete({ where: { id: id.trim() } });
+    const apagado = await this.prisma.logs_mqtt.delete({ where: { id: id.trim() } });
+    await this.auditar('evento_excluido', log, user, cliente, `Evento excluído: ${log.mensagem}`, `DELETE /logs-mqtt/${id.trim()}`);
+    return apagado;
   }
 
   /**
@@ -332,43 +337,104 @@ export class LogsMqttService {
    * findOne valida existência + escopo (tenant isolation). Colunas de ack não
    * estão no model Prisma → gravadas por raw (idempotente: só marca se NULL).
    * reconhecido_por segue sendo o NOME (texto, web); reconhecido_por_id é o id.
+   *
+   * NEXON-197: o reconhecimento vira um evento próprio na tela Eventos
+   * (tipo 'reconhecimento', com quem reconheceu e o evento de origem em
+   * dados_snapshot) e grava na auditoria. Só na primeira vez (idempotente).
    */
-  async reconhecer(id: string, user?: Usuario) {
-    await this.findOne(id, user);
+  async reconhecer(id: string, user?: Usuario, cliente?: ClienteInfo) {
+    const log = await this.findOne(id, user);
     const u: Usuario = user || {};
     const quem = String(u.nome || u.email || u.id || 'operador').slice(0, 64);
     const quemId = u.id?.trim() || null;
+    let marcou = 0;
     try {
-      await this.prisma.$executeRaw`
+      marcou = await this.prisma.$executeRaw`
         UPDATE logs_mqtt SET reconhecido_em = now(), reconhecido_por = ${quem}, reconhecido_por_id = ${quemId}
         WHERE TRIM(id) = ${id.trim()} AND reconhecido_em IS NULL`;
     } catch (e) {
       if (!colunaTrilhaAusente(e)) throw e;
-      await this.prisma.$executeRaw`
+      marcou = await this.prisma.$executeRaw`
         UPDATE logs_mqtt SET reconhecido_em = now(), reconhecido_por = ${quem}
         WHERE TRIM(id) = ${id.trim()} AND reconhecido_em IS NULL`;
+    }
+    if (marcou > 0 && log.tipo !== 'reconhecimento') {
+      await this.registrarReconhecimento(log, quem, quemId, cliente);
+      await this.auditar(
+        'evento_reconhecido',
+        log,
+        user,
+        cliente,
+        `Evento reconhecido por ${quem}: ${log.mensagem}`,
+        `POST /logs-mqtt/${id.trim()}/reconhecer`,
+      );
     }
     return { ok: true, reconhecido_por: quem };
   }
 
+  /** Novo evento na trilha: "Reconhecido por Fulano: <evento original>". Falha só loga. */
+  private async registrarReconhecimento(
+    log: { id: string; equipamento_id: string; mensagem: string; severidade: string; created_at: Date },
+    quem: string,
+    quemId: string | null,
+    cliente?: ClienteInfo,
+  ) {
+    try {
+      const novo = await this.prisma.logs_mqtt.create({
+        data: {
+          tipo: 'reconhecimento',
+          equipamento_id: log.equipamento_id.trim(),
+          mensagem: `Reconhecido por ${quem}: ${log.mensagem}`.slice(0, 500),
+          severidade: 'INFO',
+          status: 'reconhecido',
+          usuario_id: quemId,
+          dados_snapshot: {
+            kind: 'reconhecimento',
+            evento_id: log.id.trim(),
+            evento_mensagem: log.mensagem,
+            evento_severidade: log.severidade,
+            evento_em: log.created_at.toISOString(),
+            reconhecido_por: quem,
+          },
+        },
+      });
+      if (cliente?.dispositivo) {
+        await this.prisma.$executeRaw`
+          UPDATE logs_mqtt SET dispositivo = ${cliente.dispositivo} WHERE id = ${novo.id}::bpchar`.catch(() => undefined);
+      }
+    } catch (e) {
+      this.logger.warn(`[logs-mqtt] evento de reconhecimento não gravado (${log.id}): ${(e as Error).message}`);
+    }
+  }
+
   /** Resolve o alarme (sai de Ativos/Reconhecidos e vai para Resolvidos). Idempotente. */
-  async resolver(id: string, user?: Usuario) {
-    await this.exigirAlerta(id, user);
+  async resolver(id: string, user?: Usuario, cliente?: ClienteInfo) {
+    const log = await this.exigirAlerta(id, user);
     const quemId = user?.id?.trim() || null;
     const rows = await this.prisma.$queryRaw<Array<{ resolvido_em: Date }>>`
       UPDATE logs_mqtt SET resolvido_em = COALESCE(resolvido_em, now()), resolvido_por = COALESCE(resolvido_por, ${quemId})
       WHERE TRIM(id) = ${id.trim()}
       RETURNING resolvido_em`;
+    await this.auditar('evento_resolvido', log, user, cliente, `Evento normalizado: ${log.mensagem}`, `POST /logs-mqtt/${id.trim()}/resolver`);
     return { ok: true, resolvido_em: rows[0]?.resolvido_em ?? null };
   }
 
   /** Silencia o alarme por N horas (1..24): some de Ativos até vencer. */
-  async silenciar(id: string, horas: number, user?: Usuario) {
-    await this.exigirAlerta(id, user);
+  async silenciar(id: string, horas: number, user?: Usuario, cliente?: ClienteInfo) {
+    const log = await this.exigirAlerta(id, user);
     const h = Math.trunc(Number(horas));
     if (!Number.isFinite(h) || h < 1 || h > 24) throw new BadRequestException('horas deve estar entre 1 e 24');
     const ate = new Date(Date.now() + h * 60 * 60 * 1000);
     await this.prisma.$executeRaw`UPDATE logs_mqtt SET silenciado_ate = ${ate} WHERE TRIM(id) = ${id.trim()}`;
+    await this.auditar(
+      'evento_silenciado',
+      log,
+      user,
+      cliente,
+      `Evento silenciado por ${h} h: ${log.mensagem}`,
+      `POST /logs-mqtt/${id.trim()}/silenciar`,
+      { horas: h, silenciado_ate: ate.toISOString() },
+    );
     return { ok: true, silenciado_ate: ate };
   }
 
@@ -376,6 +442,60 @@ export class LogsMqttService {
     const log = await this.findOne(id, user);
     if (log.tipo !== 'alerta') throw new BadRequestException('Só alarmes podem ser resolvidos ou silenciados');
     return log;
+  }
+
+  /**
+   * Auditoria das ações sobre um evento (audit log obrigatório). Facilitadores de
+   * busca: objeto 'log_mqtt' + id, planta/unidade do equipamento, rota e dispositivo.
+   */
+  private async auditar(
+    acao: 'evento_reconhecido' | 'evento_resolvido' | 'evento_silenciado' | 'evento_excluido',
+    log: { id: string; tipo: string; equipamento_id: string; mensagem: string; severidade: string; created_at: Date; dados_snapshot?: unknown },
+    user: Usuario | undefined,
+    cliente: ClienteInfo | undefined,
+    mensagem: string,
+    rota: string,
+    extra: Record<string, unknown> = {},
+  ) {
+    const eqId = log.equipamento_id?.trim();
+    const eq = eqId
+      ? await this.prisma.equipamentos
+          .findUnique({
+            where: { id: eqId },
+            select: { nome: true, tag: true, planta_id: true, unidade_id: true, unidade: { select: { planta_id: true } } },
+          })
+          .catch(() => null)
+      : null;
+    const plantaId = (eq?.unidade?.planta_id ?? eq?.planta_id)?.trim() || null;
+    const unidadeId = eq?.unidade_id?.trim() || null;
+    await this.auditoria.registrar({
+      autorId: user?.id ?? null,
+      autorNome: user?.nome ?? user?.email ?? null,
+      alvoUsuarioId: null,
+      acao,
+      mensagem,
+      plantaIds: plantaId ? [plantaId] : [],
+      unidadeIds: unidadeId ? [unidadeId] : [],
+      objetoTipo: 'log_mqtt',
+      objetoId: log.id.trim(),
+      dispositivo: cliente?.dispositivo ?? null,
+      rota,
+      resultado: 'ok',
+      detalhes: {
+        usuario: user ? { id: user.id?.trim?.() ?? null, nome: user.nome ?? null, email: user.email ?? null, papel: user.role ?? null } : null,
+        evento: {
+          id: log.id.trim(),
+          tipo: log.tipo,
+          mensagem: log.mensagem,
+          severidade: log.severidade,
+          em: log.created_at instanceof Date ? log.created_at.toISOString() : log.created_at,
+          codigo: (log.dados_snapshot as { codigo?: string } | null)?.codigo ?? null,
+        },
+        equipamento: eqId ? { id: eqId, nome: eq?.nome ?? null, tag: eq?.tag ?? null, planta_id: plantaId, unidade_id: unidadeId } : null,
+        ip: cliente?.ip ?? null,
+        ...extra,
+      },
+    });
   }
 }
 
