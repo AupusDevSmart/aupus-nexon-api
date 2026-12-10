@@ -3,7 +3,7 @@ import { keDoBloco, horasDoBloco } from '../util/ssu-bucket';
 import { OnEvent } from '@nestjs/event-emitter';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import * as mqtt from 'mqtt';
-import { randomUUID, randomBytes } from 'crypto';
+import { randomBytes } from 'crypto';
 import {
   PrismaService,
   EQUIPAMENTO_MQTT_CHANGED,
@@ -1652,7 +1652,9 @@ export class MqttService extends EventEmitter implements OnModuleInit, OnModuleD
       return Promise.reject(new Error('MQTT client not connected'));
     }
 
-    const cmd_id = randomUUID();
+    // cmd_id CURTO (12 hex): o ack de uma satélite LoRa volta com o cmd_id + "pivo_st …" e com UUID
+    // (36) passava do MTU 200 do rádio — a TON executava e descartava a própria resposta (Pivô 11, 10/12/2026).
+    const cmd_id = randomBytes(6).toString('hex');
     const topic = `${topicoBase}/cmd`;
     const envelope = JSON.stringify({ cmd_id, cmd });
     const timeoutMs = opts.timeoutMs ?? 5000;
