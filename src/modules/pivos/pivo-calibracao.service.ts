@@ -397,7 +397,10 @@ export class PivoCalibracaoService {
     if (!tem(/direit|horario/) || !tem(/esquerd/) || !tem(/percent/)) {
       return 'Os comandos de giro (direita e esquerda) e o percentímetro do pivô não estão todos ligados a uma saída da TON: confira em Topologia → TON → Configurar BOs';
     }
-    const tons = new Map(ligados.map((r) => [r.ton_id as string, r]));
+    // Bombeamento/Ligar e Pivo_ligado podem estar na TON do bombeamento (bomba remota por LoRa, Pivô 11):
+    // não contam como "comando em outra TON" — o alvo() já aceita esse caso. Só giro/perc/válvula/canhão.
+    const doPivo = ligados.filter((r) => !/^(?!.*deslig).*(bomb|ligar)|ligad/.test(sem(r.nome)));
+    const tons = new Map(doPivo.map((r) => [r.ton_id as string, r]));
     if (tons.size > 1) {
       return `Os comandos do pivô estão em mais de uma TON (${[...tons.values()].map((t) => t.ton_nome ?? 'TON').join(', ')}): a calibração exige todos na mesma TON`;
     }
