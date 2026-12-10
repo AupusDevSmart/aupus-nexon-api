@@ -235,13 +235,15 @@ export class IoTService {
    * (equipamentos_dados_tecnicos; 0 = não preenchido → null) + vizinhos no unifilar
    * (equipamentos_conexoes): "alimentado por" = origem das ligações que chegam no DJ,
    * "alimenta" = destino das que saem dele. Erro → campos vazios (o sheet segue).
+   * `alimenta_texto` (NEXON-191): texto livre do cadastro (dado técnico `alimenta`, ex.: "Escola",
+   * "QGBT") — é o que os apps exibem. A ligação do unifilar continua valendo para a topologia.
    */
   private async cadastroDoDisjuntor(disjuntorId: string) {
     try {
       const [tec, vizinhos] = await Promise.all([
         this.prisma.$queryRaw<Array<{ campo: string; valor: string | null }>>`
           SELECT campo, valor FROM equipamentos_dados_tecnicos
-          WHERE equipamento_id = ${disjuntorId}::bpchar AND campo IN ('corrente_nominal', 'tensao_nominal')`,
+          WHERE equipamento_id = ${disjuntorId}::bpchar AND campo IN ('corrente_nominal', 'tensao_nominal', 'alimenta')`,
         this.prisma.$queryRaw<Array<{ lado: string; nome: string }>>`
           SELECT 'alimentado_por' AS lado, COALESCE(NULLIF(TRIM(o.tag), ''), TRIM(o.nome)) AS nome
           FROM equipamentos_conexoes c JOIN equipamentos o ON o.id = c.equipamento_origem_id AND o.deleted_at IS NULL
@@ -255,16 +257,18 @@ export class IoTService {
         const v = Number(String(tec.find((t) => t.campo === campo)?.valor ?? '').replace(',', '.'));
         return Number.isFinite(v) && v > 0 ? v : null;
       };
+      const alimentaTexto = String(tec.find((t) => t.campo === 'alimenta')?.valor ?? '').trim() || null;
       const lado = (l: string) => [...new Set(vizinhos.filter((v) => v.lado === l).map((v) => v.nome))].sort();
       return {
         corrente_nominal_a: num('corrente_nominal'),
         tensao_nominal_v: num('tensao_nominal'),
         alimentado_por: lado('alimentado_por'),
         alimenta: lado('alimenta'),
+        alimenta_texto: alimentaTexto,
       };
     } catch (e) {
       new Logger(IoTService.name).warn(`[scs-bundle] cadastro indisponível: ${(e as Error).message}`);
-      return { corrente_nominal_a: null, tensao_nominal_v: null, alimentado_por: [], alimenta: [] };
+      return { corrente_nominal_a: null, tensao_nominal_v: null, alimentado_por: [], alimenta: [], alimenta_texto: null };
     }
   }
 

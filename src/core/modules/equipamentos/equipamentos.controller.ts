@@ -1,4 +1,6 @@
 import {
+  Optional,
+  Logger,
   Controller,
   Get,
   Post,
@@ -42,6 +44,8 @@ import { PermissionScopeService } from '../auth/permission-scope.service';
 import { PlantaScopeGuard } from '../auth/guards/planta-scope.guard';
 import { UsePlantaScope } from '../auth/decorators/planta-scope.decorator';
 import { ExportacaoAuditoriaService } from '../usuarios/exportacao-auditoria.service';
+import { AuditoriaAcessosService } from '../usuarios/auditoria-acessos.service';
+import { normalizarPapel } from '../auth/permission-scope.service';
 import { Cliente, type ClienteInfo } from '../../common/cliente-info';
 
 /**
@@ -61,6 +65,7 @@ export class EquipamentosController {
     private readonly anexosService: AnexosEquipamentosService,
     private readonly scope: PermissionScopeService,
     private readonly exportacoes: ExportacaoAuditoriaService,
+    @Optional() private readonly auditoria?: AuditoriaAcessosService,
   ) {}
 
   @Post()
@@ -341,8 +346,75 @@ export class EquipamentosController {
   @ApiOperation({ summary: 'Atualizar equipamento' })
   @ApiResponse({ status: 200, description: 'Equipamento atualizado' })
   @ApiResponse({ status: 404, description: 'Equipamento não encontrado' })
-  update(@Param('id') id: string, @Body() updateDto: UpdateEquipamentoDto) {
-    return this.equipamentosService.update(id, updateDto);
+  async update(
+    @Param('id') id: string,
+    @Body() updateDto: UpdateEquipamentoDto,
+    @CurrentUser() user?: any,
+    @Cliente() cliente?: ClienteInfo,
+  ) {
+    const antes = await this.equipamentosService.retratoParaAuditoria(id).catch(() => null);
+    const resultado = await this.equipamentosService.update(id, updateDto);
+    await this.auditarEdicao(id, antes, user, cliente);
+    return resultado;
+  }
+
+  /**
+   * NEXON-191: trilha da edição do cadastro (acao 'equipamento_cadastro', objeto 'equipamento').
+   * Grava só o que mudou (campos da linha e dados técnicos, ex.: "alimenta" do disjuntor), com
+   * nome/tag, planta e unidade para a busca. Falha na trilha só loga: a edição já foi feita.
+   */
+  private async auditarEdicao(id: string, antes: Awaited<ReturnType<EquipamentosService['retratoParaAuditoria']>>, user: any, cliente?: ClienteInfo) {
+    if (!this.auditoria || !antes) return;
+    try {
+      const depois = await this.equipamentosService.retratoParaAuditoria(id);
+      if (!depois) return;
+      const ignorar = new Set(['updated_at', 'created_at']);
+      const txt = (v: unknown) => (v === null || v === undefined ? null : v instanceof Date ? v.toISOString() : typeof v === 'object' ? JSON.stringify(v) : String(v).trim());
+      const alteracoes: Array<{ campo: string; antes: string | null; depois: string | null }> = [];
+      for (const campo of Object.keys(depois.linha)) {
+        if (ignorar.has(campo)) continue;
+        const a = txt(antes.linha[campo]);
+        const d = txt(depois.linha[campo]);
+        if (a !== d) alteracoes.push({ campo, antes: a, depois: d });
+      }
+      const tecnicos = new Set([...Object.keys(antes.dadosTecnicos), ...Object.keys(depois.dadosTecnicos)]);
+      for (const campo of tecnicos) {
+        const a = antes.dadosTecnicos[campo]?.trim() || null;
+        const d = depois.dadosTecnicos[campo]?.trim() || null;
+        if (a !== d) alteracoes.push({ campo: `dados_tecnicos.${campo}`, antes: a, depois: d });
+      }
+      if (!alteracoes.length) return;
+      const eqId = id.trim();
+      const nome = String(depois.linha.nome ?? '').trim();
+      const tag = String(depois.linha.tag ?? '').trim() || null;
+      const plantaIds = [...new Set([antes.plantaId, depois.plantaId].filter((x): x is string => !!x))];
+      const unidadeIds = [...new Set([antes.unidadeId, depois.unidadeId].filter((x): x is string => !!x))];
+      await this.auditoria.registrar({
+        autorId: user?.id ?? null,
+        alvoUsuarioId: null,
+        autorNome: user?.nome ?? null,
+        acao: 'equipamento_cadastro',
+        mensagem: `Cadastro do equipamento ${tag ?? nome} alterado: ${alteracoes.map((x) => x.campo.replace('dados_tecnicos.', '')).join(', ')}`,
+        plantaIds,
+        unidadeIds,
+        objetoTipo: 'equipamento',
+        objetoId: eqId,
+        dispositivo: cliente?.dispositivo ?? null,
+        rota: `PATCH /equipamentos/${eqId}`,
+        resultado: 'ok',
+        detalhes: {
+          usuario: user
+            ? { id: user.id?.trim?.() ?? null, nome: user.nome ?? null, email: user.email ?? null, papel: user.role ? normalizarPapel(user.role) : null }
+            : null,
+          equipamento: { id: eqId, nome, tag, unidade_id: depois.unidadeId, planta_id: depois.plantaId },
+          campos_alterados: alteracoes.map((x) => x.campo),
+          alteracoes,
+          ip: cliente?.ip ?? null,
+        },
+      });
+    } catch (e) {
+      new Logger(EquipamentosController.name).warn(`[auditoria] edição do equipamento ${id}: ${(e as Error).message}`);
+    }
   }
 
   @Delete(':id')
