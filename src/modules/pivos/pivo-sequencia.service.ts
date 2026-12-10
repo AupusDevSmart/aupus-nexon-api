@@ -573,7 +573,8 @@ export class PivoSequenciaService implements OnModuleInit {
         // Saídas mantidas: desligar = baixar as BOs de giro (não precisa do ponto Desligar)
         comandos: { direita: !!pts.cmd.direita, esquerda: !!pts.cmd.esquerda, desligar: !!pts.cmd.desligar || (cfg.sequencia.comandos_mantidos && !!(pts.cmd.direita || pts.cmd.esquerda)), percentimetro: !!pts.cmd.percentimetro,
           // Dá para ligar PARADO (água sem girar): pelo percentímetro em 0 % ou, sem o ponto, só com a bomba (NEXON-98)
-          parado: !!(await this.boDoPonto(pts.cmd.percentimetro)) || (!!cfg.bombeamento && !!cfg.bombeamento.bi_confirma) },
+          parado: !!(await this.boDoPonto(pts.cmd.percentimetro)) || (!!cfg.bombeamento && !!cfg.bombeamento.bi_confirma),
+          libera: !!pts.libera },
         comandos_mantidos: cfg.sequencia.comandos_mantidos,
         // Canhão: comandável só com o ponto Canhao (BO) e o status Canhao_ligado (BI)
         // Com a sequência na TON, "ligado" = o que a TON comandou (BO06 no status dela); senão, a BI.
@@ -1861,8 +1862,12 @@ export class PivoSequenciaService implements OnModuleInit {
     const cmd: Partial<Record<PapelComando, string>> = {};
     const st: Partial<Record<PapelStatus, { ton_id: string; bi: number; inv: boolean }>> = {};
     let modoTon: MapaBi | null = null;
+    // Libera parte aérea ("Pivo_ligado", 26/11 Pivô 11): a TON confere tensão/segurança SOZINHA depois
+    // de liberar (P_LIBERA) — parado a segurança fica desenergizada e não trava o Ligar.
+    let libera = false;
     for (const r of rows) {
       const n = norm(r.nome);
+      if (r.tipo === 'comando' && /^(?!.*deslig).*ligad/.test(n)) libera = true;
       if (r.tipo === 'status' && PAPEL_MODO_TON.test(n)) {
         if (!modoTon && r.ton_id && r.bi) modoTon = { ton_id: r.ton_id, bi: r.bi, inv: !!r.inv };
         continue;
@@ -1874,7 +1879,7 @@ export class PivoSequenciaService implements OnModuleInit {
         for (const k of ['remoto', 'canhao', 'ligado', 'permissivo', 'pressao', 'tensao', 'seguranca', 'erro', 'desligado', 'esquerda', 'direita'] as const) if (PAPEIS_STATUS[k].test(n)) { if (!st[k]) st[k] = { ton_id: r.ton_id, bi: r.bi, inv: !!r.inv }; break; }
       }
     }
-    return { cmd, st, modoTon };
+    return { cmd, st, modoTon, libera };
   }
 
   private async statusPivo(pts: { st: Partial<Record<string, { ton_id: string; bi: number; inv: boolean }>> }) {
