@@ -97,7 +97,12 @@ export type AcaoAuditoria =
   // NEXON-184: status da planta no cadastro (ativa / protótipo / inativa)
   | 'planta_status'
   // NEXON-191: edição do cadastro do equipamento (campos e dados técnicos, ex.: "Alimenta" do disjuntor)
-  | 'equipamento_cadastro';
+  | 'equipamento_cadastro'
+  // NEXON-197 (tela Eventos): operador reconheceu, normalizou, silenciou ou excluiu um evento/alarme
+  | 'evento_reconhecido'
+  | 'evento_resolvido'
+  | 'evento_silenciado'
+  | 'evento_excluido';
 
 export interface RegistroAcesso {
   autorId: string | null;

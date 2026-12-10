@@ -6,7 +6,7 @@ import { Prisma } from '@prisma/client';
  * silenciado_ate, dispositivo) não estão no schema Prisma, então a listagem é SQL.
  */
 
-export const TIPOS_LOG = ['alerta', 'comando', 'acesso'] as const;
+export const TIPOS_LOG = ['alerta', 'comando', 'reconhecimento', 'acesso'] as const;
 export type TipoLog = (typeof TIPOS_LOG)[number];
 
 export const STATUS_ALARME = ['ativo', 'reconhecido', 'resolvido'] as const;
