@@ -294,16 +294,32 @@ export class IoTService {
   /**
    * Resumo de HOJE do PM do DJ: menor FP (só com carga — sem carga o PD666/M160 reporta 1)
    * e pico de potência. created_at é UTC sem fuso → dia de Brasília começa às 03:00 UTC.
+   *
+   * NEXON-192: o menor FP é |Pt| ÷ St de cada minuto, em módulo, e não MIN(FPt). O FPt do M-160
+   * vem com sinal (negativo = reativa capacitiva) e a TON grava a MÉDIA do minuto: quando a reativa
+   * oscila em torno de zero o sinal vira no meio do minuto e a média dá ~0,05 com o disjuntor a 20 kW.
+   * MIN(FPt) com sinal ainda trazia "-0,94" como "menor" que 0,86. Mesmo cálculo do FP atual
+   * nos apps (|Pt| ÷ St).
    */
   private async resumoHojeDoPm(pmId: string) {
     try {
       const rows = await this.prisma.$queryRaw<Array<{ fp_min: number | null; pt_max_kw: number | null; leituras: bigint }>>`
-        SELECT MIN(NULLIF(dados->>'FPt', '')::numeric) FILTER (WHERE ABS(COALESCE(NULLIF(dados->>'Pt', '')::numeric, 0)) > 100) AS fp_min,
-               MAX(NULLIF(dados->>'Pt', '')::numeric) / 1000.0 AS pt_max_kw,
+        WITH d AS (
+          SELECT NULLIF(dados->>'Pt', '')::numeric AS pt,
+                 NULLIF(dados->>'Qt', '')::numeric AS qt,
+                 NULLIF(dados->>'St', '')::numeric AS st
+          FROM equipamentos_dados
+          WHERE equipamento_id = ${pmId}::bpchar
+            AND created_at >= (date_trunc('day', now() AT TIME ZONE 'America/Sao_Paulo') + interval '3 hours')
+        ), pior AS (
+          SELECT LEAST(ABS(pt) / st, 1) AS fp
+          FROM d WHERE ABS(COALESCE(pt, 0)) > 100 AND st > 0
+          ORDER BY ABS(pt) / st ASC LIMIT 1
+        )
+        SELECT (SELECT fp FROM pior) AS fp_min,
+               MAX(pt) / 1000.0 AS pt_max_kw,
                COUNT(*) AS leituras
-        FROM equipamentos_dados
-        WHERE equipamento_id = ${pmId}::bpchar
-          AND created_at >= (date_trunc('day', now() AT TIME ZONE 'America/Sao_Paulo') + interval '3 hours')`;
+        FROM d`;
       const r = rows[0];
       return {
         fp_min: r?.fp_min != null ? Number(r.fp_min) : null,
