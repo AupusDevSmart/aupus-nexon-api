@@ -7,8 +7,12 @@ import {
   diasEntre,
   dividirIntervalo,
   faltantes,
+  escolherEnergiaDia,
   inicioDoDiaUtcSql,
+  somarDias,
+  type EnergiaDia,
   type LinhaDia,
+  type MedidasEnergiaDia,
 } from './agregado-diario';
 
 /**
@@ -37,6 +41,52 @@ export class AgregadoDiarioService {
     if (fechado) linhas.push(...(await this.fechados(ids, fechado.inicio, fechado.fim)));
     if (vivo) linhas.push(...(await this.calcular(ids, vivo.inicio, vivo.fim)));
     return linhas.filter((l) => l.num_leituras > 0).sort((a, b) => a.dia.localeCompare(b.dia));
+  }
+
+  /**
+   * Energia de um dia local de UM equipamento (campo Energia do card expandido nos apps, NEXON-189).
+   * Inversor: contador total (energiaInversores). Disjuntor/medidor: registrador `phf`/`phr` do medidor;
+   * sem ele, integral da potência (estimado). Lacuna entre leituras conta no máximo 5 min, para gateway
+   * fora do ar não virar energia.
+   */
+  async energiaDoDia(id: string, dia: string): Promise<EnergiaDia & { equipamento_id: string; dia: string }> {
+    const ini = inicioDoDiaUtcSql(dia);
+    const fim = inicioDoDiaUtcSql(somarDias(dia, 1));
+    const ids = [id];
+    const inv = await this.energiaInversores(ids, ini, fim);
+    const doDia = inv.find((i) => i.dia === dia);
+    const [m] = await this.prisma.$queryRaw<MedidasEnergiaDia[]>`
+      WITH l AS (
+        SELECT timestamp_dados AS ts, potencia_ativa_kw AS pot,
+               CASE WHEN dados->>'phf' ~ '^[0-9]+([.][0-9]+)?$' THEN NULLIF((dados->>'phf')::numeric, 0) END AS phf,
+               CASE WHEN dados->>'phr' ~ '^[0-9]+([.][0-9]+)?$' THEN NULLIF((dados->>'phr')::numeric, 0) END AS phr
+        FROM equipamentos_dados
+        WHERE equipamento_id = ANY(${ids}::bpchar[])
+          AND timestamp_dados >= ${ini}::timestamp - interval '2 days'
+          AND timestamp_dados < ${fim}::timestamp
+          AND (potencia_ativa_kw IS NULL OR potencia_ativa_kw < ${CAP_POTENCIA_GLITCH_KW})
+      ), h AS (
+        SELECT *, LEAST(EXTRACT(EPOCH FROM (LEAD(ts) OVER (ORDER BY ts) - ts)), 300) / 3600 AS dt
+        FROM l WHERE ts >= ${ini}::timestamp
+      )
+      SELECT
+        (SELECT COUNT(*) FROM h)::int AS num_leituras,
+        (SELECT MAX(phf) FROM h)::float8 AS phf_fim,
+        (SELECT MAX(phf) FROM l WHERE ts < ${ini}::timestamp)::float8 AS phf_antes,
+        (SELECT MIN(phf) FROM h)::float8 AS phf_inicio,
+        (SELECT MAX(phr) FROM h)::float8 AS phr_fim,
+        (SELECT MAX(phr) FROM l WHERE ts < ${ini}::timestamp)::float8 AS phr_antes,
+        (SELECT MIN(phr) FROM h)::float8 AS phr_inicio,
+        (SELECT SUM(GREATEST(pot, 0) * dt) FILTER (WHERE pot IS NOT NULL) FROM h)::float8 AS integral_import,
+        (SELECT SUM(GREATEST(-pot, 0) * dt) FILTER (WHERE pot IS NOT NULL) FROM h)::float8 AS integral_export,
+        (SELECT MAX(ABS(pot)) FROM h)::float8 AS pot_max_kw`;
+    if (doDia) {
+      return {
+        equipamento_id: id, dia, energia_kwh: doDia.energia, exportado_kwh: null,
+        estimado: false, fonte: 'contador', num_leituras: Number(m?.num_leituras) || 0,
+      };
+    }
+    return { equipamento_id: id, dia, ...escolherEnergiaDia(m) };
   }
 
   private async fechados(ids: string[], inicio: string, fim: string): Promise<LinhaDia[]> {
