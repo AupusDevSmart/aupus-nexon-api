@@ -55,4 +55,11 @@ describe('LogsMqttService.reconhecer', () => {
     expect(prisma.logs_mqtt.create).not.toHaveBeenCalled();
     expect(auditoria.registrar).not.toHaveBeenCalled();
   });
+
+  it('comando reconhecido não vira evento (não vaza comando de outro usuário)', async () => {
+    const { svc, prisma } = montar(1);
+    prisma.logs_mqtt.findUnique.mockResolvedValue({ ...evento, tipo: 'comando', usuario_id: 'u1' });
+    await svc.reconhecer('log1', user);
+    expect(prisma.logs_mqtt.create).not.toHaveBeenCalled();
+  });
 });

@@ -358,7 +358,8 @@ export class LogsMqttService {
         UPDATE logs_mqtt SET reconhecido_em = now(), reconhecido_por = ${quem}
         WHERE TRIM(id) = ${id.trim()} AND reconhecido_em IS NULL`;
     }
-    if (marcou > 0 && log.tipo !== 'reconhecimento') {
+    // Só alarme vira evento de reconhecimento: comando tem visibilidade por usuário e não pode vazar a outros.
+    if (marcou > 0 && log.tipo === 'alerta') {
       await this.registrarReconhecimento(log, quem, quemId, cliente);
       await this.auditar(
         'evento_reconhecido',
