@@ -20,6 +20,8 @@
  */
 
 const http = require('http');
+const { validarProjeto } = require('./validar-projeto');
+const { tokenValido } = require('./token');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
@@ -90,9 +92,7 @@ function sanitizeVersion(v) {
 // Resultado: { buildDir, binPath, envName, binBuffer, buildTime, output, bootloader?, partitions?, ramUsage?, flashUsage? }
 // Ou lanca { status, error, details } ao falhar.
 function runBuild(files, name) {
-    if (!files || typeof files !== 'object') {
-        throw { status: 400, error: 'Campo "files" obrigatório (objeto com path->conteudo)' };
-    }
+    validarProjeto(files);
 
     const projectName = sanitizeName(name);
     const buildId = `${projectName}-${Date.now()}`;
@@ -274,7 +274,7 @@ const server = http.createServer((req, res) => {
     if (req.method === 'OPTIONS') {
         res.writeHead(204, {
             'Access-Control-Allow-Origin': '*',
-            'Access-Control-Allow-Methods': 'POST, GET, OPTIONS',
+            'Access-Control-Allow-Methods': 'GET, OPTIONS',
             'Access-Control-Allow-Headers': 'Content-Type, Authorization',
         });
         return res.end();
@@ -282,6 +282,11 @@ const server = http.createServer((req, res) => {
 
     if (req.method === 'GET' && req.url === '/health') {
         return sendJSON(res, 200, { status: 'ok', pio: true });
+    }
+
+    // Compilar roda `pio` como root: só a API (com o token do .env) chega aqui (NEXON-204).
+    if (req.method === 'POST' && !tokenValido(req.headers['x-compiler-token'])) {
+        return sendJSON(res, 401, { error: 'Não autorizado' });
     }
 
     if (req.method === 'POST' && req.url === '/compile') {

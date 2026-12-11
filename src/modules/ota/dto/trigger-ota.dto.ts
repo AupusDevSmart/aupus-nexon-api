@@ -98,6 +98,26 @@ export class CompilePublishOtaDto {
   target_mac?: string;
 }
 
+/** Só compila (gravação pela USB no navegador). Passa pela API desde o NEXON-204: o compilador não fica mais exposto. */
+export class CompilarFirmwareDto {
+  @ApiProperty({ description: 'Mapa de arquivos do projeto PlatformIO (path -> conteúdo).' })
+  @IsObject()
+  @IsNotEmpty()
+  files!: Record<string, string>;
+
+  @ApiProperty({ description: 'Nome do projeto', example: 'TON1-PlantaGO' })
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(80)
+  name!: string;
+
+  @ApiPropertyOptional({ description: 'Equipamento (TON) a que o firmware se destina; entra na auditoria.' })
+  @IsOptional()
+  @IsString()
+  @MaxLength(40)
+  equipamento_id?: string;
+}
+
 export class OtaStatusResponseDto {
   @ApiProperty({ example: true }) published!: boolean;
   @ApiProperty({ example: 'AUPUS/GO/PlantaX/InstA/TON1/ota/cmd' }) topic!: string;

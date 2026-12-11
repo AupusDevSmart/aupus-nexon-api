@@ -1,4 +1,4 @@
-import { Injectable, NotFoundException, BadRequestException, Optional, Inject } from '@nestjs/common';
+import { Injectable, NotFoundException, BadRequestException, ConflictException, Optional, Inject } from '@nestjs/common';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import { Prisma } from '@prisma/client';
 // Builtins do Node, sem efeito colateral na carga: nao ha por que adia-los com
@@ -2105,6 +2105,30 @@ export class EquipamentosService {
       throw new BadRequestException(
         'topico_mqtt invalido (rejeitado: leading/trailing slash, wildcards + ou #)',
       );
+    }
+
+    // Tópico de outra planta não pode ser reaproveitado (NEXON-204): quem gere a planta A
+    // apontava um equipamento para o tópico da TON da planta B e passava a ler e comandar
+    // a TON do outro cliente. Mesma planta continua podendo dividir (medidor + pivô).
+    if (dto.topico_mqtt) {
+      const conflito = await this.prisma.$queryRaw<Array<{ nome: string }>>`
+        WITH planta_de AS (
+          SELECT e.id, TRIM(un.planta_id) AS planta_id
+          FROM equipamentos e
+          LEFT JOIN equipamentos pai ON pai.id = e.equipamento_pai_id
+          LEFT JOIN unidades un ON un.id = COALESCE(e.unidade_id, pai.unidade_id)
+        )
+        SELECT o.nome
+        FROM equipamentos o
+        JOIN planta_de po ON po.id = o.id
+        JOIN planta_de pa ON pa.id = ${id}::bpchar
+        WHERE o.deleted_at IS NULL AND o.id <> ${id}::bpchar
+          AND lower(trim(o.topico_mqtt)) = lower(trim(${dto.topico_mqtt}))
+          AND po.planta_id IS DISTINCT FROM pa.planta_id
+        LIMIT 1`;
+      if (conflito.length) {
+        throw new ConflictException('Este tópico MQTT já é de um equipamento de outra planta.');
+      }
     }
 
     const topicoAntigo = equipamentoAtual.topico_mqtt?.trim() || null;

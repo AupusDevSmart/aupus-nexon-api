@@ -23,15 +23,45 @@ import {
   GravacaoUsbDto,
   MacUsbDto,
   TesteBancadaOtaDto,
+  CompilarFirmwareDto,
 } from './dto/trigger-ota.dto';
-import { JwtAuthGuard, Permissions } from '@/core';
+
+type Autor = { id?: string; nome?: string; role?: string } | undefined;
+
+/** Roda a ação e grava na auditoria o resultado (ok ou erro), com versão/md5 quando houver. */
+async function comAuditoria<T>(
+  ota: OtaService,
+  base: { acao: 'ton_ota' | 'firmware_compilado'; equipamentoId: string | null; operacao: string; rota: string;
+          user: Autor; cliente?: ClienteInfo; detalhes?: Record<string, unknown> },
+  fn: () => Promise<T>,
+  extrair?: (r: T) => Record<string, unknown>,
+): Promise<T> {
+  try {
+    const r = await fn();
+    await ota.auditar({ ...base, resultado: 'ok', detalhes: { ...base.detalhes, ...(extrair ? extrair(r) : {}) } });
+    return r;
+  } catch (e) {
+    await ota.auditar({ ...base, resultado: 'erro', detalhes: { ...base.detalhes, erro: (e as Error)?.message?.slice(0, 300) } });
+    throw e;
+  }
+}
+
+const resumoOta = (r: any) => ({
+  versao: r?.versao_firmware ?? r?.version ?? null, md5: r?.md5 ?? null, tamanho: r?.size ?? null,
+  execucao_id: r?.execucao_id ?? null, url: r?.url ?? null,
+});
+import { JwtAuthGuard, Permissions, CurrentUser, Cliente, ClienteInfo } from '@/core';
 import { PlantaScopeGuard } from '@/core/modules/auth/guards/planta-scope.guard';
+import { EquipeTecnicaGuard } from '@/core/modules/auth/guards/equipe-tecnica.guard';
 import { UsePlantaScope } from '@/core/modules/auth/decorators/planta-scope.decorator';
 
 @ApiTags('OTA')
 @ApiBearerAuth()
 @Controller('equipamentos/:id/ota')
-@UseGuards(JwtAuthGuard)
+// Toda rota da TON passa pelo escopo da planta (NEXON-204): sem isso, quem tem
+// equipamentos.manage numa planta gravava firmware na TON de outro cliente.
+@UseGuards(JwtAuthGuard, EquipeTecnicaGuard, PlantaScopeGuard)
+@UsePlantaScope({ entity: 'equipamento' })
 @Permissions('equipamentos.manage')
 export class OtaController {
   constructor(private readonly otaService: OtaService) {}
@@ -56,8 +86,14 @@ export class OtaController {
   async publicarOta(
     @Param('id') id: string,
     @Body() dto: TriggerOtaDto,
+    @CurrentUser() user?: Autor,
+    @Cliente() cliente?: ClienteInfo,
   ): Promise<OtaStatusResponseDto> {
-    return this.otaService.triggerOta(id, dto);
+    return comAuditoria(this.otaService, {
+      acao: 'ton_ota', equipamentoId: id, operacao: 'OTA disparado com firmware já publicado',
+      rota: `/equipamentos/${id}/ota/publicar`, user, cliente,
+      detalhes: { url: dto.url, md5: dto.md5 ?? null, versao: dto.version ?? null, target_mac: dto.target_mac ?? null },
+    }, () => this.otaService.triggerOta(id, dto), resumoOta);
   }
 
   @Post('teste-bancada')
@@ -68,8 +104,11 @@ export class OtaController {
       + 'escuta AUPUS_TESTE/ota/cmd pelo cabo ou WiFi; o próximo compilar-e-publicar desta TON vai também por lá.',
   })
   @ApiParam({ name: 'id', description: 'ID do equipamento da TON (CUID)' })
-  async testeBancada(@Param('id') id: string, @Body() dto: TesteBancadaOtaDto) {
-    return this.otaService.enviarTesteBancada(id, dto.modelo);
+  async testeBancada(@Param('id') id: string, @Body() dto: TesteBancadaOtaDto, @CurrentUser() user?: Autor, @Cliente() cliente?: ClienteInfo) {
+    return comAuditoria(this.otaService, {
+      acao: 'ton_ota', equipamentoId: id, operacao: `OTA de teste de bancada (${dto.modelo})`,
+      rota: `/equipamentos/${id}/ota/teste-bancada`, user, cliente, detalhes: { modelo: dto.modelo },
+    }, () => this.otaService.enviarTesteBancada(id, dto.modelo), resumoOta);
   }
 
   @Post('gravacao-usb')
@@ -82,8 +121,6 @@ export class OtaController {
 
   @Post('mac-usb')
   @HttpCode(HttpStatus.OK)
-  @UseGuards(PlantaScopeGuard)
-  @UsePlantaScope({ entity: 'equipamento' })
   @ApiOperation({ summary: 'Anota na TON o MAC lido pela USB logo após a gravação (recusa se o MAC já é de outra TON)' })
   @ApiParam({ name: 'id', description: 'ID do equipamento da TON (CUID)' })
   async macUsb(@Param('id') id: string, @Body() dto: MacUsbDto) {
@@ -118,7 +155,38 @@ export class OtaController {
   async compilarEPublicar(
     @Param('id') id: string,
     @Body() dto: CompilePublishOtaDto,
+    @CurrentUser() user?: Autor,
+    @Cliente() cliente?: ClienteInfo,
   ): Promise<OtaStatusResponseDto> {
-    return this.otaService.compileAndPublish(id, dto);
+    return comAuditoria(this.otaService, {
+      acao: 'ton_ota', equipamentoId: id, operacao: `Firmware ${dto.version} compilado e enviado por OTA`,
+      rota: `/equipamentos/${id}/ota/compilar-e-publicar`, user, cliente,
+      detalhes: { versao: dto.version, projeto: dto.name, target_mac: dto.target_mac ?? null, arquivos: Object.keys(dto.files ?? {}).length },
+    }, () => this.otaService.compileAndPublish(id, dto), resumoOta);
+  }
+}
+
+/**
+ * Compilação para gravar pela USB (NEXON-204). Antes o navegador chamava o compilador direto em
+ * /iot-compile/compile, sem login; agora só pela API, com permissão e auditoria.
+ */
+@ApiTags('OTA')
+@ApiBearerAuth()
+@Controller('firmware')
+@UseGuards(JwtAuthGuard, EquipeTecnicaGuard, PlantaScopeGuard)
+@Permissions('equipamentos.manage')
+export class FirmwareController {
+  constructor(private readonly otaService: OtaService) {}
+
+  @Post('compilar')
+  @HttpCode(HttpStatus.OK)
+  @UsePlantaScope({ entity: 'equipamento', from: 'body', name: 'equipamento_id', optional: true })
+  @ApiOperation({ summary: 'Compila o firmware da TON (para gravar pela USB); devolve o .bin em base64' })
+  async compilar(@Body() dto: CompilarFirmwareDto, @CurrentUser() user?: Autor, @Cliente() cliente?: ClienteInfo) {
+    return comAuditoria(this.otaService, {
+      acao: 'firmware_compilado', equipamentoId: dto.equipamento_id ?? null,
+      operacao: `Firmware compilado para gravação pela USB (${dto.name})`, rota: '/firmware/compilar', user, cliente,
+      detalhes: { projeto: dto.name, arquivos: Object.keys(dto.files ?? {}).length },
+    }, () => this.otaService.compilar(dto), (r) => ({ tamanho: r?.firmware_size ?? null }));
   }
 }
