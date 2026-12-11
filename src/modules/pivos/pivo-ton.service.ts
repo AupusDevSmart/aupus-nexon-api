@@ -483,9 +483,13 @@ export class PivoTonService implements OnModuleInit {
     const est = { e: Number(m[1]), p: Number(m[2]), pm: Number(m[3]), f: motivoDe(m[4]), at: Number(m[5] ?? 0) };
     this.suporte.set(tonId, { ok: true, em: Date.now() });
     if (m[6]) this.cfgNaTon.set(tonId.trim(), m[6]);
-    const ant = this.status.get(tonId)?.s;
+    const tk = tonId.trim();
+    const ant = this.status.get(tk)?.s;
     const base: StatusTon = ant ?? { e: 0, p: 0, f: '', d: 'D', a: 1, pm: -1, an: null, pc: 0, al: 0, bi: 0, bo: 0, at: 0, o: '' };
-    this.status.set(tonId, { s: { ...base, e: est.e, p: est.p, pm: est.pm, f: est.f, at: est.at }, em: Date.now(), n: ++this.n });
+    this.status.set(tk, { s: { ...base, e: est.e, p: est.p, pm: est.pm, f: est.f, at: est.at }, em: Date.now(), n: ++this.n });
+    // A parada também chega pela resposta do "pivo status" (11/12/2026, Pivô 11: o status publicado se perde
+    // no rádio, o ack do comando tem reenvio) — encerra a irrigação na hora, como pelo status.
+    if (ant && ant.e !== 0 && est.e === 0 && !this.acompanhando.has(tk)) this.avisarParada(tk, String(est.f ?? ''), '');
     return est;
   }
 

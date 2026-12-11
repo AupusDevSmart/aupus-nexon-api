@@ -1,3 +1,4 @@
+import { Interval } from '@nestjs/schedule';
 import { BadRequestException, ConflictException, ForbiddenException, Injectable, Logger, NotFoundException, OnModuleInit, Optional } from '@nestjs/common';
 import { PrismaService, PermissionScopeService, ScopedUser, ClienteInfo } from '@/core';
 import { novoId26 } from '../../core/common/cliente-info';
@@ -185,6 +186,43 @@ export interface PosicaoPivo {
 @Injectable()
 export class PivoSequenciaService implements OnModuleInit {
   private readonly logger = new Logger(PivoSequenciaService.name);
+
+  /**
+   * Vigia das irrigações entregues à TON (11/12/2026, Pivô 11): pelo LoRa o status que a TON publica
+   * se perde e a ficha ficava minutos sem saber se o pivô seguia girando ou já tinha parado. Sem notícia
+   * da TON há VIGIA_MS, pergunta "pivo status" — comando, com reenvio até o ack — e o ack traz etapa e
+   * motivo (parada encerra a irrigação na hora). Uma pergunta por TON a cada VIGIA_MS, no máximo.
+   */
+  private static readonly VIGIA_MS = 45_000;
+  private readonly vigiaPergunta = new Map<string, number>();
+  private vigiando = false;
+  @Interval(15_000)
+  async vigiarTons() {
+    if (this.vigiando || !this.ton || process.env.PIVO_VIGIA === 'off') return;
+    this.vigiando = true;
+    try {
+      const rows = await this.prisma.$queryRaw<Array<{ id: string; acao: string; status: string; irrigacao: any }>>`
+        SELECT DISTINCT ON (equipamento_id) TRIM(equipamento_id) AS id, acao, status, irrigacao
+        FROM pivo_sequencias WHERE status NOT IN ('agendada', 'cancelada') AND created_at > now() - interval '3 days'
+        ORDER BY equipamento_id, created_at DESC`.catch(() => []);
+      for (const r of rows) {
+        // executando: o acompanhamento da partida já pergunta; desligar/sem TON: nada a vigiar.
+        if (r.acao === 'desligar' || r.status !== 'concluida' || !r.irrigacao?.naTon || this.rodando.has(r.id)) continue;
+        const pts = await this.pontos(r.id).catch(() => null);
+        const m = pts ? await this.boDoPonto(pts.cmd.direita ?? pts.cmd.esquerda).catch(() => null) : null;
+        if (!m) continue;
+        const ton = m.ton_id.trim();
+        const noticia = Math.max(this.ton.statusDaTon(ton)?.em.getTime() ?? 0, this.vigiaPergunta.get(ton) ?? 0);
+        if (Date.now() - noticia < PivoSequenciaService.VIGIA_MS) continue;
+        this.vigiaPergunta.set(ton, Date.now());
+        await this.ton.lerEstadoPeloAck(r.id, ton).catch(() => undefined);
+      }
+    } catch (e: any) {
+      this.logger.warn(`[pivo-vigia] ${e?.message}`);
+    } finally {
+      this.vigiando = false;
+    }
+  }
   /** sequências em execução neste processo: pivoId → flag de cancelamento */
   // finalizando = sequência já concluída, só esperando o ack de limpeza (perc off)
   private readonly rodando = new Map<string, { seqId: string; cancelar: boolean; finalizando?: boolean }>();
