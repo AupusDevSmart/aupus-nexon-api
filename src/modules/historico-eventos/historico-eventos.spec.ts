@@ -2,7 +2,7 @@ import { montarEventosPivo, tituloIrrigacao, type SeqPivo } from './montar-pivo'
 import { montarEventosDisjuntor, motivoProtecoes, type CmdDisjuntor } from './montar-disjuntor';
 import { montarEventosInversor, partesAjuste } from './montar-inversor';
 import { montarEventosAlertas } from './montar-alertas';
-import { motivoPivo, nomeDoAtor, passoPivo, semJargao, traduzirCodigoRele } from './traducao';
+import { motivoPivo, nomeDoAtor, passoPivo, polirLinhaDoTempo, semJargao, traduzirCodigoRele } from './traducao';
 import { validateMapeamento } from '../iot-catalog/mapping-validation';
 import type { EventoHistorico } from './historico-eventos.types';
 
@@ -215,5 +215,27 @@ describe('validação do dicionário no driver', () => {
     expect(validateMapeamento({ eventos_rele: { '59': { texto: 'Sobretensão', tipo: 'protecao', mostrar: true } } })).toEqual([]);
     expect(validateMapeamento({ eventos_rele: { '59': { tipo: 'outro' } } }).length).toBe(1);
     expect(validateMapeamento({ eventos_rele: [] }).length).toBe(1);
+  });
+});
+
+describe('linha do tempo sem repetição', () => {
+  it('tira "por" igual à origem, recebido duplicado e passo repetido', () => {
+    const ev = polirLinhaDoTempo({
+      origem: 'Diego',
+      linha_do_tempo: [
+        { em: '2026-12-11T10:00:00Z', texto: 'Comando enviado', quem: 'Diego' },
+        { em: '2026-12-11T10:00:01Z', texto: 'Pivô parado' },
+        { em: '2026-12-11T10:00:05Z', texto: 'O pivô confirmou depois · partindo' },
+        { em: '2026-12-11T10:00:06Z', texto: 'Pivô recebeu o comando' },
+        { em: '2026-12-11T10:05:00Z', texto: 'Comando de parada', quem: 'Lucas' },
+        { em: '2026-12-11T10:05:02Z', texto: 'Pivô parado' },
+      ],
+    });
+    expect(ev.linha_do_tempo.map((p) => [p.texto, p.quem ?? null])).toEqual([
+      ['Comando enviado', null],
+      ['O pivô confirmou depois · partindo', null],
+      ['Comando de parada', 'Lucas'],
+      ['Pivô parado', null],
+    ]);
   });
 });

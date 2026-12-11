@@ -310,7 +310,7 @@ function fecharProtecao(ev: EventoHistorico, g: ProtecaoRele[], avisarAupus: boo
     ev.fim_em = iso(fim);
     ev.etiqueta = { texto: `Normalizado · ${textoDuracao(ms(fim) - ms(g[0].em))}`, tom: 'ok' };
     ev.linha_do_tempo.push({ em: iso(fim), texto: 'Proteção normalizada', tom: 'ok' });
-  } else ev.etiqueta = { texto: 'Proteção atuada', tom: 'erro' };
+  } else ev.etiqueta = { texto: 'Ainda ativa', tom: 'erro' };
   if (avisarAupus) {
     ev.linha_do_tempo.push({ em: ev.em, texto: 'Aviso Aupus: o relé mandou um evento sem tradução no driver. Cadastre a descrição.', tom: 'alerta' } as PassoEvento);
   }
