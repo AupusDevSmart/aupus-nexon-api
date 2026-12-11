@@ -70,7 +70,13 @@ function textoModo(i: Irrigacao | null): string | null {
   return 'Contínua';
 }
 
-export function tituloIrrigacao(acao: string, irr: Irrigacao | null): string {
+/** Lâmina (mm) da irrigação: a gravada na config ou a derivada da lâmina a 100% do pivô. */
+function laminaDaIrrigacao(irr: Irrigacao, lamina100?: number | null): number | null {
+  const perc = irr.config.percentual;
+  return irr.config.lamina ?? (lamina100 && lamina100 > 0 && perc > 0 ? (lamina100 * 100) / perc : null);
+}
+
+export function tituloIrrigacao(acao: string, irr: Irrigacao | null, lamina100?: number | null): string {
   const seco = irr?.config.semAgua === true;
   const sentido = irr ? DIRECAO_LABEL[irr.config.direcao] : acao === 'girar_esquerda' ? 'Esquerda' : 'Direita';
   const parado = irr && !seco && !(irr.config.percentual > 0);
@@ -79,7 +85,10 @@ export function tituloIrrigacao(acao: string, irr: Irrigacao | null): string {
   else partes.push(sentido);
   const modo = textoModo(irr);
   if (modo) partes.push(modo);
-  if (irr && !seco && !parado) partes.push(`${fmtPercentual(irr.config.percentual)}%`);
+  if (irr && !seco && !parado) {
+    const lamina = laminaDaIrrigacao(irr, lamina100);
+    partes.push(lamina ? `${numeroBR(lamina, 1)} mm` : `${fmtPercentual(irr.config.percentual)}%`);
+  }
   return partes.join(' · ');
 }
 
@@ -206,7 +215,7 @@ export function montarEventosPivo(seqsDesc: SeqPivo[], logs: LogPivo[], ctx: Ctx
         fim_em: null,
         equipamento: ctx.equipamento,
         categoria: 'comando',
-        titulo: tituloIrrigacao(seq.acao, irr),
+        titulo: tituloIrrigacao(seq.acao, irr, ctx.lamina100),
         etiqueta: null,
         origem,
         confirmacao: null,
