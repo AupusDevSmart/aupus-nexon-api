@@ -707,7 +707,14 @@ export class PivoTonService implements OnModuleInit {
       r = { msg: 'pivo_parada_executada' };
       await x.passo('ton', 'Sem confirmação do rádio, mas a TON está parada', true);
     }
-    await x.passo('ton', r.msg === 'pivo_ja_parado' ? 'TON: pivô já estava parado — saídas do pivô em LOW' : 'Parada executada pela TON: todas as saídas em LOW', true);
+    // Quem pediu (11/12/2026: o registro "Parada executada" não dizia que foi um operador, e parecia parada da TON).
+    const nome = x.user?.id
+      ? (await this.prisma.usuarios.findFirst({ where: { id: x.user.id.trim() }, select: { nome: true } }).catch(() => null))?.nome?.trim()
+      : null;
+    const por = nome ? ` — Desligar pedido por ${nome}` : '';
+    await x.passo('ton', r.msg === 'pivo_ja_parado'
+      ? `TON: pivô já estava parado — saídas do pivô em LOW${por}`
+      : `Parada executada pela TON${por}`, true);
     const st = this.status.get(alvo.tonId.trim());
     if (st) st.s = { ...st.s, e: 0, p: 0, f: 'comando_operador', bo: 0, o: '' };   // até o próximo status da TON
   }
