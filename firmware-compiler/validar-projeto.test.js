@@ -47,6 +47,6 @@ for (const arquivo of ['x.py', 'src/a.py', 'lib/a/library.json', 'src/../x.cpp',
 for (const fonte of ['#include "/etc/shadow"', '#include <../../x.h>', 'asm(".incbin \\"/root/x\\"");',
     '#define P "/etc/shadow"\n#include P', 'asm(".inc" "bin x");', '__asm__("nop");', '#embed "/etc/x"',
     '#inc\\\nlude "/etc/x"', '%:include "/etc/x"', '#include /* x */ "/etc/x"', '#define C(a,b) a##b',
-    'const char* s = "//"; asm("nop");', '#inc??/\nlude P']) {
+    'const char* s = "//"; asm("nop");', '#inc??/\nlude P', '#inc\\ \nlude "/etc/x"', '#inc\\\rlude "/etc/x"', 'int a;\r#include "/etc/x"']) {
     test(`recusa fonte ${fonte}`, () => assert.throws(() => validarProjeto(ok({ 'src/m.cpp': fonte }))));
 }

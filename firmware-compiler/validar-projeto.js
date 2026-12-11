@@ -117,7 +117,12 @@ function validarProjeto(files) {
         // Normaliza antes de olhar: junta linha continuada, troca dígrafo %: e trígrafo ??= por #,
         // tira comentário. Colagem de token (##) fica proibida — o gerador não usa.
         // Confere as duas versões (com e sem comentário): tirar `//` pode engolir código depois de "//" numa string.
-        const junto = files[nome].replace(/\\\r?\n/g, '').replace(/%:/g, '#').replace(/\?\?=/g, '#');
+        // Linha continuada (\\ no fim, mesmo com espaço depois) e \r solto ficam proibidos: o gerador
+        // não usa, e o pré-processador emenda linhas de jeitos que regex não acompanha.
+        if (/\\[ \t\f\v]*(\r|\n|$)|\r(?!\n)/.test(files[nome])) {
+            throw recusa(`linha continuada ou quebra de linha inválida em ${nome}`);
+        }
+        const junto = files[nome].replace(/%:/g, '#').replace(/\?\?=/g, '#');
         const semComentario = junto.replace(/\/\*[\s\S]*?\*\//g, ' ').replace(/\/\/[^\n]*/g, '');
         for (const fonte of [junto, semComentario]) if (
             /##|\?\?/.test(fonte) // ## cola token; ?? abre trígrafo (??/ vira \ e emenda linha)
