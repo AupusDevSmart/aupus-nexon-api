@@ -53,8 +53,9 @@ Ambas autenticadas; resposta no envelope padrão `{ success, data }`.
 
 - Linha: hora · título · etiqueta (bolinha da cor do `tom` + texto curto, sem fundo colorido; o motivo vai só na linha do tempo) · origem · selo de confirmação · seta.
   No modal **não** repetir o nome do equipamento; na tela geral, mostrar `equipamento.nome` + `local`.
-- Selo: `confirmado` = ✓✓ "Confirmado"; `confirmado_atrasado` = ✓✓ "Confirmado (atrasado)";
-  `sem_confirmacao` = ⚠ "Sem confirmação"; `null` = nada.
+- Selo: `confirmado` = ✓✓ "Confirmado" (só o ícone); `sem_confirmacao` = ⚠ "Sem confirmação"; `null` = nada.
+  A API não manda mais `confirmado_atrasado` (vira `confirmado`); o atraso fica na linha do tempo.
+  Cliente antigo que ainda receber `confirmado_atrasado` trata igual a `confirmado`.
 - `criticidade`: `alta` = "Alta" (bolinha vermelha), `media` = "Média" (bolinha amarela), junto da etiqueta.
 - Seta abre/recolhe a `linha_do_tempo` (hora + texto + "por {quem}" quando houver; cor pelo `tom`),
   depois o `resumo` (rótulo: valor) e, se houver, "Chamado nº {numero}".
@@ -69,7 +70,7 @@ Ambas autenticadas; resposta no envelope padrão `{ success, data }`.
 - Quem é da Aupus e comandou equipamento de cliente aparece como "Equipe Aupus" para o cliente.
 - Parada automática nunca leva nome de pessoa.
 - Confirmação do disjuntor = mudou de posição (retorno lido do relé); do pivô = o pivô respondeu
-  (e "atrasado" quando respondeu depois do "sem resposta"); do inversor = a TON gravou o valor.
+  (mesmo quando respondeu depois do "sem resposta"); do inversor = a TON gravou o valor.
 
 ## Dicionário do relé (no driver)
 
