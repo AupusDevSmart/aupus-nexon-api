@@ -165,9 +165,11 @@ export function montarEventosPivo(seqsDesc: SeqPivo[], logs: LogPivo[], ctx: Ctx
   const out: EventoPivoMontado[] = [];
   let aberto: { m: EventoPivoMontado; seq: SeqPivo; irr: Irrigacao | null; iniGiro: Date | null } | null = null;
 
-  const fechar = (fim: Date, et: { texto: string; tom: TomEvento }, passos: PassoEvento[], categoria?: EventoHistorico['categoria']) => {
+  // `quemParou`: quem deu o comando que encerrou a irrigação — vira o nome do cabeçalho (NEXON-206)
+  const fechar = (fim: Date, et: { texto: string; tom: TomEvento }, passos: PassoEvento[], categoria?: EventoHistorico['categoria'], quemParou?: string | null) => {
     if (!aberto) return;
     const ev = aberto.m.evento;
+    if (quemParou) ev.origem = quemParou;
     // ajustes feitos por alguém no meio da irrigação (canhão, velocidade)
     const iniAj = (ms(aberto.seq.finished_at) || ms(aberto.seq.created_at)) + 5000;
     for (const l of logs) {
@@ -194,7 +196,7 @@ export function montarEventosPivo(seqsDesc: SeqPivo[], logs: LogPivo[], ctx: Ctx
     if (seq.acao.startsWith('girar')) {
       const irr = normalizarIrrigacao(seq.irrigacao);
       const linha: PassoEvento[] = [
-        { em: iso(seq.created_at), texto: 'Comando enviado', quem: seq.origem === 'manual' ? quem : origem },
+        { em: iso(seq.created_at), texto: 'Comando ligar', quem: seq.origem === 'manual' ? quem : origem },
         ...reenviosDa(seq, logs),
         ...passosTraduzidos(seq),
       ];
@@ -247,7 +249,7 @@ export function montarEventosPivo(seqsDesc: SeqPivo[], logs: LogPivo[], ctx: Ctx
       if (aberto) {
         fechar(new Date(seq.created_at), etiqueta('Parado pelo operador', 'neutro'), [
           { em: iso(seq.created_at), texto: 'Novo comando de irrigação', quem: seq.origem === 'manual' ? quem : origem },
-        ]);
+        ], undefined, seq.origem === 'manual' ? quem : null);
       }
       ev.etiqueta = etiqueta('Em andamento', 'andamento');
       aberto = { m, seq, irr, iniGiro: inicioDoGiro(seq) };
@@ -296,7 +298,7 @@ export function montarEventosPivo(seqsDesc: SeqPivo[], logs: LogPivo[], ctx: Ctx
     const falhou = seq.status === 'falhou';
     const semResposta = falhou && semRespostaPivo(seq.erro);
     const passos: PassoEvento[] = [
-      { em: iso(seq.created_at), texto: 'Comando de parada', quem: seq.origem === 'manual' ? quem : origem },
+      { em: iso(seq.created_at), texto: 'Comando desligar', quem: seq.origem === 'manual' ? quem : origem },
       ...reenviosDa(seq, logs),
       ...passosTraduzidos(seq),
     ];
@@ -308,6 +310,7 @@ export function montarEventosPivo(seqsDesc: SeqPivo[], logs: LogPivo[], ctx: Ctx
         porPonta ? etiqueta('Parada automática · Horário de ponta', 'alerta') : porAgenda ? etiqueta('Finalizada', 'ok') : etiqueta('Parado pelo operador', 'neutro'),
         passos,
         porPonta ? 'parada_automatica' : undefined,
+        porPonta || porAgenda ? null : seq.origem === 'manual' ? quem : origem,
       );
       return;
     }
