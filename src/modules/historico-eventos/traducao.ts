@@ -240,11 +240,15 @@ export function numeroBR(v: number, casas = 1): string {
  * - "por Fulano" quando Fulano já é a origem do evento;
  * - "Pivô recebeu o comando" quando o passo "O pivô confirmou depois" já disse isso;
  * - passo com o mesmo texto e tom de outro: fica o último (o estado que valeu).
+ * Também: confirmação que chegou depois aparece só como "confirmado" (pedido do Lucas, NEXON-203);
+ * o atraso continua visível na linha do tempo ("O pivô confirmou depois").
  */
 export function polirLinhaDoTempo<T extends { origem: string; linha_do_tempo: { em: string; texto: string; quem?: string | null; tom?: string | null }[] }>(ev: T): T {
   const confirmouDepois = ev.linha_do_tempo.some((p) => /^O pivô confirmou depois/.test(p.texto));
   const ultimo = new Map<string, number>();
   ev.linha_do_tempo.forEach((p, i) => ultimo.set(`${p.tom ?? ''}|${p.texto}`, i));
+  const c = ev as { confirmacao?: string | null };
+  if (c.confirmacao === 'confirmado_atrasado') c.confirmacao = 'confirmado';
   ev.linha_do_tempo = ev.linha_do_tempo
     .filter((p, i) => ultimo.get(`${p.tom ?? ''}|${p.texto}`) === i)
     .filter((p) => !(confirmouDepois && p.texto === 'Pivô recebeu o comando'))
