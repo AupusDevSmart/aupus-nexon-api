@@ -23,7 +23,7 @@ import {
 } from './montar-disjuntor';
 import { montarEventosInversor, type CmdInversor, type FalhaInversor } from './montar-inversor';
 import { montarEventosAlertas, type AlertaLog } from './montar-alertas';
-import { numeroBR, type DicionarioRele } from './traducao';
+import { numeroBR, polirLinhaDoTempo, type DicionarioRele } from './traducao';
 
 interface EquipVisivel {
   id: string;
@@ -166,7 +166,7 @@ export class HistoricoEventosService {
     ]);
     const [p, d, i, a] = partes as [EventoPivoMontado[], EventoHistorico[], EventoHistorico[], EventoHistorico[]];
     for (const m of p) {
-      eventos.push(m.evento);
+      eventos.push(polirLinhaDoTempo(m.evento));
       if (m.giro) giros.set(m.evento.id, { pivoId: m.evento.equipamento.id, ...m.giro });
     }
     // falta de energia aparece em cada disjuntor da instalação; na tela geral, uma vez só
@@ -174,7 +174,7 @@ export class HistoricoEventosService {
     for (const e of [...d, ...i, ...a]) {
       if (vistos.has(e.id)) continue;
       vistos.add(e.id);
-      eventos.push(e);
+      eventos.push(polirLinhaDoTempo(e));
     }
     return { eventos, giros, perdas };
   }
