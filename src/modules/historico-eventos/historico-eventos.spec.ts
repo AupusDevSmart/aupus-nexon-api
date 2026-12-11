@@ -71,10 +71,13 @@ describe('pivô', () => {
     expect(evs).toHaveLength(1);
     const e = evs[0];
     expect(e.titulo).toBe('Irrigação · Esquerda · 1 volta · 50%');
-    expect(e.origem).toBe('Lucas Gabriel');
+    // cabeçalho: quem parou (NEXON-206); linha do tempo: quem ligou e quem desligou, mesmo depois de polir
+    expect(e.origem).toBe('Diego Santana');
     expect(e.confirmacao).toBe('confirmado');
     expect(e.etiqueta).toEqual({ texto: 'Parado pelo operador', tom: 'neutro' });
-    expect(e.linha_do_tempo.find((p) => p.texto === 'Comando de parada')?.quem).toBe('Diego Santana');
+    const polido = polirLinhaDoTempo(e);
+    expect(polido.linha_do_tempo.find((p) => p.texto === 'Comando ligar')?.quem).toBe('Lucas Gabriel');
+    expect(polido.linha_do_tempo.find((p) => p.texto === 'Comando desligar')?.quem).toBe('Diego Santana');
     expect(e.resumo?.map((r) => r.rotulo)).toEqual(['Duração', 'Graus percorridos', 'Lâmina']);
     expect(semJargaoEm(evs)).toEqual([]);
   });
