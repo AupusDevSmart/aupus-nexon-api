@@ -610,10 +610,13 @@ export class PivoSequenciaService implements OnModuleInit {
       const t0 = new Date(ativa.created_at).getTime();
       const biVelha = !lidoEm || new Date(lidoEm).getTime() < t0;
       const tonVelha = !tonLocal || new Date(tonLocal.em).getTime() < t0;
-      if (biVelha && tonVelha) {
+      // TON com status mais novo que as BIs dizendo "girando" (e=2): vale a TON, confirmado (sem aviso).
+      const tonGirando = !!tonLocal && !tonVelha && tonLocal.e === 2
+        && (!lidoEm || new Date(tonLocal.em).getTime() > new Date(lidoEm).getTime());
+      if ((biVelha && tonVelha) || tonGirando) {
         const esq = ativa.acao === 'girar_esquerda' || (ativa.irrigacao as any)?.config?.direcao === 'Reverso';
         st.direita = esq ? 0 : 1; st.esquerda = esq ? 1 : 0; st.desligado = 0;
-        statusPresumido = true;
+        statusPresumido = !tonGirando;
       }
     } else if (!ativa && seq[0]?.acao === 'desligar' && seq[0]?.status === 'concluida' && (st.direita === 1 || st.esquerda === 1)) {
       // O inverso (11/12/2026, Pivô 11): Desligar confirmado, mas a última leitura das BIs (e do status da
@@ -622,9 +625,11 @@ export class PivoSequenciaService implements OnModuleInit {
       const t1 = new Date(seq[0].finished_at ?? seq[0].created_at).getTime();
       const biVelha = !lidoEm || new Date(lidoEm).getTime() < t1;
       const tonVelha = !tonLocal || new Date(tonLocal.em).getTime() < t1;
-      if (biVelha && tonVelha) {
+      const tonParada = !!tonLocal && !tonVelha && tonLocal.e === 0
+        && (!lidoEm || new Date(tonLocal.em).getTime() > new Date(lidoEm).getTime());
+      if ((biVelha && tonVelha) || tonParada) {
         st.direita = 0; st.esquerda = 0; st.desligado = 1;
-        statusPresumido = true;
+        statusPresumido = !tonParada;
       }
     }
     return {
