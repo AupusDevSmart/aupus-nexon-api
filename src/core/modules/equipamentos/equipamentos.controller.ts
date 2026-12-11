@@ -511,11 +511,17 @@ export class EquipamentosController {
   @ApiOperation({ summary: 'Configurar tópico MQTT de um equipamento' })
   @ApiResponse({ status: 200, description: 'Configuração MQTT atualizada' })
   @ApiResponse({ status: 404, description: 'Equipamento não encontrado' })
-  configurarMqtt(
+  async configurarMqtt(
     @Param('id') id: string,
     @Body() dto: ConfigurarMqttDto,
+    @CurrentUser() user?: any,
+    @Cliente() cliente?: ClienteInfo,
   ) {
-    return this.equipamentosService.configurarMqtt(id, dto);
+    // NEXON-204: trocar o tópico redireciona leitura e comando da TON — entra na trilha (antes → depois).
+    const antes = await this.equipamentosService.retratoParaAuditoria(id).catch(() => null);
+    const resultado = await this.equipamentosService.configurarMqtt(id, dto);
+    await this.auditarEdicao(id, antes, user, cliente);
+    return resultado;
   }
 
   /** Device vinculado só é seguido se o usuário tiver escopo nele (operador: equipamentos liberados). */

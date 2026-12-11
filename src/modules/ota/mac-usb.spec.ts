@@ -6,7 +6,7 @@ function montar(eq: any, outro: any = null) {
   const findFirst = jest.fn().mockImplementation(({ where }: any) =>
     Promise.resolve(where.mac_address ? outro : eq));
   const prisma: any = { equipamentos: { findFirst, update } };
-  const svc = new OtaService(prisma, {} as any, {} as any);
+  const svc = new OtaService(prisma, {} as any, {} as any, {} as any);
   return { svc, update };
 }
 

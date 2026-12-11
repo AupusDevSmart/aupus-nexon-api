@@ -2,7 +2,7 @@ import { Module } from '@nestjs/common';
 import { PrismaModule } from '@/core';
 
 import { MqttModule } from '../../shared/mqtt/mqtt.module';
-import { OtaController } from './ota.controller';
+import { FirmwareController, OtaController } from './ota.controller';
 import { OtaService } from './ota.service';
 
 /**
@@ -12,7 +12,7 @@ import { OtaService } from './ota.service';
  */
 @Module({
   imports: [PrismaModule, MqttModule],
-  controllers: [OtaController],
+  controllers: [OtaController, FirmwareController],
   providers: [OtaService],
   exports: [OtaService],
 })

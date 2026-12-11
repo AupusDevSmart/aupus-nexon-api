@@ -104,7 +104,10 @@ export type AcaoAuditoria =
   | 'evento_silenciado'
   | 'evento_excluido'
   // NEXON-203: driver do Catálogo IoT alterado (mapeamento, inclusive o dicionário de eventos do relé)
-  | 'driver_alterado';
+  | 'driver_alterado'
+  // NEXON-204: firmware da TON — OTA disparado (publicar, compilar-e-publicar, teste de bancada) e compilação para USB
+  | 'ton_ota'
+  | 'firmware_compilado';
 
 export interface RegistroAcesso {
   autorId: string | null;

@@ -1,4 +1,6 @@
-import { Controller, Get, Post, Optional } from '@nestjs/common';
+import { Controller, Get, Post, Optional, UseGuards } from '@nestjs/common';
+import { JwtAuthGuard } from '@/core/modules/auth/guards/jwt-auth.guard';
+import { EquipeTecnicaGuard } from '@/core/modules/auth/guards/equipe-tecnica.guard';
 import { ApiTags, ApiOperation, ApiResponse } from '@nestjs/swagger';
 import { MqttDiagnosticsService } from './mqtt-diagnostics.service';
 import { MqttRedisBufferService } from './mqtt-redis-buffer.service';
@@ -6,6 +8,8 @@ import { MqttService } from './mqtt.service';
 
 @ApiTags('MQTT Diagnostics')
 @Controller('mqtt/diagnostico')
+// Lista tópicos e estado de todas as TONs de todos os clientes: só equipe técnica (NEXON-204).
+@UseGuards(JwtAuthGuard, EquipeTecnicaGuard)
 export class MqttDiagnosticsController {
   constructor(
     private readonly diagnosticsService: MqttDiagnosticsService,

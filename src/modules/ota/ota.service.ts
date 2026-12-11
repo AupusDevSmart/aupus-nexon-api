@@ -13,8 +13,12 @@ import {
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { PrismaService } from '@/core';
+import type { ClienteInfo } from '@/core';
+import { AuditoriaAcessosService } from '@/core/modules/usuarios/auditoria-acessos.service';
+import { papelCanonico } from '@/core/modules/auth/papeis';
 import { MqttService } from '../../shared/mqtt/mqtt.service';
 import {
+  CompilarFirmwareDto,
   TriggerOtaDto,
   CompilePublishOtaDto,
   OtaStatusResponseDto,
@@ -67,7 +71,65 @@ export class OtaService implements OnModuleInit {
     private readonly prisma: PrismaService,
     private readonly mqtt: MqttService,
     private readonly config: ConfigService,
+    private readonly auditoria: AuditoriaAcessosService,
   ) {}
+
+  /**
+   * Auditoria (auditoria_acessos) de tudo que troca ou gera firmware de TON: quem, qual TON,
+   * planta/unidade, versão, md5 e resultado. Nunca lança — a trilha não desfaz a ação.
+   */
+  async auditar(r: {
+    acao: 'ton_ota' | 'firmware_compilado';
+    equipamentoId: string | null;
+    operacao: string;
+    user?: { id?: string; nome?: string; role?: string } | null;
+    cliente?: ClienteInfo;
+    resultado: 'ok' | 'erro';
+    detalhes?: Record<string, unknown>;
+    rota: string;
+  }): Promise<void> {
+    try {
+      const id = r.equipamentoId?.trim() || null;
+      const ctx = id
+        ? await this.prisma.$queryRaw<Array<{ nome: string; topico: string | null; unidade_id: string | null; unidade_nome: string | null; planta_id: string | null; planta_nome: string | null }>>`
+            SELECT e.nome, e.topico_mqtt AS topico, TRIM(un.id) AS unidade_id, un.nome AS unidade_nome,
+                   TRIM(pl.id) AS planta_id, pl.nome AS planta_nome
+            FROM equipamentos e
+            LEFT JOIN equipamentos pai ON pai.id = e.equipamento_pai_id
+            LEFT JOIN unidades un ON un.id = COALESCE(e.unidade_id, pai.unidade_id)
+            LEFT JOIN plantas pl ON pl.id = un.planta_id
+            WHERE e.id = ${id}::bpchar LIMIT 1`.catch(() => [])
+        : [];
+      const c = ctx[0];
+      const autor = r.user?.id
+        ? await this.prisma.usuarios.findFirst({ where: { id: r.user.id.trim() }, select: { nome: true } }).catch(() => null)
+        : null;
+      const nome = c?.nome?.trim() ?? id ?? 'sem TON';
+      await this.auditoria.registrar({
+        autorId: r.user?.id ?? null,
+        alvoUsuarioId: null,
+        acao: r.acao,
+        mensagem: `${r.operacao}${r.resultado === 'erro' ? ' (falhou)' : ''} — ${nome}${c?.unidade_nome ? ` (${c.unidade_nome.trim()})` : ''}`,
+        plantaIds: c?.planta_id ? [c.planta_id] : [],
+        unidadeIds: c?.unidade_id ? [c.unidade_id] : [],
+        dispositivo: r.cliente?.dispositivo ?? null,
+        objetoTipo: 'equipamento',
+        objetoId: id,
+        resultado: r.resultado,
+        autorNome: autor?.nome?.trim() ?? r.user?.nome ?? null,
+        rota: r.rota,
+        detalhes: {
+          usuario: r.user ? { id: r.user.id?.trim() ?? null, nome: autor?.nome?.trim() ?? null, papel: papelCanonico(r.user.role ?? '') } : null,
+          ton: id ? { id, nome, topico: c?.topico ?? null, unidade: c?.unidade_nome?.trim() ?? null, planta: c?.planta_nome?.trim() ?? null } : null,
+          operacao: r.operacao,
+          ...(r.cliente ? { cliente: r.cliente } : {}),
+          ...r.detalhes,
+        },
+      });
+    } catch (e) {
+      this.logger.warn(`[ota] auditoria não registrada: ${(e as Error).message}`);
+    }
+  }
 
   onModuleInit(): void {
     this.mqtt.setOtaHooks({
@@ -259,6 +321,14 @@ export class OtaService implements OnModuleInit {
 
     if (!equipamento) {
       throw new NotFoundException(`Equipamento ${equipamentoId} não encontrado`);
+    }
+    // A TON grava o que baixar sem conferir assinatura: só aceita firmware dos nossos artefatos (NEXON-204).
+    const artefatos = `${this.getPublicBaseUrl()}/iot-compile/artifacts/`;
+    if (!dto.url.startsWith(artefatos) || dto.url.includes('..')) {
+      throw new BadRequestException(`URL do firmware precisa estar em ${artefatos}`);
+    }
+    if (!dto.md5) {
+      throw new BadRequestException('md5 do firmware é obrigatório (a TON recusa OTA sem md5).');
     }
     if (!equipamento.mqtt_habilitado || !equipamento.topico_mqtt) {
       throw new BadRequestException(
@@ -473,15 +543,13 @@ export class OtaService implements OnModuleInit {
   private async compileArtifact(
     dto: CompilePublishOtaDto,
   ): Promise<CompileArtifactResponse> {
-    const compilerUrl =
-      this.config.get<string>('IOT_COMPILER_URL') || 'http://127.0.0.1:3210';
-    const endpoint = `${compilerUrl.replace(/\/+$/, '')}/publish-artifact`;
+    const endpoint = this.compilerEndpoint('/publish-artifact');
 
     let resp: Response;
     try {
       resp = await fetch(endpoint, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: this.compilerHeaders(),
         body: JSON.stringify({
           files: dto.files,
           name: dto.name,
@@ -510,6 +578,38 @@ export class OtaService implements OnModuleInit {
     }
 
     return data as CompileArtifactResponse;
+  }
+
+  /** Só compila (gravação pela USB). Devolve o mesmo JSON do compilador (firmware em base64). */
+  async compilar(dto: CompilarFirmwareDto): Promise<Record<string, unknown>> {
+    const endpoint = this.compilerEndpoint('/compile');
+    let resp: Response;
+    try {
+      resp = await fetch(endpoint, {
+        method: 'POST',
+        headers: this.compilerHeaders(),
+        body: JSON.stringify({ files: dto.files, name: dto.name }),
+      });
+    } catch (err) {
+      this.logger.error(`firmware-compiler inacessível em ${endpoint}: ${(err as Error).message}`);
+      throw new ServiceUnavailableException('Serviço de compilação indisponível');
+    }
+    const data = (await resp.json().catch(() => ({}))) as Record<string, unknown> & { error?: string; details?: string };
+    if (!resp.ok) {
+      throw new BadRequestException({ message: data.error || 'Compilação falhou', details: data.details });
+    }
+    return data;
+  }
+
+  private compilerEndpoint(rota: string): string {
+    const base = this.config.get<string>('IOT_COMPILER_URL') || 'http://127.0.0.1:3211';
+    return `${base.replace(/\/+$/, '')}${rota}`;
+  }
+
+  /** O compilador exige o token compartilhado (IOT_COMPILER_TOKEN) nas rotas que compilam. */
+  private compilerHeaders(): Record<string, string> {
+    const token = this.config.get<string>('IOT_COMPILER_TOKEN');
+    return { 'Content-Type': 'application/json', ...(token ? { 'X-Compiler-Token': token } : {}) };
   }
 
   private getPublicBaseUrl(): string {
