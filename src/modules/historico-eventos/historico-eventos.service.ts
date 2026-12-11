@@ -1,0 +1,544 @@
+import { Injectable, Logger } from '@nestjs/common';
+import { PrismaService, PermissionScopeService, ScopedUser, Prisma } from '@/core';
+import { isGlobal, papelCanonico } from '@/core/modules/auth/papeis';
+import { IoTService } from '../iot/iot.service';
+import { CalculoCustosService } from '../equipamentos-dados/services/calculo-custos.service';
+import { EquipamentosDadosService } from '../equipamentos-dados/equipamentos-dados.service';
+import { anguloDoEncoder, brutoDoEncoder, parametrosEncoder } from '../pivos/pivo-posicao.util';
+import { calibracaoVigente } from '../pivos/pivo-calibracao.repo';
+import type {
+  Ator,
+  EventoHistorico,
+  PaginaHistorico,
+  ResumoHistorico,
+  TipoEquipamentoHistorico,
+} from './historico-eventos.types';
+import { montarEventosPivo, type EventoPivoMontado, type LogPivo, type SeqPivo } from './montar-pivo';
+import {
+  montarEventosDisjuntor,
+  type CmdDisjuntor,
+  type FaltaEnergia,
+  type ProtecaoRele,
+  type TransicaoDisjuntor,
+} from './montar-disjuntor';
+import { montarEventosInversor, type CmdInversor, type FalhaInversor } from './montar-inversor';
+import { montarEventosAlertas, type AlertaLog } from './montar-alertas';
+import { numeroBR, type DicionarioRele } from './traducao';
+
+interface EquipVisivel {
+  id: string;
+  nome: string;
+  tipo: TipoEquipamentoHistorico;
+  unidade_id: string | null;
+  local: string | null;
+}
+
+export interface QueryHistorico {
+  equipamentoId?: string;
+  ate?: string;
+  dias?: number;
+  limit?: number;
+}
+
+const DIA_MS = 86_400_000;
+const LIMITE_HISTORICO_DIAS = 180;
+
+/** Data → início do dia em Brasília (UTC−3, sem horário de verão). */
+function inicioDoDiaSP(agora: Date): Date {
+  const sp = new Date(agora.getTime() - 3 * 3600_000);
+  return new Date(Date.UTC(sp.getUTCFullYear(), sp.getUTCMonth(), sp.getUTCDate()) + 3 * 3600_000);
+}
+
+const trimOrNull = (v: unknown) => (typeof v === 'string' && v.trim() ? v.trim() : null);
+
+/**
+ * Histórico de eventos (NEXON-203): um evento por comando/ocorrência, traduzido, com origem,
+ * confirmação e selo de resultado. Mesma regra de acesso da lista de equipamentos: Aupus vê
+ * tudo, proprietário as plantas dele, administrador as plantas alocadas, operador só os
+ * equipamentos liberados. Perdeu o acesso → não vê mais os eventos antigos.
+ */
+@Injectable()
+export class HistoricoEventosService {
+  private readonly logger = new Logger(HistoricoEventosService.name);
+
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly scope: PermissionScopeService,
+    private readonly iot: IoTService,
+    private readonly dados: EquipamentosDadosService,
+    private readonly custos: CalculoCustosService,
+  ) {}
+
+  async listar(q: QueryHistorico, user?: ScopedUser): Promise<PaginaHistorico> {
+    const eqId = trimOrNull(q.equipamentoId);
+    if (eqId && user) {
+      await this.scope.assertEntityInScope('equipamento', eqId, user);
+      await this.scope.assertEquipamentoLiberado(eqId, user);
+    }
+    const equipamentos = await this.equipamentosVisiveis(user, eqId ? [eqId] : null);
+    const limit = Math.min(Math.max(Number(q.limit) || 30, 1), 100);
+    const ate = q.ate && !Number.isNaN(new Date(q.ate).getTime()) ? new Date(q.ate) : new Date();
+    // tela geral junta todos os equipamentos visíveis: janela menor para não pesar no banco
+    const dias = Math.min(Math.max(Number(q.dias) || (eqId ? 30 : 7), 1), eqId ? 90 : 31);
+    const desde = new Date(ate.getTime() - dias * DIA_MS);
+    if (!equipamentos.length) return { eventos: [], proximo: null };
+
+    const viewerAupus = this.viewerAupus(user);
+    const { eventos, giros, perdas } = await this.montar(equipamentos, desde, ate, viewerAupus);
+    const ordenados = eventos.filter((e) => new Date(e.em) < ate && new Date(e.em) >= desde).sort((a, b) => +new Date(b.em) - +new Date(a.em));
+    const pagina = ordenados.slice(0, limit);
+    await this.enriquecer(pagina, giros, perdas, user);
+
+    const limiteAntigo = Date.now() - LIMITE_HISTORICO_DIAS * DIA_MS;
+    const proximo = ordenados.length > limit ? pagina[pagina.length - 1].em : desde.getTime() > limiteAntigo ? desde.toISOString() : null;
+    return { eventos: pagina, proximo };
+  }
+
+  /** Cards da tela geral, com a mesma visibilidade da lista. */
+  async resumo(user?: ScopedUser): Promise<ResumoHistorico> {
+    const equipamentos = await this.equipamentosVisiveis(user, null);
+    if (!equipamentos.length) return { eventos_hoje: 0, paradas_automaticas_hoje: 0, comandos_sem_confirmacao_hoje: 0, sem_comunicacao_agora: 0 };
+    const agora = new Date();
+    const hoje = inicioDoDiaSP(agora);
+    const { eventos } = await this.montar(equipamentos, hoje, agora, this.viewerAupus(user));
+    const deHoje = eventos.filter((e) => new Date(e.em) >= hoje);
+    return {
+      eventos_hoje: deHoje.length,
+      paradas_automaticas_hoje: deHoje.filter((e) => e.categoria === 'parada_automatica').length,
+      comandos_sem_confirmacao_hoje: deHoje.filter((e) => e.categoria === 'comando' && e.confirmacao === 'sem_confirmacao').length,
+      sem_comunicacao_agora: await this.semComunicacaoAgora(equipamentos),
+    };
+  }
+
+  // ─────────────────────────────── visibilidade ───────────────────────────────
+
+  private viewerAupus(user?: ScopedUser): boolean {
+    return !user || isGlobal(papelCanonico(user.role));
+  }
+
+  private async equipamentosVisiveis(user: ScopedUser | undefined, ids: string[] | null): Promise<EquipVisivel[]> {
+    const plantas = await this.scope.getScope(user);
+    const eqScope = await this.scope.getEquipamentosScope(user);
+    const c: Prisma.Sql[] = [Prisma.sql`e.deleted_at IS NULL`];
+    if (ids) c.push(Prisma.sql`TRIM(e.id) = ANY(${ids}::text[])`);
+    if (this.scope.isScoped(plantas)) {
+      c.push(plantas.length ? Prisma.sql`TRIM(COALESCE(un.planta_id, e.planta_id)) = ANY(${plantas}::text[])` : Prisma.sql`FALSE`);
+    }
+    if (eqScope) c.push(eqScope.length ? Prisma.sql`TRIM(e.id) = ANY(${eqScope}::text[])` : Prisma.sql`FALSE`);
+    const rows = await this.prisma.$queryRaw<Array<{ id: string; nome: string | null; codigo: string | null; unidade_id: string | null; unidade: string | null; planta: string | null }>>`
+      SELECT TRIM(e.id) AS id, e.nome, UPPER(COALESCE(te.codigo, '')) AS codigo, TRIM(e.unidade_id) AS unidade_id,
+             un.nome AS unidade, p.nome AS planta
+      FROM equipamentos e
+      LEFT JOIN tipos_equipamentos te ON te.id = e.tipo_equipamento_id
+      LEFT JOIN unidades un ON un.id = e.unidade_id
+      LEFT JOIN plantas p ON TRIM(p.id) = TRIM(COALESCE(un.planta_id, e.planta_id))
+      WHERE ${Prisma.join(c, ' AND ')}
+        AND (UPPER(COALESCE(te.codigo, '')) LIKE '%PIVO%' OR UPPER(COALESCE(te.codigo, '')) LIKE 'DISJUNTOR%' OR UPPER(COALESCE(te.codigo, '')) LIKE 'INVERSOR%')
+      ORDER BY e.nome`;
+    return rows.map((r) => {
+      const tipo: TipoEquipamentoHistorico = r.codigo?.includes('PIVO') ? 'pivo' : r.codigo?.startsWith('DISJUNTOR') ? 'disjuntor' : 'inversor';
+      const local = [trimOrNull(r.planta), trimOrNull(r.unidade)].filter((x, i, a) => x && a.indexOf(x) === i).join(' · ') || null;
+      return { id: r.id, nome: (r.nome ?? '').trim() || 'Equipamento', tipo, unidade_id: r.unidade_id, local };
+    });
+  }
+
+  private refEquip(e: EquipVisivel): EventoHistorico['equipamento'] {
+    return { id: e.id, nome: e.nome, local: e.local, tipo: e.tipo };
+  }
+
+  // ─────────────────────────────── montagem ───────────────────────────────
+
+  private async montar(equipamentos: EquipVisivel[], desde: Date, ate: Date, viewerAupus: boolean) {
+    const eventos: EventoHistorico[] = [];
+    const giros = new Map<string, { pivoId: string; ini: Date; fim: Date }>();
+    const perdas = new Map<string, { inversorId: string; ini: Date; fim: Date | null }>();
+    const atores = new AtoresCache(this.prisma);
+
+    const pivos = equipamentos.filter((e) => e.tipo === 'pivo');
+    const djs = equipamentos.filter((e) => e.tipo === 'disjuntor');
+    const invs = equipamentos.filter((e) => e.tipo === 'inversor');
+
+    const partes = await Promise.all([
+      this.eventosPivos(pivos, desde, ate, viewerAupus, atores).catch((e) => this.falhaParte('pivô', e)),
+      this.eventosDisjuntores(djs, desde, ate, viewerAupus, atores).catch((e) => this.falhaParte('disjuntor', e)),
+      this.eventosInversores(invs, desde, ate, viewerAupus, atores, perdas).catch((e) => this.falhaParte('inversor', e)),
+      this.eventosAlertas(equipamentos, desde, ate).catch((e) => this.falhaParte('alertas', e)),
+    ]);
+    const [p, d, i, a] = partes as [EventoPivoMontado[], EventoHistorico[], EventoHistorico[], EventoHistorico[]];
+    for (const m of p) {
+      eventos.push(m.evento);
+      if (m.giro) giros.set(m.evento.id, { pivoId: m.evento.equipamento.id, ...m.giro });
+    }
+    // falta de energia aparece em cada disjuntor da instalação; na tela geral, uma vez só
+    const vistos = new Set<string>();
+    for (const e of [...d, ...i, ...a]) {
+      if (vistos.has(e.id)) continue;
+      vistos.add(e.id);
+      eventos.push(e);
+    }
+    return { eventos, giros, perdas };
+  }
+
+  private falhaParte(parte: string, e: unknown): [] {
+    this.logger.warn(`[historico] ${parte} indisponível: ${(e as Error)?.message}`);
+    return [];
+  }
+
+  private async eventosPivos(pivos: EquipVisivel[], desde: Date, ate: Date, viewerAupus: boolean, atores: AtoresCache): Promise<EventoPivoMontado[]> {
+    if (!pivos.length) return [];
+    const ids = pivos.map((p) => p.id);
+    // 1 dia antes: a irrigação que começou antes da janela e terminou dentro dela fecha certo
+    const de = new Date(desde.getTime() - DIA_MS);
+    const [seqs, logs, cfgs] = await Promise.all([
+      this.prisma.$queryRaw<Array<{ id: string; equipamento_id: string; acao: string; status: string; origem: string | null; usuario_id: string | null; erro: string | null; created_at: Date; finished_at: Date | null; irrigacao: unknown; passos: any }>>`
+        SELECT TRIM(id) AS id, TRIM(equipamento_id) AS equipamento_id, acao, status, origem, TRIM(usuario_id) AS usuario_id, erro,
+               created_at, finished_at, irrigacao, passos
+        FROM pivo_sequencias
+        WHERE equipamento_id = ANY(${ids}::bpchar[]) AND created_at >= ${de} AND created_at < ${ate}
+        ORDER BY created_at`,
+      this.prisma.$queryRaw<Array<{ id: string; equipamento_id: string; created_at: Date; status: string | null; semantico: string | null; mensagem: string | null; usuario_id: string | null }>>`
+        SELECT TRIM(id) AS id, TRIM(equipamento_id) AS equipamento_id, created_at, status, comando_semantico AS semantico, mensagem, TRIM(usuario_id) AS usuario_id
+        FROM logs_mqtt
+        WHERE tipo = 'comando' AND equipamento_id = ANY(${ids}::bpchar[]) AND created_at >= ${de} AND created_at < ${ate}`,
+      this.prisma.$queryRaw<Array<{ equipamento_id: string; parametros: any }>>`
+        SELECT TRIM(equipamento_id) AS equipamento_id, parametros FROM pivo_config WHERE equipamento_id = ANY(${ids}::bpchar[])`.catch(() => []),
+    ]);
+    await atores.carregar([...seqs.map((s) => s.usuario_id), ...logs.map((l) => l.usuario_id)]);
+    const out: EventoPivoMontado[] = [];
+    for (const p of pivos) {
+      const cfg = cfgs.find((c) => c.equipamento_id === p.id)?.parametros ?? {};
+      const s: SeqPivo[] = seqs.filter((x) => x.equipamento_id === p.id).map((x) => ({
+        ...x,
+        usuario: atores.get(x.usuario_id),
+        passos: Array.isArray(x.passos) ? x.passos : [],
+      }));
+      const l: LogPivo[] = logs.filter((x) => x.equipamento_id === p.id).map((x) => ({ ...x, usuario: atores.get(x.usuario_id) }));
+      out.push(...montarEventosPivo(s, l, {
+        equipamento: this.refEquip(p),
+        viewerAupus,
+        lamina100: Number(cfg?.lamina_100) || null,
+        tempoVolta100h: Number(cfg?.tempo_volta_100) || null,
+        girandoAgora: null,
+      }));
+    }
+    return out;
+  }
+
+  private async eventosDisjuntores(djs: EquipVisivel[], desde: Date, ate: Date, viewerAupus: boolean, atores: AtoresCache): Promise<EventoHistorico[]> {
+    if (!djs.length) return [];
+    const ids = djs.map((d) => d.id);
+    const unidades = [...new Set(djs.map((d) => d.unidade_id).filter((x): x is string => !!x))];
+    const [cmds, faltas] = await Promise.all([
+      this.prisma.$queryRaw<Array<{ id: string; equipamento_id: string; created_at: Date; status: string | null; semantico: string | null; mensagem: string | null; usuario_id: string | null }>>`
+        SELECT TRIM(id) AS id, TRIM(equipamento_id) AS equipamento_id, created_at, status, comando_semantico AS semantico, mensagem, TRIM(usuario_id) AS usuario_id
+        FROM logs_mqtt
+        WHERE tipo = 'comando' AND equipamento_id = ANY(${ids}::bpchar[]) AND created_at >= ${desde} AND created_at < ${ate}`,
+      unidades.length
+        ? this.prisma.$queryRaw<Array<{ id: string; unidade_id: string; inicio_em: Date; fim_em: Date | null; protocolo: string | null; chamado_id: string | null; numero: number | null; titulo: string | null; chamado_status: string | null }>>`
+            SELECT TRIM(f.id) AS id, TRIM(f.unidade_id) AS unidade_id, f.inicio_em, f.fim_em, f.protocolo, TRIM(f.chamado_id) AS chamado_id,
+                   c.numero, c.titulo, c.status AS chamado_status
+            FROM falta_energia_eventos f
+            LEFT JOIN chamados c ON TRIM(c.id) = TRIM(f.chamado_id)
+            WHERE TRIM(f.unidade_id) = ANY(${unidades}::text[]) AND f.status <> 'CANCELADO'
+              AND f.inicio_em < ${ate} AND COALESCE(f.fim_em, now()) >= ${desde}`.catch(() => [])
+        : Promise.resolve([]),
+    ]);
+    await atores.carregar(cmds.map((c) => c.usuario_id));
+
+    const porDj = await emLotes(djs, 8, async (dj) => {
+      const fonte = await this.iot.statusFonteDoDisjuntor(dj.id).catch(() => null);
+      const releId = fonte?.rele_equipamento_id?.trim() ?? null;
+      const [transicoes, protecoes, dicionario] = releId
+        ? await Promise.all([
+            this.transicoesPosicao(releId, fonte!.campo_fechado, fonte!.campo_aberto, desde, ate),
+            this.protecoesDoRele(releId, desde, ate),
+            this.dicionarioDoRele(releId),
+          ])
+        : [[] as TransicaoDisjuntor[], [] as ProtecaoRele[], null];
+      const temPosicao = !!releId && !!(fonte?.campo_fechado || fonte?.campo_aberto);
+      const c: CmdDisjuntor[] = cmds.filter((x) => x.equipamento_id === dj.id).map((x) => ({ ...x, usuario: atores.get(x.usuario_id) }));
+      const f: FaltaEnergia[] = faltas
+        .filter((x) => x.unidade_id === dj.unidade_id)
+        .map((x) => ({
+          id: x.id,
+          inicio: x.inicio_em,
+          fim: x.fim_em,
+          protocolo: x.protocolo,
+          chamado: x.chamado_id ? { id: x.chamado_id, numero: x.numero != null ? Number(x.numero) : null, titulo: x.titulo, status: x.chamado_status } : null,
+        }));
+      const eventos = montarEventosDisjuntor(c, transicoes, protecoes, f, { equipamento: this.refEquip(dj), viewerAupus, temPosicao, dicionario });
+      if (!viewerAupus) for (const e of eventos) e.linha_do_tempo = e.linha_do_tempo.filter((p) => !p.texto.startsWith('Aviso Aupus'));
+      return eventos;
+    });
+    return porDj.flat();
+  }
+
+  /** Mudanças de posição do disjuntor lidas do relé (sem a primeira leitura da janela). */
+  private async transicoesPosicao(releId: string, campoFechado: string | null, campoAberto: string | null, desde: Date, ate: Date): Promise<TransicaoDisjuntor[]> {
+    const campo = campoFechado ?? campoAberto;
+    if (!campo) return [];
+    const inverte = !campoFechado;
+    const de = new Date(desde.getTime() - 3600_000);
+    const rows = await this.prisma.$queryRaw<Array<{ t: Date; v: string | null }>>`
+      SELECT t, v FROM (
+        SELECT timestamp_dados AS t, dados->>${campo} AS v, LAG(dados->>${campo}) OVER (ORDER BY timestamp_dados) AS ant
+        FROM equipamentos_dados
+        WHERE equipamento_id = ${releId}::bpchar AND timestamp_dados >= ${de} AND timestamp_dados < ${ate}
+          AND dados ? ${campo}
+      ) x
+      WHERE ant IS NOT NULL AND v IS DISTINCT FROM ant`.catch(() => []);
+    const lig = (v: string | null) => v === '1' || v === 'true';
+    return rows.filter((r) => r.v != null).map((r) => ({ em: r.t, fechado: inverte ? !lig(r.v) : lig(r.v) }));
+  }
+
+  private async protecoesDoRele(releId: string, desde: Date, ate: Date): Promise<ProtecaoRele[]> {
+    const rows = await this.prisma.$queryRaw<Array<{ id: string; created_at: Date; snap: any; resolvido_em: Date | null }>>`
+      SELECT TRIM(id) AS id, created_at, dados_snapshot AS snap, resolvido_em
+      FROM logs_mqtt
+      WHERE tipo = 'alerta' AND equipamento_id = ${releId}::bpchar AND dados_snapshot->>'kind' = 'protecao_rele'
+        AND created_at >= ${desde} AND created_at < ${ate}`.catch(() =>
+      this.prisma.$queryRaw<Array<{ id: string; created_at: Date; snap: any; resolvido_em: Date | null }>>`
+        SELECT TRIM(id) AS id, created_at, dados_snapshot AS snap, NULL::timestamp AS resolvido_em
+        FROM logs_mqtt
+        WHERE tipo = 'alerta' AND equipamento_id = ${releId}::bpchar AND dados_snapshot->>'kind' = 'protecao_rele'
+          AND created_at >= ${desde} AND created_at < ${ate}`,
+    );
+    const data = (v: unknown) => (v ? new Date(String(v)) : null);
+    return rows.map((r) => ({
+      id: r.id,
+      em: data(r.snap?.desde) ?? r.created_at,
+      codigo: String(r.snap?.codigo ?? ''),
+      fases: Array.isArray(r.snap?.fases) ? r.snap.fases.map(String) : [],
+      normalizado_em: data(r.snap?.normalizado_em) ?? r.resolvido_em ?? null,
+    }));
+  }
+
+  /** Dicionário de eventos do relé no driver (iot_device_modelos.mapeamento.eventos_rele). */
+  private async dicionarioDoRele(releId: string): Promise<DicionarioRele | null> {
+    const rows = await this.prisma.$queryRaw<Array<{ dic: any }>>`
+      SELECT m.mapeamento->'eventos_rele' AS dic
+      FROM iot_componentes c
+      JOIN iot_device_modelos m
+        ON TRIM(m.id) = TRIM(c.props->>'modelo_id')
+        OR (c.props->>'catalog_id' IS NOT NULL AND m.mapeamento->>'catalog_id' = c.props->>'catalog_id')
+      WHERE COALESCE(NULLIF(TRIM(c.equipamento_id), ''), TRIM(c.props->>'equipamento_id')) = ${releId}
+        AND m.mapeamento ? 'eventos_rele'
+      LIMIT 1`.catch(() => []);
+    const d = rows[0]?.dic;
+    return d && typeof d === 'object' && !Array.isArray(d) ? (d as DicionarioRele) : null;
+  }
+
+  private async eventosInversores(
+    invs: EquipVisivel[],
+    desde: Date,
+    ate: Date,
+    viewerAupus: boolean,
+    atores: AtoresCache,
+    perdas: Map<string, { inversorId: string; ini: Date; fim: Date | null }>,
+  ): Promise<EventoHistorico[]> {
+    if (!invs.length) return [];
+    const ids = invs.map((i) => i.id);
+    // comandos sem limite inferior: o "antes" de um ajuste é o último valor aplicado, mesmo antigo
+    const [cmds, estados, chamados] = await Promise.all([
+      this.prisma.$queryRaw<Array<{ id: string; equipamento_id: string; created_at: Date; status: string | null; semantico: string | null; tecnico: string | null; mensagem: string | null; usuario_id: string | null }>>`
+        SELECT TRIM(id) AS id, TRIM(equipamento_id) AS equipamento_id, created_at, status, comando_semantico AS semantico,
+               comando_tecnico AS tecnico, mensagem, TRIM(usuario_id) AS usuario_id
+        FROM logs_mqtt
+        WHERE tipo = 'comando' AND equipamento_id = ANY(${ids}::bpchar[]) AND created_at < ${ate}
+        ORDER BY created_at DESC LIMIT 2000`,
+      // só as leituras em falha/alarme (barato); leituras seguidas (< 20 min) = a mesma ocorrência
+      this.prisma.$queryRaw<Array<{ equipamento_id: string; t: Date; classe: string }>>`
+        SELECT TRIM(equipamento_id) AS equipamento_id, timestamp_dados AS t,
+               CASE WHEN dados->'status'->>'work_state_text' = 'Fault' THEN 'falha' ELSE 'alarme' END AS classe
+        FROM equipamentos_dados
+        WHERE equipamento_id = ANY(${ids}::bpchar[]) AND timestamp_dados >= ${desde} AND timestamp_dados < ${ate}
+          AND dados->'status'->>'work_state_text' IN ('Fault', 'Alarm Run')
+        ORDER BY equipamento_id, timestamp_dados`.catch(() => []),
+      this.prisma.$queryRaw<Array<{ id: string; equipamento_id: string; numero: number | null; titulo: string | null; status: string | null; created_at: Date }>>`
+        SELECT TRIM(id) AS id, TRIM(equipamento_id) AS equipamento_id, numero, titulo, status, created_at
+        FROM chamados
+        WHERE deleted_at IS NULL AND equipamento_id = ANY(${ids}::bpchar[]) AND created_at >= ${new Date(desde.getTime() - DIA_MS)} AND created_at < ${ate}`.catch(() => []),
+    ]);
+    await atores.carregar(cmds.map((c) => c.usuario_id));
+
+    const out: EventoHistorico[] = [];
+    for (const inv of invs) {
+      const c: CmdInversor[] = cmds.filter((x) => x.equipamento_id === inv.id).map((x) => ({ ...x, usuario: atores.get(x.usuario_id) }));
+      const falhas: FalhaInversor[] = [];
+      const meus = estados.filter((e) => e.equipamento_id === inv.id);
+      for (let k = 0; k < meus.length; ) {
+        let j = k;
+        while (j + 1 < meus.length && meus[j + 1].classe === meus[k].classe && meus[j + 1].t.getTime() - meus[j].t.getTime() <= 20 * 60_000) j++;
+        const ini = meus[k].t;
+        const ultima = meus[j].t;
+        const fim = Math.min(ate.getTime(), Date.now()) - ultima.getTime() > 15 * 60_000 ? ultima : null;
+        const ch = chamados.find((x) => x.equipamento_id === inv.id && x.created_at.getTime() >= ini.getTime() - 600_000 && x.created_at.getTime() <= (fim ?? new Date()).getTime());
+        falhas.push({
+          ini,
+          fim,
+          tipo: meus[k].classe === 'falha' ? 'falha' : 'alarme',
+          perdaKwh: null,
+          perdaReais: null,
+          chamado: ch ? { id: ch.id, numero: ch.numero != null ? Number(ch.numero) : null, titulo: ch.titulo, status: ch.status } : null,
+        });
+        k = j + 1;
+      }
+      const evs = montarEventosInversor(c, falhas, { equipamento: this.refEquip(inv), viewerAupus });
+      for (const f of falhas) if (f.tipo === 'falha') perdas.set(`invf:${inv.id}:${f.ini.getTime()}`, { inversorId: inv.id, ini: f.ini, fim: f.fim });
+      out.push(...evs.filter((e) => new Date(e.em) >= desde));
+    }
+    return out;
+  }
+
+  /** Geração perdida ≈ potência média da última hora antes da falha × tempo parado (até 12 h). */
+  private async perdaEstimadaKwh(invId: string, ini: Date, fim: Date): Promise<number | null> {
+    const r = await this.prisma.$queryRaw<Array<{ kw: number | null }>>`
+      SELECT AVG(potencia_ativa_kw)::float AS kw FROM equipamentos_dados
+      WHERE equipamento_id = ${invId}::bpchar AND timestamp_dados >= ${new Date(ini.getTime() - 3600_000)} AND timestamp_dados < ${ini}
+        AND potencia_ativa_kw IS NOT NULL`.catch(() => []);
+    const kw = Number(r[0]?.kw);
+    if (!(kw > 0)) return null;
+    const horas = Math.min(Math.max(fim.getTime() - ini.getTime(), 0), 12 * 3600_000) / 3600_000;
+    const kwh = Math.round(kw * horas * 10) / 10;
+    return kwh > 0 ? kwh : null;
+  }
+
+  /** Alarmes (sem comunicação, ângulo, regras). Alarme da TON vale para os equipamentos afetados. */
+  private async eventosAlertas(equipamentos: EquipVisivel[], desde: Date, ate: Date): Promise<EventoHistorico[]> {
+    const ids = equipamentos.map((e) => e.id);
+    const unidades = [...new Set(equipamentos.map((e) => e.unidade_id).filter((x): x is string => !!x))];
+    const rows = await this.prisma.$queryRaw<Array<{ id: string; equipamento_id: string; unidade_id: string | null; created_at: Date; severidade: string | null; mensagem: string | null; snap: any; resolvido_em: Date | null; regra_nome: string | null }>>`
+      SELECT TRIM(l.id) AS id, TRIM(l.equipamento_id) AS equipamento_id, TRIM(e.unidade_id) AS unidade_id, l.created_at, l.severidade::text AS severidade,
+             l.mensagem, l.dados_snapshot AS snap, l.resolvido_em, r.nome AS regra_nome
+      FROM logs_mqtt l
+      JOIN equipamentos e ON e.id = l.equipamento_id
+      LEFT JOIN regras_logs_mqtt r ON r.id = l.regra_id
+      WHERE l.tipo = 'alerta' AND l.created_at >= ${new Date(desde.getTime() - 2 * DIA_MS)} AND l.created_at < ${ate}
+        AND (l.equipamento_id = ANY(${ids}::bpchar[])
+             OR (l.dados_snapshot->>'origem' = 'comunicacao' AND jsonb_array_length(COALESCE(l.dados_snapshot->'afetados', '[]'::jsonb)) > 0
+                 AND TRIM(e.unidade_id) = ANY(${unidades}::text[])))`.catch(() => [] as any[]);
+    const out: EventoHistorico[] = [];
+    for (const eq of equipamentos) {
+      const meus: AlertaLog[] = rows
+        .filter((r) => r.equipamento_id === eq.id || (r.unidade_id === eq.unidade_id && Array.isArray(r.snap?.afetados) && r.snap.afetados.some((n: unknown) => String(n).trim() === eq.nome)))
+        .map((r) => ({ id: r.equipamento_id === eq.id ? r.id : `${r.id}:${eq.id}`, created_at: r.created_at, severidade: r.severidade, mensagem: r.mensagem, snapshot: r.snap, resolvido_em: r.resolvido_em, regra_nome: r.regra_nome }));
+      const origem = eq.tipo === 'inversor' ? 'Alarme do inversor' : 'Sistema';
+      out.push(...montarEventosAlertas(meus, this.refEquip(eq), origem).filter((e) => new Date(e.em) >= desde || !e.fim_em));
+    }
+    return out;
+  }
+
+  private async semComunicacaoAgora(equipamentos: EquipVisivel[]): Promise<number> {
+    const ids = equipamentos.map((e) => e.id);
+    const unidades = [...new Set(equipamentos.map((e) => e.unidade_id).filter((x): x is string => !!x))];
+    const rows = await this.prisma.$queryRaw<Array<{ equipamento_id: string; unidade_id: string | null; snap: any }>>`
+      SELECT DISTINCT ON (l.equipamento_id) TRIM(l.equipamento_id) AS equipamento_id, TRIM(e.unidade_id) AS unidade_id, l.dados_snapshot AS snap
+      FROM logs_mqtt l
+      JOIN equipamentos e ON e.id = l.equipamento_id
+      WHERE l.tipo = 'alerta' AND l.dados_snapshot->>'origem' = 'comunicacao' AND l.created_at >= now() - interval '3 days'
+        AND (l.equipamento_id = ANY(${ids}::bpchar[]) OR TRIM(e.unidade_id) = ANY(${unidades}::text[]))
+      ORDER BY l.equipamento_id, l.created_at DESC`.catch(() => []);
+    const ativos = rows.filter((r) => r.snap?.sem_comunicacao !== false && !r.snap?.volta_em);
+    let n = 0;
+    for (const eq of equipamentos) {
+      if (ativos.some((r) => r.equipamento_id === eq.id || (r.unidade_id === eq.unidade_id && Array.isArray(r.snap?.afetados) && r.snap.afetados.some((x: unknown) => String(x).trim() === eq.nome)))) n++;
+    }
+    return n;
+  }
+
+  // ─────────────────────────────── resumo das linhas da página ───────────────────────────────
+
+  /** Ângulo final, energia e custo da irrigação; valor perdido do inversor. Só na página. */
+  private async enriquecer(
+    pagina: EventoHistorico[],
+    giros: Map<string, { pivoId: string; ini: Date; fim: Date }>,
+    perdas: Map<string, { inversorId: string; ini: Date; fim: Date | null }>,
+    user?: ScopedUser,
+  ) {
+    await emLotes(pagina, 6, async (ev) => {
+      const g = giros.get(ev.id);
+      if (g) {
+        const extra = await this.resumoIrrigacao(g.pivoId, g.ini, g.fim, user).catch(() => []);
+        if (extra.length) ev.resumo = [...(ev.resumo ?? []), ...extra];
+      }
+      const p = perdas.get(ev.id);
+      if (p) {
+        const kwh = await this.perdaEstimadaKwh(p.inversorId, p.ini, p.fim ?? new Date());
+        if (kwh) {
+          ev.resumo = [...(ev.resumo ?? []), { rotulo: 'Geração perdida (estimada)', valor: `${numeroBR(kwh, 1)} kWh` }];
+          if (!user || (await this.scope.podeVerValores(p.inversorId, user))) {
+            const reais = await this.valorDaEnergia(p.inversorId, p.ini, kwh, user).catch(() => null);
+            if (reais && reais > 0) ev.resumo.push({ rotulo: 'Valor perdido (estimado)', valor: `R$ ${numeroBR(reais, 2)}` });
+          }
+        }
+      }
+    });
+  }
+
+  private async resumoIrrigacao(pivoId: string, ini: Date, fim: Date, user?: ScopedUser) {
+    const itens: Array<{ rotulo: string; valor: string }> = [];
+    const angulo = await this.anguloEm(pivoId, fim).catch(() => null);
+    if (angulo != null) itens.push({ rotulo: 'Ângulo final', valor: `${Math.round(angulo)}°` });
+    if (user && !(await this.scope.podeVerValores(pivoId, user))) return itens;
+    const idLeitura = await this.dados.idDaLeitura(pivoId, async (f) => !user || this.scope.podeVerValores(f, user)).catch(() => pivoId);
+    const r = await this.custos.calcularCustos(idLeitura, ini, fim, 'custom').catch(() => null);
+    const kwh = Number(r?.agregacao?.energia_total_kwh);
+    const custo = Number(r?.custos?.custo_total);
+    if (kwh > 0) itens.push({ rotulo: 'Energia', valor: `${numeroBR(kwh, 1)} kWh` });
+    if (custo > 0) itens.push({ rotulo: 'Custo da energia', valor: `R$ ${numeroBR(custo, 2)}` });
+    return itens;
+  }
+
+  /** Ângulo do pivô no instante (leitura do encoder mais próxima antes do fim, até 15 min). */
+  private async anguloEm(pivoId: string, em: Date): Promise<number | null> {
+    const cfg = await this.prisma.$queryRaw<Array<{ parametros: any }>>`
+      SELECT parametros FROM pivo_config WHERE equipamento_id = ${pivoId}::bpchar LIMIT 1`.catch(() => []);
+    const enc = parametrosEncoder(cfg[0]?.parametros);
+    if (!enc.equipamentoId || enc.resolucao == null) return null;
+    const cal = await calibracaoVigente(this.prisma as any, pivoId);
+    if (!cal) return null;
+    const rows = await this.prisma.$queryRaw<Array<{ dados: any }>>`
+      SELECT dados FROM equipamentos_dados WHERE equipamento_id = ${enc.equipamentoId}::bpchar
+        AND timestamp_dados <= ${em} AND timestamp_dados >= ${new Date(em.getTime() - 15 * 60_000)}
+      ORDER BY timestamp_dados DESC LIMIT 1`.catch(() => []);
+    const bruto = brutoDoEncoder(rows[0]?.dados);
+    return bruto == null ? null : anguloDoEncoder(bruto, enc)?.angulo ?? null;
+  }
+
+  /** kWh × tarifa efetiva do dia do inversor (mesma conta do "Valor da energia"). */
+  private async valorDaEnergia(invId: string, dia: Date, kwh: number, user?: ScopedUser): Promise<number | null> {
+    const ini = inicioDoDiaSP(dia);
+    const fim = new Date(Math.min(ini.getTime() + DIA_MS, Date.now()));
+    const idLeitura = await this.dados.idDaLeitura(invId, async (f) => !user || this.scope.podeVerValores(f, user)).catch(() => invId);
+    const r = await this.custos.calcularCustos(idLeitura, ini, fim, 'custom');
+    const e = Number(r?.agregacao?.energia_total_kwh);
+    const c = Number(r?.custos?.custo_total);
+    if (!(e > 0) || !(c > 0)) return null;
+    return Math.round(kwh * (c / e) * 100) / 100;
+  }
+}
+
+/** Roda `fn` em lotes de `n` em paralelo (não abre 130 consultas de uma vez nem uma por vez). */
+async function emLotes<T, R>(itens: T[], n: number, fn: (x: T) => Promise<R>): Promise<R[]> {
+  const out: R[] = [];
+  for (let i = 0; i < itens.length; i += n) out.push(...(await Promise.all(itens.slice(i, i + n).map(fn))));
+  return out;
+}
+
+/** Nome e papel de quem deu cada comando (uma consulta por lote). */
+class AtoresCache {
+  private readonly mapa = new Map<string, Ator>();
+  constructor(private readonly prisma: PrismaService) {}
+
+  async carregar(ids: Array<string | null>) {
+    const faltam = [...new Set(ids.filter((x): x is string => !!x && !this.mapa.has(x)))];
+    if (!faltam.length) return;
+    const rows = await this.prisma.$queryRaw<Array<{ id: string; nome: string | null; role: string | null }>>`
+      SELECT TRIM(id) AS id, nome, role::text AS role FROM usuarios WHERE TRIM(id) = ANY(${faltam}::text[])`.catch(() => []);
+    for (const r of rows) this.mapa.set(r.id, { id: r.id, nome: r.nome, aupus: isGlobal(papelCanonico(r.role)) });
+  }
+
+  get(id: string | null): Ator | null {
+    return id ? this.mapa.get(id) ?? { id, nome: null, aupus: false } : null;
+  }
+}

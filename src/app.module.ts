@@ -23,6 +23,7 @@ import { ChamadosModule } from './modules/chamados/chamados.module';
 import { FaltaEnergiaModule } from './modules/falta-energia/falta-energia.module';
 import { CoaModule } from './modules/coa/coa.module';
 import { LogsMqttModule } from './modules/logs-mqtt/logs-mqtt.module';
+import { HistoricoEventosModule } from './modules/historico-eventos/historico-eventos.module';
 import { RegrasLogsMqttModule } from './modules/regras-logs-mqtt/regras-logs-mqtt.module';
 import { RegrasNotificacaoModule } from './modules/regras-notificacao/regras-notificacao.module';
 import { RelatoriosModule } from './modules/relatorios/relatorios.module';
@@ -110,6 +111,7 @@ import { IotCatalogModule } from './modules/iot-catalog/iot-catalog.module';
     FaltaEnergiaModule,
     CoaModule,
     LogsMqttModule,
+    HistoricoEventosModule,
     RegrasLogsMqttModule,
     RegrasNotificacaoModule,
     UploadsModule,

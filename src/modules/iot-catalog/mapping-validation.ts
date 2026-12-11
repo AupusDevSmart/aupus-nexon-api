@@ -154,6 +154,33 @@ export function validateMapeamento(map: unknown): MappingValidationIssue[] {
     }
   }
 
+  // eventos_rele (NEXON-203): dicionário de eventos do relé no driver —
+  // { "<codigo>": { texto?: string, tipo?: protecao|estado|alarme|interno, mostrar?: boolean } }
+  if (m.eventos_rele !== undefined) {
+    const ev = m.eventos_rele;
+    if (typeof ev !== 'object' || ev === null || Array.isArray(ev)) {
+      issues.push({ path: 'eventos_rele', message: 'eventos_rele deve ser um objeto { codigo: { texto, tipo, mostrar } }' });
+    } else {
+      for (const [cod, raw] of Object.entries(ev as Record<string, unknown>)) {
+        if (!/^[A-Za-z0-9_.-]{1,40}$/.test(cod)) issues.push({ path: `eventos_rele.${cod}`, message: 'codigo invalido (letras, numeros, _ . -)' });
+        if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+          issues.push({ path: `eventos_rele.${cod}`, message: 'cada codigo deve ser um objeto' });
+          continue;
+        }
+        const e = raw as Record<string, unknown>;
+        if (e.texto !== undefined && (typeof e.texto !== 'string' || !e.texto.trim() || e.texto.length > 120)) {
+          issues.push({ path: `eventos_rele.${cod}.texto`, message: 'texto deve ter de 1 a 120 caracteres' });
+        }
+        if (e.tipo !== undefined && !['protecao', 'estado', 'alarme', 'interno'].includes(e.tipo as string)) {
+          issues.push({ path: `eventos_rele.${cod}.tipo`, message: 'tipo invalido. Aceitos: protecao, estado, alarme, interno' });
+        }
+        if (e.mostrar !== undefined && typeof e.mostrar !== 'boolean') {
+          issues.push({ path: `eventos_rele.${cod}.mostrar`, message: 'mostrar deve ser true ou false' });
+        }
+      }
+    }
+  }
+
   return issues;
 }
 
