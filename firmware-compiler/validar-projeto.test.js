@@ -27,6 +27,7 @@ for (const [nome, ini] of [
     ['plataforma por URL', '[env:ton]\nplatform = https://x/p.zip\n'],
     ['lib por git', '[env:ton]\nlib_deps =\n    https://github.com/x/y.git\n'],
     ['lib local', '[env:ton]\nlib_deps =\n    file:///etc\n'],
+    ['lib fora da lista', '[env:ton]\nlib_deps =\n    evil/Hack@1.0.0\n'],
     ['seção platformio', '[platformio]\nsrc_dir = /\n'],
     ['interpolação', '[env:ton]\nbuild_flags = ${sysenv.HOME}\n'],
     ['platform_packages', '[env:ton]\nplatform_packages = x\n'],
@@ -43,6 +44,8 @@ for (const arquivo of ['x.py', 'src/a.py', 'lib/a/library.json', 'src/../x.cpp',
 }
 
 for (const fonte of ['#include "/etc/shadow"', '#include <../../x.h>', 'asm(".incbin \\"/root/x\\"");',
-    '#define P "/etc/shadow"\n#include P', 'asm(".inc" "bin x");', '__asm__("nop");', '#embed "/etc/x"']) {
+    '#define P "/etc/shadow"\n#include P', 'asm(".inc" "bin x");', '__asm__("nop");', '#embed "/etc/x"',
+    '#inc\\\nlude "/etc/x"', '%:include "/etc/x"', '#include /* x */ "/etc/x"', '#define C(a,b) a##b',
+    'const char* s = "//"; asm("nop");']) {
     test(`recusa fonte ${fonte}`, () => assert.throws(() => validarProjeto(ok({ 'src/m.cpp': fonte }))));
 }
