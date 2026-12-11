@@ -733,11 +733,10 @@ export class PivoSequenciaService implements OnModuleInit {
     const reiniciar = opts.reiniciar === true;
     if (reiniciar && acao === 'desligar') throw new BadRequestException('Reiniciar vale só para girar_direita | girar_esquerda.');
     const id = await this.assertPivo(pivoId, user);
-    // Sequência na TON (spec 2.1/2.2): não há nova ordem com o pivô ligado. Percentímetro e canhão se
-    // ajustam em operação; sentido, água e parada exigem Desligar e enviar a nova ordem.
-    if (reiniciar && this.ton && (await this.ton.alvo(id, user, cliente).catch(() => null))) {
-      throw new ConflictException('Com a TON executando a ordem, para mudar sentido, água ou parada é preciso Desligar e enviar a nova ordem. Percentímetro e canhão mudam sem desligar.');
-    }
+    // Sequência na TON (spec 2.1/2.2): a TON não aceita nova ordem com o pivô ligado. Mudar sentido, água
+    // ou parada é Desligar e enviar a nova ordem — o servidor faz os dois sozinho (NEXON-201): a TON
+    // recebe "pivo desligar", confirma a parada e só então o novo plano (PivoTonService.executar).
+    const reinicioPelaTon = reiniciar && !!this.ton && !!(await this.ton.alvo(id, user, cliente).catch(() => null));
     const eq = await this.prisma.equipamentos.findFirst({ where: { id }, select: { nome: true, automacao: true } });
     if (!eq?.automacao) throw new BadRequestException(`"${eq?.nome?.trim()}" não tem automação habilitada.`);
     const pts = await this.pontos(id);
@@ -766,7 +765,7 @@ export class PivoSequenciaService implements OnModuleInit {
       irrigacao = { ...irrigacao, inicio: null };
       // Sem um jeito de PARAR o pivô (ponto Desligar ou saídas mantidas) não há reinício: a
       // sequência desligaria a bomba e mandaria girar com o pivô ainda girando.
-      if (!pts.cmd.desligar && !(cfg.sequencia.comandos_mantidos && (pts.cmd.direita || pts.cmd.esquerda))) {
+      if (!reinicioPelaTon && !pts.cmd.desligar && !(cfg.sequencia.comandos_mantidos && (pts.cmd.direita || pts.cmd.esquerda))) {
         throw new BadRequestException('Este pivô não tem o comando Desligar cadastrado (ponto ligado a uma BO): desligue no painel e ligue de novo com as novas opções.');
       }
     }
