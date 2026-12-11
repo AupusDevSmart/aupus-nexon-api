@@ -119,7 +119,7 @@ function validarProjeto(files) {
         // Confere as duas versões (com e sem comentário): tirar `//` pode engolir código depois de "//" numa string.
         // Linha continuada (\\ no fim, mesmo com espaço depois) e \r solto ficam proibidos: o gerador
         // não usa, e o pré-processador emenda linhas de jeitos que regex não acompanha.
-        if (/\\[ \t\f\v]*(\r|\n|$)|\r(?!\n)/.test(files[nome])) {
+        if (/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(files[nome]) || /\\[ \t\f\v]*(\r|\n|$)|\r(?!\n)/.test(files[nome])) {
             throw recusa(`linha continuada ou quebra de linha inválida em ${nome}`);
         }
         const junto = files[nome].replace(/%:/g, '#').replace(/\?\?=/g, '#');
