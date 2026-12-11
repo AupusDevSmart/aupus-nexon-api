@@ -2076,11 +2076,17 @@ export class PivoSequenciaService implements OnModuleInit {
     return out;
   }
 
-  /** Data da leitura das entradas de status do pivô: a mais antiga delas; null = alguma sem leitura ou nenhum ponto. */
+  /**
+   * Data da leitura das entradas de status do pivô: a mais antiga delas; null = alguma sem leitura ou nenhum ponto.
+   * Só as entradas da TON do giro (a do pivô) entram: a BI de outra TON — a "Bomba ligada" num satélite LoRa da
+   * motobomba compartilhada, que publica a cada 30 s a 3 min — envelhecia o estado e o app escondia o Ligar de
+   * tempos em tempos com o pivô comunicando normal (NEXON-201, Pivo 11 da Chimarrão).
+   */
   private async lidoEmPivo(pts: { st: Partial<Record<string, { ton_id: string; bi: number; inv: boolean }>> }) {
+    const tonGiro = (pts.st.direita ?? pts.st.esquerda)?.ton_id?.trim();
     const datas: Array<Date | null> = [];
     for (const m of Object.values(pts.st)) {
-      if (m) datas.push((await this.cmd.lerEntradaTon(m.ton_id, m.bi)).updated_at);
+      if (m && (!tonGiro || m.ton_id.trim() === tonGiro)) datas.push((await this.cmd.lerEntradaTon(m.ton_id, m.bi)).updated_at);
     }
     return leituraMaisAntiga(datas);
   }

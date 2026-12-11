@@ -749,3 +749,30 @@ describe('chave Local/Remoto (ponto Remoto, BI07)', () => {
     expect(await svc.travaDesligar('PIV', pts, { bombeamento: null })).toBeNull();
   });
 });
+
+// NEXON-201 (Pivo 11, Chimarrão): a "Bomba ligada" mora no satélite LoRa da motobomba (outra TON), que publica
+// a cada 30 s a 3 min. Ela não pode datar o estado do pivô: passava dos 150 s e o app escondia o Ligar.
+describe('pivô: data do estado só pela TON do giro', () => {
+  const agora = Date.now();
+  const pts = { st: {
+    direita: { ton_id: 'TON-PIVO', bi: 3, inv: false },
+    esquerda: { ton_id: 'TON-PIVO', bi: 4, inv: false },
+    ligado: { ton_id: 'TON-BOMBA', bi: 1, inv: false },
+  } };
+  const comDatas = (datas: Record<string, number>) => {
+    const svc = new PivoSequenciaService({} as any, {} as any, {
+      lerEntradaTon: jest.fn(async (ton: string) => ({ valor: 0, updated_at: new Date(agora - datas[ton]) })),
+    } as any) as any;
+    return svc;
+  };
+
+  it('bomba de outra TON com leitura de 3 min não envelhece o estado do pivô', async () => {
+    const lido = await comDatas({ 'TON-PIVO': 20_000, 'TON-BOMBA': 190_000 }).lidoEmPivo(pts);
+    expect(agora - new Date(lido).getTime()).toBe(20_000);
+  });
+
+  it('TON do giro velha continua velha', async () => {
+    const lido = await comDatas({ 'TON-PIVO': 200_000, 'TON-BOMBA': 5_000 }).lidoEmPivo(pts);
+    expect(agora - new Date(lido).getTime()).toBe(200_000);
+  });
+});
