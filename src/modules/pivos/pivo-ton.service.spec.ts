@@ -267,6 +267,20 @@ describe('PivoTonService', () => {
     expect(e.fins).toEqual([['concluida', undefined]]);
   });
 
+  it('reiniciar (NEXON-201): desliga pela TON e só depois manda o plano novo', async () => {
+    const { svc, cmds } = montar(LAB, respostaPadrao);
+    const alvo = (await svc.alvo('PIV'))!;
+    const e = exec('SEQ00000000000000000000FFFF', 'girar_esquerda', IRR({ tipo: 'porTempo', minutos: 30 }));
+    (e.x as any).reiniciar = true;
+    setTimeout(() => svc.receberStatus('T', ST(2)), 300);
+    await svc.executar(e.x as any, alvo);
+    const iDes = cmds.indexOf('pivo desligar'), iLig = cmds.findIndex((c) => c.startsWith('pivo ligar'));
+    expect(iDes).toBeGreaterThanOrEqual(0);
+    expect(iLig).toBeGreaterThan(iDes);
+    expect(e.passos.some((m) => /religando com as novas opções/.test(m))).toBe(true);
+    expect(e.fins).toEqual([['concluida', undefined]]);
+  });
+
   it('ligar: recusa da TON vira mensagem clara (condição de partida)', async () => {
     const { svc } = montar(LAB, (c) => (c.startsWith('pivo ligar') ? 'pivo_condicao_partida' : respostaPadrao(c)));
     const alvo = (await svc.alvo('PIV'))!;
