@@ -102,7 +102,9 @@ export type AcaoAuditoria =
   | 'evento_reconhecido'
   | 'evento_resolvido'
   | 'evento_silenciado'
-  | 'evento_excluido';
+  | 'evento_excluido'
+  // NEXON-203: driver do Catálogo IoT alterado (mapeamento, inclusive o dicionário de eventos do relé)
+  | 'driver_alterado';
 
 export interface RegistroAcesso {
   autorId: string | null;

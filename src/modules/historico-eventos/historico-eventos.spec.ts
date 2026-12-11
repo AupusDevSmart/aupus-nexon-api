@@ -1,0 +1,219 @@
+import { montarEventosPivo, tituloIrrigacao, type SeqPivo } from './montar-pivo';
+import { montarEventosDisjuntor, motivoProtecoes, type CmdDisjuntor } from './montar-disjuntor';
+import { montarEventosInversor, partesAjuste } from './montar-inversor';
+import { montarEventosAlertas } from './montar-alertas';
+import { motivoPivo, nomeDoAtor, passoPivo, semJargao, traduzirCodigoRele } from './traducao';
+import { validateMapeamento } from '../iot-catalog/mapping-validation';
+import type { EventoHistorico } from './historico-eventos.types';
+
+const JARGAO = /\b(TON\w*|BI\d+|BO\d+|LoRa|lora_\w+|[Mm]odbus|ANSI|r[áa]dio)\b|\b(27|50|51|59|67|78|81|86)\s*·/;
+const textos = (e: EventoHistorico) => [e.titulo, e.origem, e.etiqueta?.texto ?? '', ...e.linha_do_tempo.map((p) => p.texto), ...(e.resumo ?? []).map((r) => r.valor)];
+const semJargaoEm = (evs: EventoHistorico[]) => evs.flatMap(textos).filter((t) => JARGAO.test(t));
+
+const lucas = { id: 'u1', nome: 'Lucas Gabriel', aupus: false };
+const diego = { id: 'u2', nome: 'Diego Santana', aupus: false };
+const equipeAupus = { id: 'u9', nome: 'Analista Aupus', aupus: true };
+const eqPivo = { id: 'p1', nome: 'Pivo 11', local: 'Fazenda', tipo: 'pivo' as const };
+const eqDj = { id: 'd1', nome: 'DJ-MED', local: 'Cabine', tipo: 'disjuntor' as const };
+const eqInv = { id: 'i1', nome: 'Inversor 1', local: 'UFV', tipo: 'inversor' as const };
+const ctxPivo = { equipamento: eqPivo, viewerAupus: false, lamina100: 3.8, tempoVolta100h: 10, girandoAgora: null };
+const t = (hhmmss: string) => new Date(`2026-12-11T${hhmmss}.000Z`);
+
+const irr = (dir: 'Avanço' | 'Reverso', semAgua: boolean, percentual = 50) => ({
+  modo: 'simples', config: { direcao: dir, percentual, lamina: null, semAgua, canhao: false, faixasCanhao: [] }, parada: { tipo: 'porVoltas', voltas: 1 },
+});
+
+describe('tradução', () => {
+  it('nunca devolve texto técnico do pivô', () => {
+    expect(motivoPivo('TON recusou o comando: lora_no_ack')).toBe('O pivô não respondeu ao comando');
+    expect(motivoPivo('Pivô parou pela TON: Segurança atuou (BI05)')).toBe('A segurança do pivô atuou');
+    expect(motivoPivo('A TON não ligou: A TON já está com uma irrigação em curso')).toBe('Já havia uma irrigação em andamento');
+    expect(passoPivo('Bombeamento ON (BO01) e válvula ON — aguardando pressão (BI01)')).toBe('Bomba ligada · aguardando pressão');
+    expect(passoPivo('Enviando a configuração do pivô para a TON')).toBeNull();
+    expect(passoPivo('Sem confirmação do rádio, mas a TON está partindo')).toBe('O pivô confirmou depois · partindo');
+    expect(passoPivo('Percentímetro 60% (ajuste do painel do pivô)')).toBe('Velocidade ajustada no painel: 60%');
+  });
+
+  it('semJargao recusa o que sobrar de técnico', () => {
+    expect(semJargao('Válvula ON: TON recusou (lora_no_ack)')).not.toMatch(JARGAO);
+    expect(semJargao('lora_no_ack')).toBeNull();
+    expect(semJargao('Pivô parou pela TON: Queda de pressão (BI01)')).toBe('Pivô parou: Queda de pressão');
+  });
+
+  it('equipe Aupus aparece como "Equipe Aupus" para o cliente e pelo nome para a Aupus', () => {
+    expect(nomeDoAtor(equipeAupus, false)).toBe('Equipe Aupus');
+    expect(nomeDoAtor(equipeAupus, true)).toBe('Analista Aupus');
+    expect(nomeDoAtor(lucas, false)).toBe('Lucas Gabriel');
+  });
+
+  it('dicionário do driver vale antes do padrão', () => {
+    expect(traduzirCodigoRele('59')?.texto).toBe('Sobretensão');
+    expect(traduzirCodigoRele('59', { '59': { texto: 'Tensão alta na rede' } })?.texto).toBe('Tensão alta na rede');
+    expect(traduzirCodigoRele('x99')).toBeNull();
+    expect(traduzirCodigoRele('86')?.mostrar).toBe(false);
+  });
+});
+
+describe('pivô', () => {
+  it('título: Irrigação/Movendo a seco · Direita/Esquerda · modo · %', () => {
+    expect(tituloIrrigacao('girar_esquerda', irr('Reverso', false) as any)).toBe('Irrigação · Esquerda · 1 volta · 50%');
+    expect(tituloIrrigacao('girar_direita', irr('Avanço', true) as any)).toBe('Movendo a seco · Direita · 1 volta');
+  });
+
+  it('um evento por irrigação: partida + parada de outra pessoa, com resumo', () => {
+    const seqs: SeqPivo[] = [
+      { id: 's1', acao: 'girar_esquerda', status: 'concluida', origem: 'manual', usuario: lucas, erro: null, created_at: t('18:44:25'), finished_at: t('18:47:44'), irrigacao: irr('Reverso', false),
+        passos: [{ t: '2026-12-11T18:44:28.000Z', ok: true, msg: 'Plano enviado à TON — parada: 1 volta(s)' }, { t: '2026-12-11T18:47:44.000Z', ok: true, msg: 'Pivô irrigando — a TON acompanha as paradas' }] },
+      { id: 's2', acao: 'desligar', status: 'concluida', origem: 'manual', usuario: diego, erro: null, created_at: t('18:52:14'), finished_at: t('18:52:16'), irrigacao: null,
+        passos: [{ t: '2026-12-11T18:52:16.000Z', ok: true, msg: 'Parada executada pela TON — Desligar pedido por Diego' }] },
+    ];
+    const evs = montarEventosPivo(seqs, [], ctxPivo).map((m) => m.evento);
+    expect(evs).toHaveLength(1);
+    const e = evs[0];
+    expect(e.titulo).toBe('Irrigação · Esquerda · 1 volta · 50%');
+    expect(e.origem).toBe('Lucas Gabriel');
+    expect(e.confirmacao).toBe('confirmado');
+    expect(e.etiqueta).toEqual({ texto: 'Parado pelo operador', tom: 'neutro' });
+    expect(e.linha_do_tempo.find((p) => p.texto === 'Comando de parada')?.quem).toBe('Diego Santana');
+    expect(e.resumo?.map((r) => r.rotulo)).toEqual(['Duração', 'Graus percorridos', 'Lâmina']);
+    expect(semJargaoEm(evs)).toEqual([]);
+  });
+
+  it('parada automática nunca leva nome de pessoa', () => {
+    const seqs: SeqPivo[] = [
+      { id: 's1', acao: 'girar_direita', status: 'concluida', origem: 'manual', usuario: diego, erro: null, created_at: t('17:33:14'), finished_at: t('17:33:46'), irrigacao: irr('Avanço', true),
+        passos: [{ t: '2026-12-11T17:33:46.000Z', ok: true, msg: 'Sem confirmação do rádio, mas a TON está partindo' }, { t: '2026-12-11T17:33:46.000Z', ok: true, msg: 'Pivô girando direita' }] },
+      { id: 's2', acao: 'desligar', status: 'concluida', origem: 'parada', usuario: diego, erro: 'Pivô parou pela TON: Segurança atuou (BI05)', created_at: t('17:34:31'), finished_at: t('17:34:31'), irrigacao: null,
+        passos: [{ t: '2026-12-11T17:34:31.000Z', ok: false, msg: 'Pivô parou pela TON: Segurança atuou (BI05)' }] },
+    ];
+    const [e] = montarEventosPivo(seqs, [], ctxPivo).map((m) => m.evento);
+    expect(e.categoria).toBe('parada_automatica');
+    expect(e.etiqueta?.texto).toBe('Parada automática · A segurança do pivô atuou');
+    expect(e.confirmacao).toBe('confirmado_atrasado');
+    const parada = e.linha_do_tempo.find((p) => p.texto.startsWith('Parada automática'));
+    expect(parada?.quem).toBeUndefined();
+    expect(semJargaoEm([e])).toEqual([]);
+  });
+
+  it('sem resposta = Não iniciada + Sem confirmação; parada sozinha vira evento próprio', () => {
+    const seqs: SeqPivo[] = [
+      { id: 's1', acao: 'girar_direita', status: 'falhou', origem: 'manual', usuario: lucas, erro: 'TON recusou o comando: lora_no_ack', created_at: t('12:00:00'), finished_at: t('12:00:40'), irrigacao: irr('Avanço', false), passos: [] },
+      { id: 's2', acao: 'desligar', status: 'concluida', origem: 'parada', usuario: null, erro: 'Pivô parou pela TON: Queda de pressão (BI01)', created_at: t('14:18:37'), finished_at: t('14:18:37'), irrigacao: null, passos: [] },
+    ];
+    const evs = montarEventosPivo(seqs, [], ctxPivo).map((m) => m.evento);
+    const naoIniciada = evs.find((e) => e.id === 'pivo:s1')!;
+    expect(naoIniciada.confirmacao).toBe('sem_confirmacao');
+    expect(naoIniciada.etiqueta?.texto).toBe('Não iniciada · O pivô não respondeu ao comando');
+    const parou = evs.find((e) => e.id === 'pivo:s2')!;
+    expect(parou.origem).toBe('Sistema');
+    expect(parou.etiqueta?.texto).toBe('Parada automática · Queda de pressão');
+  });
+
+  it('agendamento: origem "Agendamento de Fulano"', () => {
+    const seqs: SeqPivo[] = [{ id: 's1', acao: 'girar_direita', status: 'executando', origem: 'agendada', usuario: lucas, erro: null, created_at: t('10:00:00'), finished_at: null, irrigacao: irr('Avanço', false), passos: [] }];
+    const [e] = montarEventosPivo(seqs, [], ctxPivo).map((m) => m.evento);
+    expect(e.origem).toBe('Agendamento de Lucas Gabriel');
+    expect(e.etiqueta?.texto).toBe('Em andamento');
+  });
+});
+
+describe('cabine (disjuntor)', () => {
+  const ctx = { equipamento: eqDj, viewerAupus: false, temPosicao: true, dicionario: null };
+  const cmd = (id: string, hh: string, sem: string, status = 'ok', usuario = lucas): CmdDisjuntor => ({ id, created_at: t(hh), status, semantico: sem, mensagem: sem, usuario });
+
+  it('confirmação = retorno de posição; reenvio agrupado em um evento', () => {
+    const evs = montarEventosDisjuntor(
+      [cmd('c1', '12:16:00', 'DJ-MED · Fechar', 'timeout'), cmd('c2', '12:16:30', 'DJ-MED · Fechar', 'ok')],
+      [{ em: t('12:16:40'), fechado: true }],
+      [], [], ctx,
+    );
+    expect(evs).toHaveLength(1);
+    expect(evs[0].titulo).toBe('Fechar disjuntor');
+    expect(evs[0].confirmacao).toBe('confirmado');
+    expect(evs[0].linha_do_tempo.some((p) => /reenviado/.test(p.texto))).toBe(true);
+  });
+
+  it('ack sem mudar de posição = "Disjuntor não mudou de posição"', () => {
+    const evs = montarEventosDisjuntor([cmd('c1', '12:00:00', 'DJ-MED · Fechar')], [{ em: t('11:00:00'), fechado: false }], [], [], ctx);
+    const e = evs.find((x) => x.id === 'dj:c1')!;
+    expect(e.confirmacao).toBe('sem_confirmacao');
+    expect(e.etiqueta?.texto).toBe('Disjuntor não mudou de posição');
+  });
+
+  it('abertura com proteção = Desligamento automático com motivo traduzido, sem código', () => {
+    const evs = montarEventosDisjuntor(
+      [cmd('r1', '12:14:43', 'DJ-MED · Reset')],
+      [{ em: t('10:24:02'), fechado: false }],
+      [
+        { id: 'a1', em: t('10:24:44'), codigo: '78', fases: [], normalizado_em: t('12:14:58') },
+        { id: 'a2', em: t('10:24:44'), codigo: '86', fases: [], normalizado_em: t('12:14:58') },
+        { id: 'a3', em: t('10:24:44'), codigo: '86_painel', fases: [], normalizado_em: t('12:14:58') },
+      ],
+      [], ctx,
+    );
+    const desl = evs.find((e) => e.categoria === 'parada_automatica')!;
+    expect(desl.titulo).toBe('Desligamento automático · Salto vetorial (oscilação da rede)');
+    expect(desl.origem).toBe('Proteção do relé');
+    expect(desl.etiqueta?.tom).toBe('ok');
+    const rearme = evs.find((e) => e.id === 'dj:r1')!;
+    expect(rearme.titulo).toBe('Rearme da proteção');
+    expect(rearme.confirmacao).toBe('confirmado');
+    expect(semJargaoEm(evs)).toEqual([]);
+  });
+
+  it('abertura sem comando nem proteção = "Disjuntor aberto no painel"; falta de energia = Concessionária', () => {
+    const evs = montarEventosDisjuntor([], [{ em: t('14:29:16'), fechado: false }, { em: t('16:00:00'), fechado: false }], [],
+      [{ id: 'f1', inicio: t('15:58:00'), fim: t('16:40:00'), protocolo: '123', chamado: null }], ctx);
+    expect(evs.find((e) => e.titulo === 'Disjuntor aberto no painel')?.origem).toBe('Painel local');
+    const falta = evs.find((e) => e.id === 'falta:f1')!;
+    expect(falta.origem).toBe('Concessionária');
+    expect(falta.etiqueta?.texto).toBe('Energia voltou · 42 min');
+    expect(falta.linha_do_tempo.some((p) => p.texto === 'Disjuntor abriu')).toBe(true);
+    expect(evs.filter((e) => e.categoria === 'painel')).toHaveLength(1);
+  });
+
+  it('código sem tradução: texto genérico', () => {
+    expect(motivoProtecoes([{ id: 'x', em: t('10:00:00'), codigo: 'zz9', fases: [], normalizado_em: null }], null)).toEqual({ texto: 'Evento do relé sem descrição', semTraducao: true, painel: false });
+  });
+});
+
+describe('inversor', () => {
+  it('ajuste mostra antes → depois', () => {
+    expect(partesAjuste('Inversor 1 · Limite de potência = 80 %', 'Inversor 1')).toEqual({ rotulo: 'Limite de potência', valor: '80 %' });
+    const base = { status: 'ok', mensagem: '', usuario: lucas };
+    const evs = montarEventosInversor([
+      { ...base, id: 'c1', created_at: t('10:00:00'), semantico: 'Inversor 1 · Limite de potência = 100 %', tecnico: 'setpoint inv@1/sp_p=1000' },
+      { ...base, id: 'c2', created_at: t('11:00:00'), semantico: 'Inversor 1 · Limite de potência = 80 %', tecnico: 'setpoint inv@1/sp_p=800' },
+    ], [], { equipamento: eqInv, viewerAupus: false });
+    expect(evs[0].titulo).toBe('Limite de potência · 100 % → 80 %');
+    expect(evs[0].confirmacao).toBe('confirmado');
+  });
+
+  it('falha mostra criticidade e chamado', () => {
+    const [e] = montarEventosInversor([], [{ ini: t('10:00:00'), fim: t('11:30:00'), tipo: 'falha', perdaKwh: null, perdaReais: null, chamado: { id: 'ch', numero: 42, titulo: null, status: null } }], { equipamento: eqInv, viewerAupus: false });
+    expect(e.titulo).toBe('Falha no inversor');
+    expect(e.criticidade).toBe('alta');
+    expect(e.origem).toBe('Alarme do inversor');
+    expect(e.linha_do_tempo.some((p) => p.texto === 'Chamado aberto nº 42')).toBe(true);
+  });
+});
+
+describe('alarmes', () => {
+  it('o mesmo "sem comunicação" repetido todo dia vira uma linha', () => {
+    const snap = { origem: 'comunicacao', desde: '2026-06-10T21:09:44.000Z', volta_em: null };
+    const evs = montarEventosAlertas([
+      { id: 'a', created_at: t('11:00:00'), severidade: 'ALTA', mensagem: 'Inversor 1 sem comunicação', snapshot: snap, resolvido_em: null, regra_nome: null },
+      { id: 'b', created_at: new Date('2026-12-10T11:00:00Z'), severidade: 'ALTA', mensagem: 'Inversor 1 sem comunicação', snapshot: snap, resolvido_em: null, regra_nome: null },
+    ], eqInv, 'Alarme do inversor');
+    expect(evs).toHaveLength(1);
+    expect(evs[0].titulo).toBe('Sem comunicação');
+  });
+});
+
+describe('validação do dicionário no driver', () => {
+  it('aceita o formato e recusa tipo inválido', () => {
+    expect(validateMapeamento({ eventos_rele: { '59': { texto: 'Sobretensão', tipo: 'protecao', mostrar: true } } })).toEqual([]);
+    expect(validateMapeamento({ eventos_rele: { '59': { tipo: 'outro' } } }).length).toBe(1);
+    expect(validateMapeamento({ eventos_rele: [] }).length).toBe(1);
+  });
+});

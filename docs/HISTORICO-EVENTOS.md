@@ -1,0 +1,85 @@
+# Histórico de eventos (NEXON-203)
+
+Substitui o card "Registros" dos modais (pivô, cabine/disjuntor, inversor) e a tela
+"Alarmes e eventos" do Supervisório. A API entrega tudo **pronto para mostrar**: um evento por
+comando ou ocorrência, já em linguagem do operador. Web, iOS e Android só desenham — não
+traduzem, não agrupam, não filtram texto. Corrigir um texto = mudar a API (sem versão nova de app).
+
+Código: `src/modules/historico-eventos/` (montagem pura em `montar-*.ts`, textos em `traducao.ts`).
+
+## Rotas
+
+Ambas autenticadas; resposta no envelope padrão `{ success, data }`.
+
+### `GET /historico-eventos`
+
+| Parâmetro | Padrão | O quê |
+| --- | --- | --- |
+| `equipamentoId` | — | Um equipamento (modal). Sem ele: tela geral, tudo que a pessoa pode ver. |
+| `ate` | agora | Cursor ISO: eventos que começaram antes disto. Use o `proximo` da página anterior. |
+| `dias` | 30 (equipamento) / 7 (geral) | Tamanho da janela: até 90 no equipamento, até 31 na tela geral. |
+| `limit` | 30 | 1 a 100. |
+
+`data`: `{ eventos: Evento[], proximo: string | null }`. `proximo` = passe em `ate` para "Ver mais";
+`null` = acabou (limite de 180 dias).
+
+### `GET /historico-eventos/resumo`
+
+`data`: `{ eventos_hoje, paradas_automaticas_hoje, comandos_sem_confirmacao_hoje, sem_comunicacao_agora }`
+— os quatro cards da tela geral, com a mesma visibilidade da lista.
+
+## Evento
+
+```ts
+{
+  id: string;                 // estável: use como chave da linha (abrir/recolher sobrevive ao refresh)
+  em: string;                 // início (ISO UTC) → mostrar em horário de Brasília
+  fim_em: string | null;
+  equipamento: { id, nome, local: string | null, tipo: 'pivo' | 'disjuntor' | 'inversor' };
+  categoria: 'comando' | 'parada_automatica' | 'alarme' | 'energia' | 'painel' | 'comunicacao';
+  titulo: string;             // "Irrigação · Esquerda · 1 volta · 50%", "Fechar disjuntor", "Reativo · 0 % → 50 %"
+  etiqueta: { texto: string, tom: 'andamento' | 'ok' | 'alerta' | 'erro' | 'neutro' } | null;
+  origem: string;             // "Lucas Gabriel", "Agendamento de Fulano", "Sistema", "Painel local",
+                              // "Concessionária", "Alarme do inversor", "Proteção do relé", "Equipe Aupus"
+  confirmacao: 'confirmado' | 'confirmado_atrasado' | 'sem_confirmacao' | null;
+  criticidade: 'alta' | 'media' | null;
+  linha_do_tempo: Array<{ em: string, texto: string, quem?: string | null, tom?: 'ok' | 'alerta' | 'erro' | null }>;
+  resumo: Array<{ rotulo: string, valor: string }> | null;   // pivô finalizado, falha do inversor
+  chamado: { id, numero: number | null, titulo: string | null, status: string | null } | null;
+}
+```
+
+## Como desenhar (igual em web, iOS e Android)
+
+- Linha: hora · título · etiqueta (cor pelo `tom`) · origem · selo de confirmação · seta.
+  No modal **não** repetir o nome do equipamento; na tela geral, mostrar `equipamento.nome` + `local`.
+- Selo: `confirmado` = ✓✓ "Confirmado"; `confirmado_atrasado` = ✓✓ "Confirmado (atrasado)";
+  `sem_confirmacao` = ⚠ "Sem confirmação"; `null` = nada.
+- `criticidade`: `alta` = "Alta" (vermelho), `media` = "Média" (amarelo), junto da etiqueta.
+- Seta abre/recolhe a `linha_do_tempo` (hora + texto + "por {quem}" quando houver; cor pelo `tom`),
+  depois o `resumo` (rótulo: valor) e, se houver, "Chamado nº {numero}".
+- Sem filtros e sem rodapé de contagem. "Ver mais" pelo `proximo`.
+
+## Regras que a API já aplica
+
+- Nada técnico para nenhum perfil: BI/BO, LoRa, TON, ids Modbus, códigos ANSI e nomes crus do
+  relé são traduzidos ou omitidos (`traducao.ts`).
+- Visibilidade = a da lista de equipamentos (`getScope` + `getEquipamentosScope`). Operador vê os
+  eventos dos equipamentos liberados, inclusive comandos de outras pessoas nesses equipamentos.
+- Quem é da Aupus e comandou equipamento de cliente aparece como "Equipe Aupus" para o cliente.
+- Parada automática nunca leva nome de pessoa.
+- Confirmação do disjuntor = mudou de posição (retorno lido do relé); do pivô = o pivô respondeu
+  (e "atrasado" quando respondeu depois do "sem resposta"); do inversor = a TON gravou o valor.
+
+## Dicionário do relé (no driver)
+
+`iot_device_modelos.mapeamento.eventos_rele` — editado no cadastro do modelo (Catálogo IoT):
+
+```json
+{ "eventos_rele": { "59": { "texto": "Sobretensão", "tipo": "protecao", "mostrar": true },
+                    "86": { "texto": "Bloqueio de religamento", "tipo": "interno", "mostrar": false } } }
+```
+
+`tipo`: `protecao` | `estado` | `alarme` | `interno`. Vale primeiro o do driver, depois o padrão em
+`DICIONARIO_RELE_PADRAO`. Registros do mesmo instante (< 5 s) viram um evento. Código sem tradução:
+"Evento do relé sem descrição" para todos e um aviso só para a equipe Aupus.

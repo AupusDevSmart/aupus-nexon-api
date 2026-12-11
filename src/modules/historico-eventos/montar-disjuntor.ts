@@ -1,0 +1,317 @@
+/**
+ * Cabine (disjuntor) → eventos do histórico (NEXON-203).
+ * - Comando Fechar/Abrir/Rearme: tentativas do mesmo pedido viram um evento; confirmação = o
+ *   disjuntor mudou de posição (retorno de posição do relé), não o ack.
+ * - Abertura sem comando: proteção no mesmo instante → "Desligamento automático · motivo";
+ *   falta de energia → entra no evento da falta; senão "Disjuntor aberto no painel".
+ * - Registros do relé no mesmo instante = um evento, traduzidos pelo dicionário do driver.
+ * Funções puras.
+ */
+import type { Ator, Confirmacao, EventoHistorico, PassoEvento } from './historico-eventos.types';
+import {
+  RELE_SEM_DESCRICAO,
+  TITULO_ACAO_DISJUNTOR,
+  acaoDisjuntor,
+  nomeDoAtor,
+  textoDuracao,
+  textoFases,
+  traduzirCodigoRele,
+  type DicionarioRele,
+} from './traducao';
+
+export interface CmdDisjuntor {
+  id: string;
+  created_at: Date;
+  status: string | null;
+  semantico: string | null;
+  mensagem: string | null;
+  usuario: Ator | null;
+}
+
+/** Mudança de posição lida do relé (já sem a primeira leitura da janela). */
+export interface TransicaoDisjuntor {
+  em: Date;
+  fechado: boolean;
+}
+
+export interface ProtecaoRele {
+  id: string;
+  em: Date;
+  codigo: string;
+  fases: string[];
+  normalizado_em: Date | null;
+}
+
+export interface FaltaEnergia {
+  id: string;
+  inicio: Date;
+  fim: Date | null;
+  protocolo: string | null;
+  chamado: EventoHistorico['chamado'];
+}
+
+export interface CtxDisjuntor {
+  equipamento: EventoHistorico['equipamento'];
+  viewerAupus: boolean;
+  /** Há leitura de posição deste disjuntor? Sem ela, a confirmação cai no retorno do comando. */
+  temPosicao: boolean;
+  dicionario: DicionarioRele | null;
+}
+
+const iso = (d: Date | string) => new Date(d).toISOString();
+const ms = (d: Date | string | null | undefined) => (d ? new Date(d).getTime() : NaN);
+
+const JANELA_TENTATIVAS_MS = 90_000;
+const JANELA_CONFIRMA_MS = 120_000;
+const JANELA_ATRASADA_MS = 10 * 60_000;
+const JANELA_PROTECAO_MS = 90_000;
+const JANELA_FALTA_MS = 5 * 60_000;
+const MESMO_INSTANTE_MS = 5_000;
+
+/** Tentativas seguidas do mesmo pedido (mesma ação, mesma pessoa, < 90 s) → um grupo. */
+function agruparComandos(cmds: CmdDisjuntor[]): CmdDisjuntor[][] {
+  const asc = [...cmds].sort((a, b) => ms(a.created_at) - ms(b.created_at));
+  const grupos: CmdDisjuntor[][] = [];
+  for (const c of asc) {
+    const g = grupos[grupos.length - 1];
+    const ult = g?.[g.length - 1];
+    if (
+      ult &&
+      acaoDisjuntor(ult.semantico) === acaoDisjuntor(c.semantico) &&
+      (ult.usuario?.id ?? null) === (c.usuario?.id ?? null) &&
+      ms(c.created_at) - ms(ult.created_at) <= JANELA_TENTATIVAS_MS &&
+      ult.status !== 'ok'
+    ) {
+      g.push(c);
+    } else grupos.push([c]);
+  }
+  return grupos;
+}
+
+/** Proteções no mesmo instante (< 5 s) → um evento. */
+function agruparProtecoes(ps: ProtecaoRele[]): ProtecaoRele[][] {
+  const asc = [...ps].sort((a, b) => ms(a.em) - ms(b.em));
+  const out: ProtecaoRele[][] = [];
+  for (const p of asc) {
+    const g = out[out.length - 1];
+    if (g && ms(p.em) - ms(g[0].em) <= MESMO_INSTANTE_MS) g.push(p);
+    else out.push([p]);
+  }
+  return out;
+}
+
+/** Motivo legível de um grupo de proteções. `semTraducao` = algum código não está no dicionário. */
+export function motivoProtecoes(grupo: ProtecaoRele[], dic: DicionarioRele | null): { texto: string | null; semTraducao: boolean; painel: boolean } {
+  const textos: string[] = [];
+  let semTraducao = false;
+  let painel = false;
+  for (const p of grupo) {
+    const t = traduzirCodigoRele(p.codigo, dic);
+    if (!t) {
+      semTraducao = true;
+      continue;
+    }
+    if (!t.mostrar) continue;
+    if (p.codigo === '86_painel') painel = true;
+    const fases = textoFases(p.fases);
+    const txt = fases ? `${t.texto} (${fases})` : t.texto;
+    if (!textos.includes(txt)) textos.push(txt);
+  }
+  // o bloqueio do painel junto de uma proteção é consequência dela: o motivo é a proteção
+  const painelTxt = traduzirCodigoRele('86_painel', dic)?.texto;
+  if (textos.length > 1 && painelTxt) {
+    const i = textos.indexOf(painelTxt);
+    if (i >= 0) textos.splice(i, 1);
+  }
+  if (!textos.length && semTraducao) return { texto: RELE_SEM_DESCRICAO, semTraducao, painel };
+  return { texto: textos.length ? textos.join(' + ') : null, semTraducao, painel };
+}
+
+export function montarEventosDisjuntor(
+  cmds: CmdDisjuntor[],
+  transicoes: TransicaoDisjuntor[],
+  protecoes: ProtecaoRele[],
+  faltas: FaltaEnergia[],
+  ctx: CtxDisjuntor,
+): EventoHistorico[] {
+  const out: EventoHistorico[] = [];
+  const trans = [...transicoes].sort((a, b) => ms(a.em) - ms(b.em));
+  const usadas = new Set<number>();
+  const posicaoEm = (t: number): boolean | null => {
+    let p: boolean | null = null;
+    for (const x of trans) {
+      if (ms(x.em) > t) break;
+      p = x.fechado;
+    }
+    return p;
+  };
+  const base = (id: string, em: Date, titulo: string, origem: string, categoria: EventoHistorico['categoria']): EventoHistorico => ({
+    id,
+    em: iso(em),
+    fim_em: null,
+    equipamento: ctx.equipamento,
+    categoria,
+    titulo,
+    etiqueta: null,
+    origem,
+    confirmacao: null,
+    criticidade: null,
+    linha_do_tempo: [],
+    resumo: null,
+    chamado: null,
+  });
+
+  // ── comandos ──
+  for (const g of agruparComandos(cmds)) {
+    const primeiro = g[0];
+    const ultimo = g[g.length - 1];
+    const acao = acaoDisjuntor(primeiro.semantico);
+    if (!acao) continue;
+    const quem = nomeDoAtor(primeiro.usuario, ctx.viewerAupus) ?? 'Sistema';
+    const ev = base(`dj:${primeiro.id}`, primeiro.created_at, TITULO_ACAO_DISJUNTOR[acao], quem, 'comando');
+    ev.linha_do_tempo.push({ em: iso(primeiro.created_at), texto: 'Comando enviado', quem });
+    for (const r of g.slice(1)) ev.linha_do_tempo.push({ em: iso(r.created_at), texto: 'Sem resposta · comando reenviado', tom: 'alerta' });
+
+    if (ultimo.status === 'bloqueado') {
+      const motivo = /ponta/i.test(ultimo.mensagem ?? '') ? 'Horário de ponta'
+        : /local|remoto/i.test(ultimo.mensagem ?? '') ? 'Painel em modo local'
+          : /janela|hor[áa]rio/i.test(ultimo.mensagem ?? '') ? 'Fora do horário permitido'
+            : 'Comando bloqueado';
+      ev.etiqueta = { texto: `Não executado · ${motivo}`, tom: 'erro' };
+      ev.linha_do_tempo.push({ em: iso(ultimo.created_at), texto: `Não executado: ${motivo}`, tom: 'erro' });
+      out.push(ev);
+      continue;
+    }
+    const respondeu = ultimo.status === 'ok' || ultimo.status === 'duplicate';
+    const t0 = ms(primeiro.created_at);
+    let conf: Confirmacao | null = null;
+
+    if (acao === 'rearme') {
+      const ativa = protecoes.some((p) => ms(p.em) <= t0 && ms(p.em) >= t0 - 86_400_000 && (!p.normalizado_em || ms(p.normalizado_em) > t0 + JANELA_CONFIRMA_MS));
+      const normalizou = protecoes.find((p) => p.normalizado_em && ms(p.normalizado_em) >= t0 - 5000 && ms(p.normalizado_em) <= t0 + JANELA_CONFIRMA_MS);
+      if (normalizou) {
+        conf = 'confirmado';
+        ev.linha_do_tempo.push({ em: iso(normalizou.normalizado_em!), texto: 'Proteção normalizada', tom: 'ok' });
+      } else if (respondeu && !ativa) {
+        conf = 'confirmado';
+        ev.linha_do_tempo.push({ em: iso(ultimo.created_at), texto: 'Relé confirmou o rearme', tom: 'ok' });
+      } else {
+        conf = 'sem_confirmacao';
+        ev.linha_do_tempo.push({ em: iso(ultimo.created_at), texto: respondeu ? 'A proteção continua atuada' : 'Sem resposta do relé', tom: 'alerta' });
+      }
+    } else if (ctx.temPosicao) {
+      const quer = acao === 'fechar';
+      const idx = trans.findIndex((x, i) => !usadas.has(i) && x.fechado === quer && ms(x.em) >= t0 - 5000 && ms(x.em) <= t0 + JANELA_ATRASADA_MS);
+      if (idx >= 0) {
+        usadas.add(idx);
+        const dt = ms(trans[idx].em) - t0;
+        conf = dt <= JANELA_CONFIRMA_MS ? 'confirmado' : 'confirmado_atrasado';
+        ev.linha_do_tempo.push({ em: iso(trans[idx].em), texto: quer ? 'Disjuntor fechado (posição confirmada)' : 'Disjuntor aberto (posição confirmada)', tom: 'ok' });
+      } else {
+        conf = 'sem_confirmacao';
+        const antes = posicaoEm(t0);
+        const ja = antes === quer;
+        ev.etiqueta = { texto: ja ? `O disjuntor já estava ${quer ? 'fechado' : 'aberto'}` : 'Disjuntor não mudou de posição', tom: ja ? 'neutro' : 'alerta' };
+        ev.linha_do_tempo.push({ em: iso(ultimo.created_at), texto: respondeu ? 'Disjuntor não mudou de posição' : 'Sem resposta do relé', tom: 'alerta' });
+      }
+    } else {
+      conf = respondeu ? 'confirmado' : 'sem_confirmacao';
+      ev.linha_do_tempo.push({ em: iso(ultimo.created_at), texto: respondeu ? 'Relé confirmou o comando' : 'Sem resposta do relé', tom: respondeu ? 'ok' : 'alerta' });
+    }
+    ev.confirmacao = conf;
+    out.push(ev);
+  }
+
+  // ── faltas de energia (concessionária) ──
+  const faltasUsadas = new Map<string, EventoHistorico>();
+  for (const f of faltas) {
+    const ev = base(`falta:${f.id}`, f.inicio, 'Sem energia da concessionária', 'Concessionária', 'energia');
+    ev.criticidade = 'alta';
+    ev.chamado = f.chamado;
+    ev.linha_do_tempo.push({ em: iso(f.inicio), texto: 'Falta de energia detectada', tom: 'erro' });
+    if (f.chamado) ev.linha_do_tempo.push({ em: iso(f.inicio), texto: `Chamado aberto${f.chamado.numero ? ` nº ${f.chamado.numero}` : ''}` });
+    if (f.protocolo) ev.linha_do_tempo.push({ em: iso(f.inicio), texto: `Protocolo na concessionária: ${f.protocolo}` });
+    if (f.fim) {
+      const dur = textoDuracao(ms(f.fim) - ms(f.inicio));
+      ev.fim_em = iso(f.fim);
+      ev.etiqueta = { texto: `Energia voltou · ${dur}`, tom: 'ok' };
+      ev.linha_do_tempo.push({ em: iso(f.fim), texto: `Energia voltou · ${dur} sem energia`, tom: 'ok' });
+    } else ev.etiqueta = { texto: 'Em andamento', tom: 'andamento' };
+    faltasUsadas.set(f.id, ev);
+    out.push(ev);
+  }
+
+  // ── proteções (agrupadas por instante) ──
+  const gruposProt = agruparProtecoes(protecoes);
+  const protUsadas = new Set<number>();
+
+  // ── aberturas/fechamentos sem comando ──
+  trans.forEach((x, i) => {
+    if (usadas.has(i)) return;
+    const t = ms(x.em);
+    if (!x.fechado) {
+      const gi = gruposProt.findIndex((g, k) => !protUsadas.has(k) && Math.abs(ms(g[0].em) - t) <= JANELA_PROTECAO_MS);
+      if (gi >= 0) {
+        protUsadas.add(gi);
+        const g = gruposProt[gi];
+        const m = motivoProtecoes(g, ctx.dicionario);
+        const motivo = m.texto ?? 'Proteção do relé';
+        const ev = base(`prot:${g[0].id}`, new Date(Math.min(t, ms(g[0].em))), `Desligamento automático · ${motivo}`, 'Proteção do relé', 'parada_automatica');
+        ev.criticidade = 'alta';
+        ev.linha_do_tempo.push({ em: iso(g[0].em), texto: `Proteção atuou: ${motivo}`, tom: 'erro' });
+        ev.linha_do_tempo.push({ em: iso(x.em), texto: 'Disjuntor abriu', tom: 'erro' });
+        fecharProtecao(ev, g, ctx.viewerAupus && m.semTraducao);
+        out.push(ev);
+        return;
+      }
+      const falta = faltas.find((f) => Math.abs(ms(f.inicio) - t) <= JANELA_FALTA_MS || (ms(f.inicio) <= t && (!f.fim || ms(f.fim) >= t)));
+      if (falta) {
+        const ev = faltasUsadas.get(falta.id)!;
+        ev.linha_do_tempo.push({ em: iso(x.em), texto: 'Disjuntor abriu' });
+        return;
+      }
+      const ev = base(`pos:${ctx.equipamento.id}:${t}`, x.em, 'Disjuntor aberto no painel', 'Painel local', 'painel');
+      ev.linha_do_tempo.push({ em: iso(x.em), texto: 'Disjuntor aberto sem comando do NexON' });
+      out.push(ev);
+      return;
+    }
+    const ev = base(`pos:${ctx.equipamento.id}:${t}`, x.em, 'Disjuntor fechado no painel', 'Painel local', 'painel');
+    ev.linha_do_tempo.push({ em: iso(x.em), texto: 'Disjuntor fechado sem comando do NexON' });
+    out.push(ev);
+  });
+
+  // ── proteções sem abertura do disjuntor ──
+  gruposProt.forEach((g, k) => {
+    if (protUsadas.has(k)) return;
+    const m = motivoProtecoes(g, ctx.dicionario);
+    if (!m.texto) return; // só códigos internos/ocultos
+    const painel = m.painel && g.every((p) => p.codigo === '86_painel' || traduzirCodigoRele(p.codigo, ctx.dicionario)?.mostrar === false);
+    const ev = base(
+      `prot:${g[0].id}`,
+      g[0].em,
+      painel ? 'Bloqueio acionado no painel' : `Proteção do relé atuou · ${m.texto}`,
+      painel ? 'Painel local' : 'Proteção do relé',
+      painel ? 'painel' : 'alarme',
+    );
+    ev.criticidade = painel ? 'media' : 'alta';
+    ev.linha_do_tempo.push({ em: iso(g[0].em), texto: painel ? 'Bloqueio acionado no painel' : `Proteção atuou: ${m.texto}`, tom: painel ? 'alerta' : 'erro' });
+    fecharProtecao(ev, g, ctx.viewerAupus && m.semTraducao);
+    out.push(ev);
+  });
+
+  for (const e of out) e.linha_do_tempo.sort((a, b) => ms(a.em) - ms(b.em));
+  return out.sort((a, b) => ms(b.em) - ms(a.em));
+}
+
+function fecharProtecao(ev: EventoHistorico, g: ProtecaoRele[], avisarAupus: boolean) {
+  const norm = g.map((p) => p.normalizado_em).filter((d): d is Date => !!d);
+  if (norm.length === g.length && norm.length) {
+    const fim = new Date(Math.max(...norm.map((d) => ms(d))));
+    ev.fim_em = iso(fim);
+    ev.etiqueta = { texto: `Normalizado · ${textoDuracao(ms(fim) - ms(g[0].em))}`, tom: 'ok' };
+    ev.linha_do_tempo.push({ em: iso(fim), texto: 'Proteção normalizada', tom: 'ok' });
+  } else ev.etiqueta = { texto: 'Proteção atuada', tom: 'erro' };
+  if (avisarAupus) {
+    ev.linha_do_tempo.push({ em: ev.em, texto: 'Aviso Aupus: o relé mandou um evento sem tradução no driver. Cadastre a descrição.', tom: 'alerta' } as PassoEvento);
+  }
+}

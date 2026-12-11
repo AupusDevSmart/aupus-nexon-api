@@ -4,9 +4,11 @@ import {
   Injectable,
   Logger,
   NotFoundException,
+  Optional,
 } from '@nestjs/common';
 import * as crypto from 'crypto';
 import { PrismaService } from '@/core';
+import { AuditoriaAcessosService } from '@/core/modules/usuarios/auditoria-acessos.service';
 import { formatMappingIssues, validateMapeamento } from './mapping-validation';
 import { CreateIotDeviceModeloDto } from './dto/create-iot-device-modelo.dto';
 import { CreateIotDeviceTipoDto } from './dto/create-iot-device-tipo.dto';
@@ -41,7 +43,11 @@ function deriveCatalogId(fabricante: string, modelo: string): string {
 export class IotCatalogService {
   private readonly logger = new Logger(IotCatalogService.name);
 
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    // NEXON-203: auditoria da edição do driver (opcional: testes constroem só com o prisma)
+    @Optional() private readonly auditoria?: AuditoriaAcessosService,
+  ) {}
 
   /**
    * Agrupamento da paleta do diagrama IoT (labels + ordem). Referencia os
@@ -377,7 +383,7 @@ export class IotCatalogService {
     });
   }
 
-  async updateModelo(id: string, dto: UpdateIotDeviceModeloDto) {
+  async updateModelo(id: string, dto: UpdateIotDeviceModeloDto, autor?: { id?: string; nome?: string; email?: string }) {
     const current = await this.findModelo(id);
 
     let tipoId = current.tipo_id;
@@ -422,7 +428,7 @@ export class IotCatalogService {
         dto.modelo ?? current.modelo,
       );
 
-    return this.prisma.iot_device_modelos.update({
+    const atualizado = await this.prisma.iot_device_modelos.update({
       where: { id: id.trim() },
       data: {
         tipo_id: tipoId,
@@ -435,6 +441,44 @@ export class IotCatalogService {
         mapeamento: { catalog_id: finalCatalogId, ...mapWithoutCatalogId } as object,
       },
     });
+    await this.auditarDriver(current, atualizado, autor);
+    return atualizado;
+  }
+
+  /**
+   * Audit log da edição do driver (NEXON-203): grava só o que mudou. Busca por objeto
+   * 'iot_device_modelo' + id, ou por "driver" + fabricante/modelo na mensagem. Nunca derruba o save.
+   */
+  private async auditarDriver(antes: any, depois: any, autor?: { id?: string; nome?: string; email?: string }) {
+    if (!this.auditoria) return;
+    try {
+      const a = (antes?.mapeamento ?? {}) as Record<string, unknown>;
+      const d = (depois?.mapeamento ?? {}) as Record<string, unknown>;
+      const chaves = [...new Set([...Object.keys(a), ...Object.keys(d)])].filter((k) => JSON.stringify(a[k]) !== JSON.stringify(d[k]));
+      const campos = ['fabricante', 'modelo', 'protocolo', 'connection_note', 'tipo_id'].filter((k) => antes?.[k] !== depois?.[k]);
+      if (!chaves.length && !campos.length) return;
+      const eventosRele = chaves.includes('eventos_rele') ? { antes: a.eventos_rele ?? null, depois: d.eventos_rele ?? null } : undefined;
+      await this.auditoria.registrar({
+        autorId: autor?.id ?? null,
+        autorNome: autor?.nome ?? autor?.email ?? null,
+        alvoUsuarioId: null,
+        acao: 'driver_alterado',
+        mensagem: `Driver ${depois?.fabricante ?? ''} ${depois?.modelo ?? ''} alterado: ${[...campos, ...chaves.map((k) => `mapeamento.${k}`)].join(', ')}`.slice(0, 500),
+        objetoTipo: 'iot_device_modelo',
+        objetoId: String(depois?.id ?? '').trim(),
+        rota: `PATCH /iot-catalog/modelos/${String(depois?.id ?? '').trim()}`,
+        detalhes: {
+          fabricante: depois?.fabricante ?? null,
+          modelo: depois?.modelo ?? null,
+          catalog_id: d.catalog_id ?? null,
+          campos_alterados: campos,
+          mapeamento_alterado: chaves,
+          ...(eventosRele ? { eventos_rele: eventosRele } : {}),
+        },
+      });
+    } catch {
+      /* auditoria nunca derruba o save */
+    }
   }
 
   async removeModelo(id: string) {

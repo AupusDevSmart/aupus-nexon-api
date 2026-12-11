@@ -197,7 +197,7 @@ export class IotCatalogController {
   @ApiOperation({ summary: 'Atualiza modelo IoT' })
   updateModelo(@Param('id') id: string, @Body() dto: UpdateIotDeviceModeloDto, @CurrentUser() user?: ScopedUser) {
     this.exigirCadastroTecnico(user);
-    return this.service.updateModelo(id, dto);
+    return this.service.updateModelo(id, dto, user as any);
   }
 
   @Delete('modelos/:id')
