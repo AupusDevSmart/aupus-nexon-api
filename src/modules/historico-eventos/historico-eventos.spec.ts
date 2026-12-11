@@ -58,6 +58,8 @@ describe('pivô', () => {
   it('título: Irrigação/Movendo a seco · Direita/Esquerda · modo · %', () => {
     expect(tituloIrrigacao('girar_esquerda', irr('Reverso', false) as any)).toBe('Irrigação · Esquerda · 1 volta · 50%');
     expect(tituloIrrigacao('girar_direita', irr('Avanço', true) as any)).toBe('Movendo a seco · Direita · 1 volta');
+    // com lâmina a 100% do pivô, mostra a lâmina (mm) no lugar do %
+    expect(tituloIrrigacao('girar_esquerda', irr('Reverso', false) as any, 3.8)).toBe('Irrigação · Esquerda · 1 volta · 7,6 mm');
   });
 
   it('um evento por irrigação: partida + parada de outra pessoa, com resumo', () => {
@@ -70,7 +72,7 @@ describe('pivô', () => {
     const evs = montarEventosPivo(seqs, [], ctxPivo).map((m) => m.evento);
     expect(evs).toHaveLength(1);
     const e = evs[0];
-    expect(e.titulo).toBe('Irrigação · Esquerda · 1 volta · 50%');
+    expect(e.titulo).toBe('Irrigação · Esquerda · 1 volta · 7,6 mm');
     // cabeçalho: quem parou (NEXON-206); linha do tempo: quem ligou e quem desligou, mesmo depois de polir
     expect(e.origem).toBe('Diego Santana');
     expect(e.confirmacao).toBe('confirmado');
