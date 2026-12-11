@@ -70,7 +70,7 @@ export interface ExecutarNaTon {
   ctl: { cancelar: boolean };
   reiniciar: boolean;
   restanteParadaMs?: number | null;
-  sequencia: { pressurizacao_s: number; confirma_giro_s: number; confirma_bomba_s: number; tol_pressao_s?: number; tol_tensao_s?: number };
+  sequencia: { pressurizacao_s: number; confirma_giro_s: number; confirma_bomba_s: number; tol_pressao_s?: number; tol_tensao_s?: number; agua_min_s?: number };
   cicloPercS: number;
   tempoVolta100h: number;
   anguloAtual: number | null;
@@ -511,7 +511,11 @@ export class PivoTonService implements OnModuleInit {
     if (supremo && !alvo.ligado) throw new Error('Painel Fockink Supremo precisa do ponto "Pivô ligado" (contator K5, libera parte aérea) numa BO desta TON.');
     // Um comando só (cabe no LoRa): BOs e BIs em 6 dígitos, polaridade, 9 tempos e a resolução do encoder.
     // + BO "pivô ligado" só quando o pivô tem (14º arg opcional; sem ele o texto/CRC dos outros pivôs não muda).
-    const args = `${alvo.bo.join('')} ${alvo.bi.join('')} ${alvo.inv} ${tempos.join(' ')} ${enc?.resolucao ?? 0}${alvo.ligado ? ` ${alvo.ligado}` : ''}${supremo ? ' 1' : ''}`;
+    // Tempo mínimo de água (11/12/2026): 16º arg opcional — exige o 14º e o 15º (perfil, 0 = padrão). Só vai
+    // quando > 0: sem ele o texto/CRC de quem não usa não muda e firmware antigo segue aceitando.
+    const aguaMin = clamp(Math.round(Number(x.sequencia.agua_min_s ?? 0) || 0), 0, 600);
+    if (aguaMin > 0 && !alvo.ligado) throw new Error('Tempo mínimo de água precisa do ponto "Pivô ligado" numa BO desta TON (vai junto na configuração).');
+    const args = `${alvo.bo.join('')} ${alvo.bi.join('')} ${alvo.inv} ${tempos.join(' ')} ${enc?.resolucao ?? 0}${alvo.ligado ? ` ${alvo.ligado}` : ''}${supremo || aguaMin > 0 ? ` ${supremo ? 1 : 0}` : ''}${aguaMin > 0 ? ` ${aguaMin}` : ''}`;
     const t = alvo.tonId.trim();
     await this.garantirBomba(x, alvo);
     if (this.cfgEnviada.get(t) === args) return;
@@ -524,6 +528,7 @@ export class PivoTonService implements OnModuleInit {
       if (k) this.cfgNaTon.set(t, k);
     } catch (e) {
       const m = String((e as any)?.response?.message ?? (e as any)?.message ?? e);
+      if (aguaMin > 0 && /pivo_cfg_invalido/.test(m)) throw new Error('O firmware desta TON não conhece o tempo mínimo de água (anterior a 11/12/2026): regrave a TON do pivô ou zere o campo.');
       if (supremo && /pivo_cfg_invalido/.test(m)) throw new Error('O firmware desta TON não conhece o painel Fockink Supremo (anterior a 10/12/2026): regrave a TON do pivô.');
       if (/pivo_cmd_desconhecido|pivo_cfg_invalido|pivo_tempos/.test(m)) throw new Error('O firmware desta TON é anterior a 12/11/2026: regrave a TON para usar a sequência nova do pivô.');
       throw e;
@@ -533,7 +538,7 @@ export class PivoTonService implements OnModuleInit {
   }
 
   /** Painel Fockink Supremo (pivo_config.parametros.painel_modelo). */
-  private async painelSupremo(pivoId: string): Promise<boolean> {
+  async painelSupremo(pivoId: string): Promise<boolean> {
     const r = await this.prisma.$queryRaw<Array<{ m: string | null }>>`
       SELECT parametros->>'painel_modelo' AS m FROM pivo_config WHERE equipamento_id = ${pivoId}::bpchar LIMIT 1`.catch(() => []);
     return r[0]?.m === 'fockink_supremo';

@@ -53,7 +53,7 @@ export interface Bombeamento {
  * selo, ex.: TON no lugar do CLP) — Ligar/Girar/Canhão = `rN on`, desligar = `rN off`.
  * Padrão (false): pulsos nos botões do painel, que faz o selo.
  */
-export interface SequenciaCfg { pressurizacao_s: number; confirma_giro_s: number; confirma_bomba_s: number; comandos_mantidos: boolean; tol_pressao_s?: number; tol_tensao_s?: number }
+export interface SequenciaCfg { pressurizacao_s: number; confirma_giro_s: number; confirma_bomba_s: number; comandos_mantidos: boolean; tol_pressao_s?: number; tol_tensao_s?: number; agua_min_s?: number }
 export interface AcionarOpts {
   irrigacao?: unknown;
   origem?: OrigemSequencia;
@@ -173,6 +173,11 @@ export interface PosicaoPivo {
    * mostra só o valor bruto, com aviso. false também para pivô sem encoder.
    */
   sem_calibracao: boolean;
+  /**
+   * 11/12/2026: leitura com mais de 15 min (rádio perdeu as publicações) → `angulo` fica null (parada e
+   * alarmes não usam dado velho), mas a tela mostra o último ângulo conhecido com o horário (`lido_em`).
+   */
+  angulo_ultimo?: number | null;
   /** Calibração vigente (calibracao_angulo), para a tela dizer de quando é. */
   calibracao: { id: string; az_cal: number; bruto_cal: number; sentido: 1 | -1; criado_em: Date } | null;
 }
@@ -303,6 +308,8 @@ export class PivoSequenciaService implements OnModuleInit {
         // Tolerâncias de queda na TON (spec: pressão e tensão separadas). Padrão 0 = desliga na hora (decisão 11/11).
         tol_pressao_s: Number.isFinite(Number(s.tol_pressao_s)) ? Number(s.tol_pressao_s) : 0,
         tol_tensao_s: Number.isFinite(Number(s.tol_tensao_s)) ? Number(s.tol_tensao_s) : 0,
+        // Tempo mínimo de água antes de girar (11/12/2026, Pivô 11: BI01 no RT1 sobe junto com a válvula). 0 = sem mínimo.
+        agua_min_s: Number.isFinite(Number(s.agua_min_s)) ? Number(s.agua_min_s) : 0,
       },
     };
   }
@@ -448,6 +455,7 @@ export class PivoSequenciaService implements OnModuleInit {
       // Tolerâncias de queda na TON: ausentes no corpo → mantém as gravadas (antes eram descartadas a cada salvar — Pivô 11, 10/12/2026).
       tol_pressao_s: Math.max(0, Math.min(60, Math.round(Number(body.sequencia?.tol_pressao_s ?? atual.sequencia.tol_pressao_s ?? 0) || 0))),
       tol_tensao_s: Math.max(0, Math.min(60, Math.round(Number(body.sequencia?.tol_tensao_s ?? atual.sequencia.tol_tensao_s ?? 0) || 0))),
+      agua_min_s: Math.max(0, Math.min(600, Math.round(Number(body.sequencia?.agua_min_s ?? atual.sequencia.agua_min_s ?? 0) || 0))),
     };
     // Trocar o modo com o pivô ligado deixaria saída presa (mantido → pulso) ou sem selo (pulso → mantido).
     if (seq.comandos_mantidos !== atual.sequencia.comandos_mantidos && (this.rodando.has(id) || (await this.irrigacaoAtiva(id)))) {
@@ -605,6 +613,17 @@ export class PivoSequenciaService implements OnModuleInit {
       if (biVelha && tonVelha) {
         const esq = ativa.acao === 'girar_esquerda' || (ativa.irrigacao as any)?.config?.direcao === 'Reverso';
         st.direita = esq ? 0 : 1; st.esquerda = esq ? 1 : 0; st.desligado = 0;
+        statusPresumido = true;
+      }
+    } else if (!ativa && seq[0]?.acao === 'desligar' && seq[0]?.status === 'concluida' && (st.direita === 1 || st.esquerda === 1)) {
+      // O inverso (11/12/2026, Pivô 11): Desligar confirmado, mas a última leitura das BIs (e do status da
+      // TON) é de ANTES da confirmação e ainda diz "girando" — a ficha voltava a "Irrigando" com o pivô
+      // parado. Sem nada mais novo que a confirmação, vale o Desligar (presumido, com aviso).
+      const t1 = new Date(seq[0].finished_at ?? seq[0].created_at).getTime();
+      const biVelha = !lidoEm || new Date(lidoEm).getTime() < t1;
+      const tonVelha = !tonLocal || new Date(tonLocal.em).getTime() < t1;
+      if (biVelha && tonVelha) {
+        st.direita = 0; st.esquerda = 0; st.desligado = 1;
         statusPresumido = true;
       }
     }
@@ -1098,7 +1117,10 @@ export class PivoSequenciaService implements OnModuleInit {
     const semAngulo = (motivo: string) => ({ fonte: 'encoder' as const, angulo: null, angulo_sem_zero: null, bruto, lido_em: lidoEm, motivo, encoder, sem_calibracao: !cal, calibracao });
     if (enc.resolucao == null) return semAngulo('Resolução do encoder não configurada');
     if (!ult) return semAngulo('Encoder ainda sem leitura');
-    if (velha) return semAngulo('Encoder sem leitura há mais de 15 min');
+    if (velha) {
+      const u = cal && bruto != null ? anguloDoEncoder(bruto, enc) : null;
+      return { ...semAngulo('Encoder sem leitura há mais de 15 min'), angulo_ultimo: u ? u.angulo : null };
+    }
     if (bruto == null) return semAngulo('Leitura do encoder sem o campo posicao');
     // Sem calibração ativa a contagem não diz para onde o braço aponta: só o bruto, com aviso.
     if (!cal) return semAngulo('Sem calibração: mostrando só a leitura bruta do encoder');
@@ -1450,7 +1472,15 @@ export class PivoSequenciaService implements OnModuleInit {
       const b = cfg.bombeamento;
 
       // Fase 3: a TON do pivô tem a sequência local → ela executa tudo; o NexON só acompanha.
-      const alvoTon = this.ton ? await this.ton.alvo(id, user, cliente).catch(() => null) : null;
+      const supremo = this.ton ? await this.ton.painelSupremo(id).catch(() => false) : false;
+      // Supremo: a falha guardada da TON não vale — pergunta de novo (rádio oscila).
+      const alvoTon = this.ton ? await this.ton.alvo(id, user, cliente, supremo ? { retentar: true } : undefined).catch(() => null) : null;
+      // 11/12/2026 (Pivô 11): painel Fockink Supremo não parte pelo servidor. Sem a TON responder,
+      // o modo servidor ligava/desligava bomba e válvula um a um (5 ciclos de bomba em 10 min).
+      // Desligar segue liberado pelo servidor (melhor esforço).
+      if (!alvoTon && supremo && acao !== 'desligar') {
+        throw new Error('A TON do pivô não respondeu pelo rádio. No painel Fockink Supremo a partida é só pela TON — tente de novo em instantes.');
+      }
       if (alvoTon && this.ton) {
         const params = await this.parametrosPercentimetro(id).catch(() => ({ cicloS: 60, lamina100: null }));
         await this.ton.executar({

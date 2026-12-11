@@ -21,6 +21,16 @@ import { momentoEmSaoPaulo } from '../../shared/util/janela-horario';
 import { avaliarRestricoes, ehMedidor, sujeitoPermissaoPorUnidade } from './restricoes-comando';
 import { capacidades, MSG_SOMENTE_LEITURA, papelCanonico } from '../../core/modules/auth/papeis';
 
+/**
+ * lora_no_ack não é recusa: a TON satélite não respondeu pelo rádio (pode até ter aplicado).
+ * O código cru fica entre parênteses para quem casa a mensagem por regex.
+ */
+export function txtRecusaTon(msg: unknown, completo = false): string {
+  const m = String(msg ?? '');
+  if (m === 'lora_no_ack') return 'TON não respondeu pelo rádio LoRa (lora_no_ack)';
+  return completo ? `TON recusou o comando: ${m}` : `TON recusou (${m})`;
+}
+
 /** Linha da trilha de comando (logs_mqtt tipo='comando'). */
 interface RegistroComando {
   equipamentoId: string;
@@ -239,12 +249,12 @@ export class EquipamentosCmdService {
         `[cmd] equipamento ${equipamento.nome} (${trimmedId}) recusou comando: ${ack.msg} (latency=${latency_ms}ms)`,
       );
       await this.registrarComando(
-        { ...trilha, mensagem: `${trilha.comandoSemantico}: TON recusou (${ack.msg})`, status: 'error', severidade: 'ERROR', cmdId: ack.cmd_id, latencyMs: latency_ms },
+        { ...trilha, mensagem: `${trilha.comandoSemantico}: ${txtRecusaTon(ack.msg)}`, status: 'error', severidade: 'ERROR', cmdId: ack.cmd_id, latencyMs: latency_ms },
         user,
         cliente,
       );
       throw new BadGatewayException({
-        message: `TON recusou o comando: ${ack.msg}`,
+        message: `${txtRecusaTon(ack.msg, true)}`,
         cmd_id: ack.cmd_id,
         latency_ms,
       });
@@ -577,12 +587,12 @@ export class EquipamentosCmdService {
         `[acionar-ponto] TON ${ton.nome} recusou cmd=${cmdOn}: ${ack.msg} (latency=${latency_ms}ms)`,
       );
       await this.registrarComando(
-        { equipamentoId: eqId, mensagem: `${comandoSemantico}: TON recusou (${ack.msg})`, status: 'error', severidade: 'ERROR', cmdId: ack.cmd_id, latencyMs: latency_ms, tonId: ton.id, tonBoId: bo.id, comandoTecnico: tecnico, comandoSemantico },
+        { equipamentoId: eqId, mensagem: `${comandoSemantico}: ${txtRecusaTon(ack.msg)}`, status: 'error', severidade: 'ERROR', cmdId: ack.cmd_id, latencyMs: latency_ms, tonId: ton.id, tonBoId: bo.id, comandoTecnico: tecnico, comandoSemantico },
         user,
         cliente,
       );
       throw new BadGatewayException({
-        message: `TON recusou o comando: ${ack.msg}`,
+        message: `${txtRecusaTon(ack.msg, true)}`,
         cmd_id: ack.cmd_id,
         latency_ms,
       });
@@ -688,10 +698,10 @@ export class EquipamentosCmdService {
     const latency_ms = Date.now() - t0;
     if (ack.status === 'error') {
       await this.registrarComando(
-        { equipamentoId: eqId, mensagem: `${semantico}: TON recusou (${ack.msg})`, status: 'error', severidade: 'ERROR', cmdId: ack.cmd_id, latencyMs: latency_ms, tonId: ton.id, comandoTecnico: tecnico, comandoSemantico: semantico },
+        { equipamentoId: eqId, mensagem: `${semantico}: ${txtRecusaTon(ack.msg)}`, status: 'error', severidade: 'ERROR', cmdId: ack.cmd_id, latencyMs: latency_ms, tonId: ton.id, comandoTecnico: tecnico, comandoSemantico: semantico },
         user, cliente,
       );
-      throw new BadGatewayException({ message: `TON recusou o comando: ${ack.msg}`, cmd_id: ack.cmd_id, latency_ms });
+      throw new BadGatewayException({ message: `${txtRecusaTon(ack.msg, true)}`, cmd_id: ack.cmd_id, latency_ms });
     }
     await this.registrarComando(
       { equipamentoId: eqId, mensagem: `${semantico} (${tecnico} @ ${ton.nome})`, status: ack.status, severidade: ack.status === 'ok' ? 'INFO' : 'WARN', cmdId: ack.cmd_id, latencyMs: latency_ms, tonId: ton.id, comandoTecnico: tecnico, comandoSemantico: semantico },
