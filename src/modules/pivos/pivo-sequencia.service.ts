@@ -361,6 +361,27 @@ export class PivoSequenciaService implements OnModuleInit {
   }
 
   /**
+   * Comando da bomba que não depende só do ack (11/12/2026, Pivô 11 por LoRa): sem ack, mas a BI de
+   * confirmação mostra o estado pedido dentro de confirma_s → vale como executado. Sem BI, ou a BI não
+   * confirmou: o erro original segue. Devolve true quando quem confirmou foi a BI.
+   */
+  private async bombaComBi(
+    b: Bombeamento, esperado: 0 | 1, enviar: () => Promise<unknown>,
+    passo: (e: string, m: string, ok: boolean | null) => Promise<void>,
+  ): Promise<boolean> {
+    try {
+      await enviar();
+      return false;
+    } catch (e) {
+      if (!b.bi_confirma) throw e;
+      const ok = await this.esperar(async () => (await this.bombaLigada(b)) === esperado, b.confirma_s ?? 30, { cancelar: false });
+      if (!ok) throw e;
+      await passo('bomba', `Sem confirmação do rádio (${(e as any)?.response?.message || (e as Error)?.message || e}), mas a BI${b.bi_confirma} confirmou a bomba ${esperado ? 'ligada' : 'desligada'}`, true);
+      return true;
+    }
+  }
+
+  /**
    * Grava o sistema conjugado (bomba_de = pivô dono da bomba) e os tempos da sequência.
    * A bomba em si não se configura aqui: são os pontos do pivô na Topologia IoT.
    * O formato antigo (ton_id/BOs) ainda é aceito — bundle antigo em cache.
@@ -1583,10 +1604,10 @@ export class PivoSequenciaService implements OnModuleInit {
           await passo('bomba', 'Bomba já ligada (sistema compartilhado) — sem esperar pressurização', true);
           if (await this.saidaMantida(id, pts.cmd.valvula, true, 'Válvula ON', user, cliente)) await passo('valvula', 'Válvula aberta (ON)', true);
         } else {
-          await this.cmd.acionarBoDireto(
+          await this.bombaComBi(b, 1, () => this.cmd.acionarBoDireto(
             { equipamentoId: id, tonId: b.ton_id, bo: b.bo_liga, modo: b.modo === 'mantido' ? 'liga' : 'pulso', pulsoMs: b.pulso_ms, rotulo: b.origem === 'pontos' ? 'Ligar (bomba)' : 'Ligar bomba' },
             user, cliente,
-          );
+          ), passo);
           liguei = true;
           ligueiBomba = true;
           await passo('bomba', 'Comando Ligar bomba enviado', true);
@@ -1850,7 +1871,7 @@ export class PivoSequenciaService implements OnModuleInit {
     }
     if (b.origem === 'pontos' && b.modo === 'mantido') {
       // Saídas mantidas: o Ligar (do dono, no conjugado) vai a baixo — não depende do ponto Desligar.
-      await this.cmd.acionarBoDireto({ equipamentoId: id, tonId: b.ton_id, bo: b.bo_liga, modo: 'desliga', rotulo: 'Ligar desligado (bomba)' }, user, cliente);
+      await this.bombaComBi(b, 0, () => this.cmd.acionarBoDireto({ equipamentoId: id, tonId: b.ton_id, bo: b.bo_liga, modo: 'desliga', rotulo: 'Ligar desligado (bomba)' }, user, cliente), passo);
       await passo('bomba', 'Saída Ligar desligada (bomba)', true);
       if (b.bi_confirma) {
         const ok = await this.esperar(async () => (await this.bombaLigada(b)) === 0, b.confirma_s ?? 30, { cancelar: false });
@@ -1875,12 +1896,12 @@ export class PivoSequenciaService implements OnModuleInit {
       }
       return;
     }
-    await this.cmd.acionarBoDireto(
+    await this.bombaComBi(b, 0, () => this.cmd.acionarBoDireto(
       b.modo === 'mantido'
         ? { equipamentoId: id, tonId: b.ton_id, bo: b.bo_liga, modo: 'desliga', rotulo: 'Desligar bomba' }
         : { equipamentoId: id, tonId: b.ton_id, bo: b.bo_desliga!, modo: 'pulso', pulsoMs: b.pulso_ms, rotulo: 'Desligar bomba' },
       user, cliente,
-    );
+    ), passo);
     await passo('bomba', 'Comando Desligar bomba enviado', true);
     if (b.bi_confirma) {
       const ok = await this.esperar(async () => (await this.bombaLigada(b)) === 0, b.confirma_s ?? 30, { cancelar: false });
