@@ -443,6 +443,21 @@ export class PivoTonService implements OnModuleInit {
     }
   }
 
+  /**
+   * Comando sem ack pelo rádio (11/12/2026): o estado da TON confirma? Primeiro o status que chegar pelo
+   * POLL (até 20 s), depois uma pergunta direta. Não confirma (ou também sem resposta) → false.
+   */
+  private async confirmarPeloEstado(x: ExecutarNaTon, tonId: string, ok: (st: { e: number }) => boolean): Promise<boolean> {
+    const n0 = this.n;
+    const ate = Date.now() + 20_000;
+    while (Date.now() < ate) {
+      const st = this.status.get(tonId);
+      if (st && st.n > n0) return ok(st.s);
+      await sleep(1000);
+    }
+    try { return ok(await this.lerEstadoPeloAck(x.pivoId, tonId, x.user, x.cliente)); } catch { return false; }
+  }
+
   /** `pivo status` → ack "pivo_st <etapa> <passo> <permil> <motivo> a<alertas> …" (chega mesmo pelo LoRa). */
   async lerEstadoPeloAck(pivoId: string, tonId: string, user?: Autor, cliente?: ClienteInfo): Promise<{ e: number; p: number; pm: number; f: string; at: number }> {
     const r = await this.cmd.comandoTon({ equipamentoId: pivoId, tonId, cmd: 'pivo status', rotulo: 'Estado do pivô na TON', ackOk: /^pivo_st /, silencioso: true }, user, cliente);
@@ -634,7 +649,9 @@ export class PivoTonService implements OnModuleInit {
         // Recusa da TON vem como 502 "TON não aplicou "<cmd>": <motivo> (…)" — traduz o motivo.
         const m = /não aplicou "[^"]*": (pivo_\w+)/.exec(msgErro(e));
         if (m) { await x.fim('falhou', `A TON não ligou: ${TXT_RECUSA[m[1]] ?? m[1]}`); return; }
-        throw e;
+        // Sem ack (rádio): a TON pode ter recebido e já estar partindo — pergunta o estado antes de dar falha.
+        if (!(await this.confirmarPeloEstado(x, t, (st) => st.e !== 0))) throw e;
+        await x.passo('ton', 'Sem confirmação do rádio, mas a TON está partindo', true);
       }
       await this.prisma.$executeRaw`
         UPDATE pivo_sequencias SET parar_em = ${plano.pararEm},
@@ -656,7 +673,16 @@ export class PivoTonService implements OnModuleInit {
 
   /** `pivo desligar`: a TON desliga TUDO na hora (spec 6.6) e confirma no ack ("parada executada"). */
   private async desligar(x: ExecutarNaTon, alvo: AlvoTon): Promise<void> {
-    const r = await this.cmd.comandoTon({ equipamentoId: x.pivoId, tonId: alvo.tonId, cmd: 'pivo desligar', rotulo: 'Parar (sequência na TON)', ackOk: /^pivo_(parada_executada|ja_parado)$|^already_seen$/ }, x.user, x.cliente);
+    let r: { msg: string };
+    try {
+      r = await this.cmd.comandoTon({ equipamentoId: x.pivoId, tonId: alvo.tonId, cmd: 'pivo desligar', rotulo: 'Parar (sequência na TON)', ackOk: /^pivo_(parada_executada|ja_parado)$|^already_seen$/ }, x.user, x.cliente);
+    } catch (e) {
+      // Sem ack (rádio): se a TON já está parada, o Desligar valeu.
+      if (/não aplicou "[^"]*": pivo_/.test((e as any)?.response?.message || (e as Error)?.message || '')) throw e;
+      if (!(await this.confirmarPeloEstado(x, alvo.tonId, (st) => st.e === 0))) throw e;
+      r = { msg: 'pivo_parada_executada' };
+      await x.passo('ton', 'Sem confirmação do rádio, mas a TON está parada', true);
+    }
     await x.passo('ton', r.msg === 'pivo_ja_parado' ? 'TON: pivô já estava parado — saídas do pivô em LOW' : 'Parada executada pela TON: todas as saídas em LOW', true);
     const st = this.status.get(alvo.tonId.trim());
     if (st) st.s = { ...st.s, e: 0, p: 0, f: 'comando_operador', bo: 0, o: '' };   // até o próximo status da TON
