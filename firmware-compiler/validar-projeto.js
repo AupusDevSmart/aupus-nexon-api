@@ -22,8 +22,13 @@ const CHAVES = new Set([
 const PREFIXOS = ['board_build.', 'board_upload.'];
 
 const PLATAFORMA = /^espressif32(@[\w.^~<>=-]+)?$/;
-// owner/Nome da Lib@^1.2.3 — só registro do PlatformIO, nunca URL ou caminho.
-const LIB = /^[\w.-]+\/[\w .+-]+(@\s*[\w.^~<>=*-]+)?$/;
+// Só as bibliotecas que o gerador usa: biblioteca do registro pode trazer script de build.
+const LIBS = new Set([
+    '4-20ma/modbusmaster', 'adafruit/adafruit busio', 'adafruit/adafruit mcp23017 arduino library',
+    'adafruit/adafruit pwm servo driver library', 'arduino-libraries/ethernet', 'bblanchon/arduinojson',
+    'knolleary/pubsubclient',
+]);
+const VERSAO_LIB = /^[\w.^~<>=*-]+$/;
 const PARTICAO = /^[\w.-]+\.csv$/;
 const FLAG = /^(-D[A-Za-z_]\w*(=[\w.:+-]*|="[\w .:\/+-]*")?|-U[A-Za-z_]\w*|-O[0-3sgz]?|-std=[\w+]+|-W(no-)?[a-z0-9-]+(=\w+)?|-Wall|-Wextra)$/;
 
@@ -75,7 +80,10 @@ function validarIni(conteudo) {
         if (chave === 'platform' && !PLATAFORMA.test(valor)) throw recusa(`plataforma "${valor}" não permitida`);
         if (chave === 'lib_deps') {
             for (const lib of valor.split(',').map((v) => v.trim()).filter(Boolean)) {
-                if (!LIB.test(lib) || lib.includes('://')) throw recusa(`biblioteca "${lib}" não permitida`);
+                const [nomeLib, versao, ...resto] = lib.split('@');
+                if (resto.length || !LIBS.has(nomeLib.trim().toLowerCase()) || (versao !== undefined && !VERSAO_LIB.test(versao.trim()))) {
+                    throw recusa(`biblioteca "${lib}" não permitida`);
+                }
             }
         }
         if (chave === 'board_build.partitions' && !PARTICAO.test(valor)) {
@@ -106,9 +114,14 @@ function validarProjeto(files) {
             throw recusa(`arquivo não permitido: ${nome}`);
         }
         // Código-fonte não pode puxar arquivo do servidor para o binário ou para a mensagem de erro.
-        const fonte = files[nome];
-        if (
-            /#\s*include(_next)?(?!\s*[<"])/.test(fonte) // include por macro (#define P "/etc/x" / #include P)
+        // Normaliza antes de olhar: junta linha continuada, troca dígrafo %: e trígrafo ??= por #,
+        // tira comentário. Colagem de token (##) fica proibida — o gerador não usa.
+        // Confere as duas versões (com e sem comentário): tirar `//` pode engolir código depois de "//" numa string.
+        const junto = files[nome].replace(/\\\r?\n/g, '').replace(/%:/g, '#').replace(/\?\?=/g, '#');
+        const semComentario = junto.replace(/\/\*[\s\S]*?\*\//g, ' ').replace(/\/\/[^\n]*/g, '');
+        for (const fonte of [junto, semComentario]) if (
+            /##/.test(fonte)
+            || /#\s*include(_next)?(?!\s*[<"])/.test(fonte) // include por macro (#define P "/etc/x" / #include P)
             || /#\s*include(_next)?\s*[<"]\s*(\/|[A-Za-z]:|[^>"\n]*\.\.)/.test(fonte)
             || /#\s*(embed|import)\b/.test(fonte)
             || /\b(asm|__asm__|__asm|_Pragma)\b|incbin|__has_include/i.test(fonte)

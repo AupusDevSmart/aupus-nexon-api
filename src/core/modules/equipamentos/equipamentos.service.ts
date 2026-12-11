@@ -433,6 +433,11 @@ export class EquipamentosService {
         'topico_mqtt invalido (rejeitado: vazio, leading/trailing slash, wildcards + ou #)',
       );
     }
+    if (createDto.topico_mqtt) {
+      await this.assertTopicoSemOutraPlanta(createDto.topico_mqtt, {
+        unidadeId: createDto.unidade_id ?? null, paiId: createDto.equipamento_pai_id ?? null,
+      });
+    }
 
     // Extrair dados técnicos separadamente
     const { dados_tecnicos, pontos, ...equipamentoData } = createDto;
@@ -657,6 +662,11 @@ export class EquipamentosService {
       throw new BadRequestException(
         'topico_mqtt invalido (rejeitado: vazio, leading/trailing slash, wildcards + ou #)',
       );
+    }
+    if (comum.topico_mqtt) {
+      await this.assertTopicoSemOutraPlanta(comum.topico_mqtt, {
+        unidadeId: comum.unidade_id ?? null, paiId: comum.equipamento_pai_id ?? null,
+      });
     }
 
     const unidadeDoLote =
@@ -1312,6 +1322,14 @@ export class EquipamentosService {
       throw new BadRequestException(
         'topico_mqtt invalido (rejeitado: leading/trailing slash, wildcards + ou #)',
       );
+    }
+    // Tópico novo, ou mudança de unidade/pai que leva o tópico atual para outra planta.
+    const topicoFinal = updateDto.topico_mqtt === undefined ? equipamentoExists.topico_mqtt : updateDto.topico_mqtt;
+    const mudouDono = (updateDto as any).unidade_id !== undefined || (updateDto as any).equipamento_pai_id !== undefined;
+    if (topicoFinal && (updateDto.topico_mqtt || mudouDono)) {
+      await this.assertTopicoSemOutraPlanta(topicoFinal, {
+        id, unidadeId: (updateDto as any).unidade_id ?? null, paiId: (updateDto as any).equipamento_pai_id ?? null,
+      });
     }
 
     // Capturar mudanca em campos MQTT (somente se algum dos dois aparece no payload)
@@ -2079,6 +2097,41 @@ export class EquipamentosService {
    *      periodica corrija qualquer drift). Por isso esta rota nao depende mais
    *      obrigatoriamente do MQTT_BROKER estar registrado.
    */
+  /**
+   * Tópico de outra planta não pode ser reaproveitado (NEXON-204): quem gere a planta A
+   * apontava um equipamento para o tópico da TON da planta B e passava a ler e comandar
+   * a TON do outro cliente. Mesma planta continua podendo dividir (medidor + pivô).
+   * A planta do alvo vem de unidade/pai informados (cadastro ou troca) ou do próprio equipamento.
+   */
+  private async assertTopicoSemOutraPlanta(
+    topico: string,
+    alvo: { id?: string; unidadeId?: string | null; paiId?: string | null },
+  ): Promise<void> {
+    const t = topico.trim();
+    if (!t) return;
+    const plantaDe = async (unidadeId?: string | null, paiId?: string | null, eqId?: string) => {
+      const r = await this.prisma.$queryRaw<Array<{ planta_id: string | null }>>`
+        SELECT TRIM(un.planta_id) AS planta_id
+        FROM (SELECT ${unidadeId ?? null}::text AS unidade_id, ${paiId ?? null}::text AS pai_id, ${eqId ?? null}::text AS eq_id) x
+        LEFT JOIN equipamentos e ON e.id = x.eq_id::bpchar
+        LEFT JOIN equipamentos pai ON pai.id = COALESCE(x.pai_id, e.equipamento_pai_id)::bpchar
+        LEFT JOIN unidades un ON un.id = COALESCE(x.unidade_id::bpchar, e.unidade_id, pai.unidade_id)`;
+      return r[0]?.planta_id ?? null;
+    };
+    const plantaAlvo = await plantaDe(alvo.unidadeId, alvo.paiId, alvo.id);
+    const outros = await this.prisma.$queryRaw<Array<{ id: string; nome: string; planta_id: string | null }>>`
+      SELECT o.id, o.nome, TRIM(un.planta_id) AS planta_id
+      FROM equipamentos o
+      LEFT JOIN equipamentos pai ON pai.id = o.equipamento_pai_id
+      LEFT JOIN unidades un ON un.id = COALESCE(o.unidade_id, pai.unidade_id)
+      WHERE o.deleted_at IS NULL
+        AND (${alvo.id ?? null}::text IS NULL OR o.id <> ${alvo.id ?? null}::bpchar)
+        AND lower(trim(o.topico_mqtt)) = lower(${t})`;
+    if (outros.some((o) => (o.planta_id ?? null) !== plantaAlvo)) {
+      throw new ConflictException('Este tópico MQTT já é de um equipamento de outra planta.');
+    }
+  }
+
   async configurarMqtt(id: string, dto: ConfigurarMqttDto) {
     const equipamentoAtual = await this.prisma.equipamentos.findFirst({
       where: { id, deleted_at: null },
@@ -2107,29 +2160,7 @@ export class EquipamentosService {
       );
     }
 
-    // Tópico de outra planta não pode ser reaproveitado (NEXON-204): quem gere a planta A
-    // apontava um equipamento para o tópico da TON da planta B e passava a ler e comandar
-    // a TON do outro cliente. Mesma planta continua podendo dividir (medidor + pivô).
-    if (dto.topico_mqtt) {
-      const conflito = await this.prisma.$queryRaw<Array<{ nome: string }>>`
-        WITH planta_de AS (
-          SELECT e.id, TRIM(un.planta_id) AS planta_id
-          FROM equipamentos e
-          LEFT JOIN equipamentos pai ON pai.id = e.equipamento_pai_id
-          LEFT JOIN unidades un ON un.id = COALESCE(e.unidade_id, pai.unidade_id)
-        )
-        SELECT o.nome
-        FROM equipamentos o
-        JOIN planta_de po ON po.id = o.id
-        JOIN planta_de pa ON pa.id = ${id}::bpchar
-        WHERE o.deleted_at IS NULL AND o.id <> ${id}::bpchar
-          AND lower(trim(o.topico_mqtt)) = lower(trim(${dto.topico_mqtt}))
-          AND po.planta_id IS DISTINCT FROM pa.planta_id
-        LIMIT 1`;
-      if (conflito.length) {
-        throw new ConflictException('Este tópico MQTT já é de um equipamento de outra planta.');
-      }
-    }
+    if (dto.topico_mqtt) await this.assertTopicoSemOutraPlanta(dto.topico_mqtt, { id });
 
     const topicoAntigo = equipamentoAtual.topico_mqtt?.trim() || null;
     const habilitadoAntigo = !!equipamentoAtual.mqtt_habilitado;
