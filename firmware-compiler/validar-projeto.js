@@ -30,7 +30,7 @@ const LIBS = new Set([
 ]);
 const VERSAO_LIB = /^[\w.^~<>=*-]+$/;
 const PARTICAO = /^[\w.-]+\.csv$/;
-const FLAG = /^(-D[A-Za-z_]\w*(=[\w.:+-]*|="[\w .:\/+-]*")?|-U[A-Za-z_]\w*|-O[0-3sgz]?|-std=[\w+]+|-W(no-)?[a-z0-9-]+(=\w+)?|-Wall|-Wextra)$/;
+const FLAG = /^(-D[A-Za-z_]\w*(=[\w.:+-]*|="[\w .:\/+-]*")?|-U[A-Za-z_]\w*|-O[0-3sgz]?|-std=gnu(\+\+)?\d+|-W(no-)?[a-z0-9-]+(=\w+)?|-Wall|-Wextra)$/;
 
 function recusa(msg) {
     return { status: 400, error: `Projeto recusado: ${msg}` };
@@ -120,7 +120,7 @@ function validarProjeto(files) {
         const junto = files[nome].replace(/\\\r?\n/g, '').replace(/%:/g, '#').replace(/\?\?=/g, '#');
         const semComentario = junto.replace(/\/\*[\s\S]*?\*\//g, ' ').replace(/\/\/[^\n]*/g, '');
         for (const fonte of [junto, semComentario]) if (
-            /##/.test(fonte)
+            /##|\?\?/.test(fonte) // ## cola token; ?? abre trígrafo (??/ vira \ e emenda linha)
             || /#\s*include(_next)?(?!\s*[<"])/.test(fonte) // include por macro (#define P "/etc/x" / #include P)
             || /#\s*include(_next)?\s*[<"]\s*(\/|[A-Za-z]:|[^>"\n]*\.\.)/.test(fonte)
             || /#\s*(embed|import)\b/.test(fonte)
