@@ -84,6 +84,7 @@ function montar(c: Cenario = {}) {
     motivoSemSuporte: jest.fn(() => 'TON "TON4v2" nao respondeu ao comando pivo status dentro do timeout.'),
     encoderNaTon: jest.fn(async () => (c.encoderNaTon === false ? null : encoder)),
     esquecerConfig: jest.fn(),
+    anotarEncoder: jest.fn(),
   };
   const cmd: any = {
     comandoTon: jest.fn(async (p: { cmd: string; ackOk?: RegExp }) => {

@@ -135,6 +135,7 @@ export class PivoCalibracaoService {
     const r = avaliarLeituras(ack.leituras, enc.resolucao, ack.erros);
     if (r.valida && r.valor != null) {
       this.leituras.set(id, { valor: r.valor, leituras: r.leituras, em: Date.now(), usuarioId: user?.id?.trim() ?? null });
+      this.ton.anotarEncoder(tonId, r.valor);   // a posição na tela também usa esta leitura
     } else {
       this.leituras.delete(id);
     }

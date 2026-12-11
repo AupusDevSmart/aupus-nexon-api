@@ -207,6 +207,20 @@ export const idCurto = (seqId: string) => seqId.trim().slice(-8).toLowerCase();
 export class PivoTonService implements OnModuleInit {
   private readonly logger = new Logger('PivoTon');
   private readonly status = new Map<string, { s: StatusTon; em: number; n: number }>();
+  /**
+   * Última leitura BRUTA do encoder que chegou pela TON (campo `an` do status do pivô, ou o "Ler encoder"),
+   * com a hora em que chegou de fato. Separada do status porque o `pivo status` por ack não traz o `an`
+   * e copiaria um valor velho com hora nova. A tela usa quando a publicação do Encoder_1 está velha.
+   */
+  private readonly ultEncoder = new Map<string, { bruto: number; em: number }>();
+  anotarEncoder(tonId: string, bruto: number) {
+    if (Number.isFinite(bruto) && bruto >= 0) this.ultEncoder.set(tonId.trim(), { bruto, em: Date.now() });
+  }
+  /** Leitura do encoder pela TON (até 15 min), ou null. */
+  encoderDaTon(tonId: string): { bruto: number; em: Date } | null {
+    const r = this.ultEncoder.get(tonId.trim());
+    return r && Date.now() - r.em <= 15 * 60_000 ? { bruto: r.bruto, em: new Date(r.em) } : null;
+  }
   private readonly eventos = new Map<string, Array<{ t: string; x: string; e: string; id: string; em: number; n: number }>>();
   /** Contador de mensagens recebidas: "depois do comando" é n > n0 (horário em ms empata). */
   private n = 0;
@@ -267,6 +281,7 @@ export class PivoTonService implements OnModuleInit {
     const ant = this.status.get(t)?.s;
     this.status.set(t, { s: d, em: Date.now(), n: ++this.n });
     this.suporte.set(t, { ok: true, em: Date.now() });
+    if (d.an != null) this.anotarEncoder(t, d.an);
     // A TON foi a PARADO sozinha (falta de pressão, segurança, parada programada…) sem uma
     // sequência do NexON acompanhando: o NexON encerra a irrigação na hora (sem esperar as BIs).
     if (ant && ant.e !== 0 && d.e === 0 && !this.acompanhando.has(t)) this.avisarParada(t, String(d.f ?? ''), '');

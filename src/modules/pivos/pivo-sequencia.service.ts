@@ -1052,7 +1052,14 @@ export class PivoSequenciaService implements OnModuleInit {
     const rows = await this.prisma.$queryRaw<Array<{ dados: any; ts: Date }>>`
       SELECT dados, timestamp_dados AS ts FROM equipamentos_dados WHERE equipamento_id = ${deId}::bpchar
       ORDER BY timestamp_dados DESC LIMIT 1`.catch(() => []);
-    const ult = rows[0];
+    let ult: { dados: any; ts: Date } | undefined = rows[0];
+    // A TON lê o encoder a cada 5 s e manda a leitura no status do pivô (e no "Ler encoder"); pelo LoRa
+    // a publicação do Encoder_1 chega bem menos. Vale a mais recente das duas.
+    if (enc.equipamentoId && this.ton) {
+      const m = await this.pontos(id).then((pts) => this.boDoPonto(pts.cmd.direita ?? pts.cmd.esquerda)).catch(() => null);
+      const pelaTon = m ? this.ton.encoderDaTon(m.ton_id) : null;
+      if (pelaTon && (!ult || pelaTon.em.getTime() > new Date(ult.ts).getTime())) ult = { dados: { posicao: pelaTon.bruto }, ts: pelaTon.em };
+    }
     const velha = !ult || Date.now() - new Date(ult.ts).getTime() > 15 * 60_000;
     const lidoEm = ult?.ts ?? null;
 
