@@ -245,7 +245,7 @@ export function montarEventosPivo(seqsDesc: SeqPivo[], logs: LogPivo[], ctx: Ctx
           ev.confirmacao = semResposta ? 'sem_confirmacao' : 'confirmado';
           const motivo = motivoPivo(seq.erro);
           linha.push({ em: iso(seq.finished_at ?? seq.created_at), texto: motivo, tom: 'erro' });
-          ev.etiqueta = etiqueta(`Não iniciada · ${motivo}`, 'erro');
+          ev.etiqueta = etiqueta('Não iniciada', 'erro');
           ev.fim_em = iso(seq.finished_at ?? seq.created_at);
           // não partiu: a irrigação que estava aberta (se havia) segue aberta
           return;
@@ -276,7 +276,7 @@ export function montarEventosPivo(seqsDesc: SeqPivo[], logs: LogPivo[], ctx: Ctx
       if (aberto) {
         fechar(
           new Date(fimSeq),
-          normal ? etiqueta('Finalizada', 'ok') : painel ? etiqueta('Desligado no painel', 'neutro') : etiqueta(`Parada automática · ${motivo}`, 'erro'),
+          normal ? etiqueta('Finalizada', 'ok') : painel ? etiqueta('Desligado no painel', 'neutro') : etiqueta('Parada automática', 'erro'),
           [{ em: iso(fimSeq), texto: normal ? 'Parada programada atingida' : painel ? 'Desligado no painel' : `Parada automática: ${motivo}`, tom: normal ? 'ok' : painel ? null : 'erro' }],
           normal || painel ? undefined : 'parada_automatica',
         );
@@ -290,7 +290,7 @@ export function montarEventosPivo(seqsDesc: SeqPivo[], logs: LogPivo[], ctx: Ctx
           equipamento: ctx.equipamento,
           categoria: painel ? 'painel' : normal ? 'comando' : 'parada_automatica',
           titulo: painel ? 'Pivô desligado no painel' : 'Pivô parou',
-          etiqueta: normal ? etiqueta('Finalizada', 'ok') : painel ? null : etiqueta(`Parada automática · ${motivo}`, 'erro'),
+          etiqueta: normal ? etiqueta('Finalizada', 'ok') : painel ? null : etiqueta('Parada automática', 'erro'),
           origem,
           confirmacao: null,
           criticidade: normal || painel ? null : 'alta',
@@ -340,7 +340,7 @@ export function montarEventosPivo(seqsDesc: SeqPivo[], logs: LogPivo[], ctx: Ctx
         categoria: 'comando',
         titulo: 'Desligar pivô',
         etiqueta: falhou
-          ? etiqueta(`Não executado · ${motivoPivo(seq.erro)}`, 'erro')
+          ? etiqueta('Não executado', 'erro')
           : jaParado
             ? etiqueta('O pivô já estava parado', 'neutro')
             : etiqueta('Parado pelo operador', 'neutro'),

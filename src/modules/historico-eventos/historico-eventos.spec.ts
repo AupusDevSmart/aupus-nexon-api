@@ -93,7 +93,7 @@ describe('pivô', () => {
     ];
     const [e] = montarEventosPivo(seqs, [], ctxPivo).map((m) => m.evento);
     expect(e.categoria).toBe('parada_automatica');
-    expect(e.etiqueta?.texto).toBe('Parada automática · A segurança do pivô atuou');
+    expect(e.etiqueta?.texto).toBe('Parada automática');
     expect(e.confirmacao).toBe('confirmado_atrasado');
     const parada = e.linha_do_tempo.find((p) => p.texto.startsWith('Parada automática'));
     expect(parada?.quem).toBeUndefined();
@@ -108,10 +108,11 @@ describe('pivô', () => {
     const evs = montarEventosPivo(seqs, [], ctxPivo).map((m) => m.evento);
     const naoIniciada = evs.find((e) => e.id === 'pivo:s1')!;
     expect(naoIniciada.confirmacao).toBe('sem_confirmacao');
-    expect(naoIniciada.etiqueta?.texto).toBe('Não iniciada · O pivô não respondeu ao comando');
+    expect(naoIniciada.etiqueta?.texto).toBe('Não iniciada');
+    expect(naoIniciada.linha_do_tempo.some((p) => p.texto === 'O pivô não respondeu ao comando' && p.tom === 'erro')).toBe(true);
     const parou = evs.find((e) => e.id === 'pivo:s2')!;
     expect(parou.origem).toBe('Sistema');
-    expect(parou.etiqueta?.texto).toBe('Parada automática · Queda de pressão');
+    expect(parou.etiqueta?.texto).toBe('Parada automática');
   });
 
   it('agendamento: origem "Agendamento de Fulano"', () => {
