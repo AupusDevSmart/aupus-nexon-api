@@ -592,6 +592,22 @@ export class PivoSequenciaService implements OnModuleInit {
     const pausa = seq[0]?.acao === 'desligar' && seq[0]?.origem === 'ponta'
       ? await this.lerPonta(id) : null;
     const ativa = await this.irrigacaoAtiva(id);
+    const lidoEm = await this.lidoEmPivo(pts);
+    const tonLocal = await this.tonLocal(pts).catch(() => null);
+    // Partida entregue à TON (11/12/2026): pelo LoRa as entradas e o status da TON podem demorar (ou não
+    // chegar) — as BIs de giro lidas ANTES da partida dizem "parado" e a ficha mostrava Parado com o pivô
+    // ligado. Sem nada mais novo que a partida, vale o que a TON aceitou (presumido, com aviso na tela).
+    let statusPresumido = false;
+    if (ativa && (ativa.irrigacao as any)?.naTon && (st.direita !== 1 && st.esquerda !== 1)) {
+      const t0 = new Date(ativa.created_at).getTime();
+      const biVelha = !lidoEm || new Date(lidoEm).getTime() < t0;
+      const tonVelha = !tonLocal || new Date(tonLocal.em).getTime() < t0;
+      if (biVelha && tonVelha) {
+        const esq = ativa.acao === 'girar_esquerda' || (ativa.irrigacao as any)?.config?.direcao === 'Reverso';
+        st.direita = esq ? 0 : 1; st.esquerda = esq ? 1 : 0; st.desligado = 0;
+        statusPresumido = true;
+      }
+    }
     return {
       pivo: {
         // Saídas mantidas: desligar = baixar as BOs de giro (não precisa do ponto Desligar)
@@ -610,14 +626,15 @@ export class PivoSequenciaService implements OnModuleInit {
         // total (desde horimetro_desde + base), do mês corrente e da irrigação atual/última
         ...(await this.horimetro(id, !!ativa).catch(() => ({ horimetro_h: null, horimetro_mes_h: null, irrigacao_h: null }))),
         status: st,
-        lido_em: await this.lidoEmPivo(pts),
+        status_presumido: statusPresumido,
+        lido_em: lidoEm,
         // Chave seletora em modo TON (NEXON-103): null = sem leitura; tem_modo_ton false = pivô sem a chave
         tem_modo_ton: !!pts.modoTon,
         // Chave Local/Remoto (BI07): valor 1 = REMOTO (TON comanda), 0 = LOCAL (TON não liga), null = sem leitura
         remoto: { tem: !!pts.st.remoto, valor: await this.lerStatus(pts.st.remoto) },
         modo_ton: await this.lerStatus(pts.modoTon ?? undefined),
         // Sequência na TON (Fase 3): estado/passo/falha/ângulo como a TON reportou (null = TON sem sequência local)
-        ton_local: await this.tonLocal(pts).catch(() => null),
+        ton_local: tonLocal,
       },
       posicao: await this.posicao(id),
       bombeamento: bomba,
