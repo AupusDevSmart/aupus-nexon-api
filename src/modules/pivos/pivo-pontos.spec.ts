@@ -560,6 +560,13 @@ describe('irrigando parado sem o ponto Percentímetro (só a bomba)', () => {
     expect(await pivo({ 'TB:1': 1 }, linha({ irrigacao: comum })).svc.irrigacaoAtiva('PIV')).toBeNull();
   });
 
+  it('girar comum: BI de giro mais velha que a partida não encerra a irrigação (NEXON-201)', async () => {
+    const comum = { ...PARADO, config: { ...PARADO.config, percentual: 60, semGiro: undefined } };
+    const m = pivo({ 'TB:1': 1 }, linha({ irrigacao: comum, created_at: new Date() }));
+    m.svc.cmd.lerEntradaTon = jest.fn(async () => ({ valor: 0, updated_at: new Date(Date.now() - 20 * 60000) }));
+    expect(await m.svc.irrigacaoAtiva('PIV')).toMatchObject({ id: 'S1' });
+  });
+
   it('bomba desligada fora do NexON encerra a irrigação parada — só depois de 1 min seguido desligada', async () => {
     const { svc } = pivo({ 'TB:1': 0 }, linha());
     const inserts = () => (svc.prisma.$executeRaw.mock.calls as unknown[][]).filter((c) => (c[0] as string[]).join('?').includes('INSERT INTO pivo_sequencias'));

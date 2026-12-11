@@ -1053,8 +1053,18 @@ export class PivoSequenciaService implements OnModuleInit {
         } else this.bombaZeroDesde.delete(id);
       }
     } else {
-      const st = await this.statusPivo(await this.pontos(id));
-      if (r.status === 'concluida' && (st.desligado === 1 || (st.direita === 0 && st.esquerda === 0))) return null;
+      const pts = await this.pontos(id);
+      const st = await this.statusPivo(pts);
+      if (r.status === 'concluida' && (st.desligado === 1 || (st.direita === 0 && st.esquerda === 0))) {
+        // NEXON-201 (Pivô 11, 11/12): a TON das BIs de giro parou de mandar as entradas — "parado" de ANTES
+        // da partida encerrava a irrigação com o pivô girando e a bomba a 260 A. Só encerra com BI não mais velha
+        // que a partida e sem a TON da sequência dizendo, mais recente que as BIs, que segue ligada.
+        const lido = await this.lidoEmPivo(pts);
+        const biVelha = !!lido && new Date(lido).getTime() < new Date(r.created_at).getTime();
+        const ton = await this.tonLocal(pts).catch(() => null);
+        const tonLigada = !!ton && ton.e !== 0 && (!lido || new Date(ton.em).getTime() > new Date(lido).getTime());
+        if (!biVelha && !tonLigada) return null;
+      }
     }
     return { id: r.id, acao: r.acao, irrigacao: r.irrigacao ?? null, parar_em: r.parar_em ?? null, usuario_id: r.usuario_id ?? null, created_at: r.created_at };
   }
