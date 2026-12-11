@@ -908,13 +908,31 @@ export class PivoSequenciaService implements OnModuleInit {
     return null;
   }
 
+  /**
+   * "Girando" lido nas BIs, mas a leitura é VELHA (11/12/2026, Pivô 11: o rádio perdeu a parada por falta de
+   * pressão e o Ligar era recusado com o pivô parado): vale o que veio depois — um Desligar confirmado mais
+   * novo que a leitura, ou o status da TON mais novo dizendo parado. A TON confere o painel de novo na
+   * partida (recusa pivo_girando), então liberar aqui não liga por cima de um pivô girando.
+   */
+  private async giroLidoVencido(id: string, pts: { st: Partial<Record<string, { ton_id: string; bi: number; inv: boolean }>>; cmd: Partial<Record<PapelComando, string>> }): Promise<boolean> {
+    const lidoEm = await this.lidoEmPivo(pts).catch(() => null);
+    const lido = lidoEm ? new Date(lidoEm).getTime() : 0;
+    const ton = await this.tonLocal(pts).catch(() => null);
+    if (ton && ton.e === 0 && new Date(ton.em).getTime() > lido) return true;
+    const ult = await this.prisma.$queryRaw<Array<{ acao: string; status: string; fim: Date | null }>>`
+      SELECT acao, status, COALESCE(finished_at, created_at) AS fim FROM pivo_sequencias
+      WHERE equipamento_id = ${id}::bpchar AND status NOT IN ('agendada', 'cancelada')
+      ORDER BY created_at DESC LIMIT 1`.catch(() => []);
+    return ult[0]?.acao === 'desligar' && ult[0]?.status === 'concluida' && !!ult[0]?.fim && new Date(ult[0].fim).getTime() > lido;
+  }
+
   /** null = pode ligar; senão o motivo da recusa. */
-  private async travaLigar(id: string, pts: { st: Partial<Record<string, { ton_id: string; bi: number; inv: boolean }>> }): Promise<string | null> {
+  private async travaLigar(id: string, pts: { st: Partial<Record<string, { ton_id: string; bi: number; inv: boolean }>>; cmd: Partial<Record<PapelComando, string>> }): Promise<string | null> {
     const rem = await this.travaRemoto(pts);
     if (rem) return rem;
     const t = await this.estadoTrava(pts);
     if (t.erro === 1) return 'Pivô sinalizando ERRO — verifique no painel antes de ligar.';
-    if (t.estado === 'girando') return `O pivô já está girando para a ${t.sentido}. Desligue antes de ligar de novo ou inverter o sentido.`;
+    if (t.estado === 'girando' && !(await this.giroLidoVencido(id, pts))) return `O pivô já está girando para a ${t.sentido}. Desligue antes de ligar de novo ou inverter o sentido.`;
     if (t.estado === 'desconhecido') return 'Sem leitura do status do pivô (entradas da TON): não dá para confirmar que está parado.';
     // Sem entradas de status: vale o que o NexON comandou.
     if (t.estado === 'sem_status' && (await this.irrigacaoAtiva(id))) return 'O pivô já está ligado. Desligue antes de ligar de novo ou inverter o sentido.';
