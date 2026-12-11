@@ -536,7 +536,10 @@ export class CoaService {
           AND d.online = true
           AND d.last_seen > now() - interval '15 minutes'
       `;
-      for (const r of vivaRows) if (r?.unidade_id && eqLiberado(r.equipamento_id)) tonVivaUnidades.add(String(r.unidade_id).trim());
+      // Sem eqLiberado: TON viva é sinal da instalação, não dado do equipamento. O operador
+      // vinculado só ao pivô (sem tópico próprio) não tem a TON liberada e via a instalação
+      // inteira "Sem comunicação" no app (NEXON-201). A unidade já vem recortada pelo escopo.
+      for (const r of vivaRows) if (r?.unidade_id) tonVivaUnidades.add(String(r.unidade_id).trim());
     } catch (e) {
       this.logger.warn(`[COA] consulta de TON viva (liveness) falhou: ${e instanceof Error ? e.message : e}`);
     }
