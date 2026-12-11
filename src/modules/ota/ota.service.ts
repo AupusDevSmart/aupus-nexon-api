@@ -1,4 +1,6 @@
-import { randomBytes } from 'crypto';
+import { createHash, randomBytes } from 'crypto';
+import { promises as fs } from 'fs';
+import * as path from 'path';
 import {
   Injectable,
   Logger,
@@ -36,6 +38,17 @@ export type EstadoOta = 'publicado' | 'baixando' | 'reiniciando' | 'confirmado' 
 const ESTADOS_ABERTOS: EstadoOta[] = ['publicado', 'baixando', 'reiniciando'];
 /** Sem confirmação em 15 min (download + reboot + reconexão com folga) → sem_resposta. */
 const TIMEOUT_OTA_MS = 15 * 60_000;
+
+/**
+ * Firmwares de teste de bancada (pré-compilados em firmware-compiler/prebuilt). Com ota_safety v3 (11/12/2026)
+ * eles escutam AUPUS_TESTE/ota/cmd pelo cabo (W5500) ou WiFi — TON de campo no cabo vai e VOLTA por OTA.
+ */
+const TESTES_BANCADA: Record<'ton-v1' | 'ton-v2', { arquivo: string; nome: string }> = {
+  'ton-v1': { arquivo: 'ton-teste-v2.bin', nome: 'TON-TESTE' },
+  'ton-v2': { arquivo: 'ton-teste-ton-v2.bin', nome: 'TON-V2-TESTE' },
+};
+const MARCA_TESTE = '(teste de bancada)';
+const TOPICO_TESTE = 'AUPUS_TESTE';
 
 /** `#define FIRMWARE_VERSION "1.8.0-build202610261530"` dos arquivos gerados — é o que a TON anuncia. */
 export function versaoDoFirmware(files: Record<string, string> | undefined): string | null {
@@ -347,6 +360,68 @@ export class OtaService implements OnModuleInit {
   }
 
   /**
+   * Teste de bancada por OTA: copia o .bin pré-compilado para os artefatos (servidos pelo nginx) e publica no
+   * tópico normal da TON, com target_mac (obrigatório — o teste não pode cair em outra TON).
+   */
+  async enviarTesteBancada(equipamentoId: string, modelo: 'ton-v1' | 'ton-v2') {
+    const t = TESTES_BANCADA[modelo];
+    if (!t) throw new BadRequestException('Modelo de teste desconhecido');
+    const mac = await this.macDaTon(equipamentoId);
+    if (!mac) throw new BadRequestException('TON sem MAC cadastrado: sem ele o teste não volta por OTA (o canal de teste confere o MAC).');
+    const base = path.resolve(process.cwd(), 'firmware-compiler');
+    let buf: Buffer;
+    try { buf = await fs.readFile(path.join(base, 'prebuilt', t.arquivo)); } catch {
+      throw new ServiceUnavailableException(`Firmware de teste ${t.arquivo} não encontrado no servidor`);
+    }
+    const md5 = createHash('md5').update(buf).digest('hex');
+    const filename = `${t.nome}-${md5.slice(0, 10)}.bin`;
+    const destino = path.join(base, 'artifacts', filename);
+    await fs.access(destino).catch(() => fs.writeFile(destino, buf));
+    const url = `${this.getPublicBaseUrl()}/iot-compile/artifacts/${filename}`;
+    const r = await this.triggerOta(equipamentoId, { url, version: `TESTE-${md5.slice(0, 8)}`, md5, target_mac: mac },
+      { versaoFirmware: `${t.nome} ${MARCA_TESTE}`, tamanho: buf.length });
+    return { ...r, size: buf.length, md5 };
+  }
+
+  private async macDaTon(equipamentoId: string): Promise<string | null> {
+    const r = await this.prisma.$queryRaw<Array<{ mac: string | null }>>`
+      SELECT UPPER(TRIM(mac_address)) AS mac FROM equipamentos WHERE id = ${equipamentoId}::bpchar LIMIT 1`.catch(() => []);
+    const m = r[0]?.mac ?? null;
+    return m && /^[0-9A-F]{2}(:[0-9A-F]{2}){5}$/.test(m) ? m : null;
+  }
+
+  /** O último OTA desta TON foi o teste de bancada? Então ela escuta o canal de teste (AUPUS_TESTE). */
+  private async estaNoTeste(equipamentoId: string): Promise<boolean> {
+    const r = await this.prisma.$queryRaw<Array<{ v: string | null }>>`
+      SELECT versao_firmware AS v FROM ota_execucoes WHERE equipamento_id = ${equipamentoId}::bpchar
+      ORDER BY criado_em DESC LIMIT 1`.catch(() => []);
+    return !!r[0]?.v?.includes(MARCA_TESTE);
+  }
+
+  /**
+   * Volta do teste: o mesmo comando também em AUPUS_TESTE/ota/cmd (com target_mac — só esta TON aplica).
+   * Retido até o teste dizer success, ou 180 s (mesma regra do tópico normal).
+   */
+  private async publicarNoCanalTeste(payload: { url: string; version: string; md5?: string; target_mac: string }) {
+    const topic = `${TOPICO_TESTE}/ota/cmd`;
+    const statusTopic = `${TOPICO_TESTE}/ota/status`;
+    await this.mqtt.publish(topic, JSON.stringify(payload), { qos: 1, retain: true });
+    let limpo = false;
+    const limpar = async (motivo: string) => {
+      if (limpo) return;
+      limpo = true;
+      this.mqtt.removeOtaStatusListener(statusTopic);
+      await this.mqtt.publish(topic, '', { qos: 1, retain: true }).catch(() => undefined);
+      this.logger.log(`OTA retido limpo em ${topic} (${motivo})`);
+    };
+    this.mqtt.addOtaStatusListener(statusTopic, (d: any) => {
+      if (d?.state === 'success' || d?.state === 'rebooting') void limpar(`state=${d.state}`);
+    });
+    setTimeout(() => void limpar('timeout 180s'), 180000);
+    this.logger.log(`OTA de volta do teste publicado em ${topic} (target_mac=${payload.target_mac})`);
+  }
+
+  /**
    * Fluxo completo: compila o projeto, salva artefato, publica OTA.
    * Usado quando o NexOn gera o firmware direto e quer atualizar o device.
    */
@@ -368,6 +443,8 @@ export class OtaService implements OnModuleInit {
       );
     }
 
+    // Antes do triggerOta (que registra a execução nova): o último OTA foi o teste de bancada?
+    const noTeste = await this.estaNoTeste(equipamentoId);
     const artifact = await this.compileArtifact(dto);
     const publicBase = this.getPublicBaseUrl();
     const url = `${publicBase}${artifact.path}`;
@@ -379,7 +456,15 @@ export class OtaService implements OnModuleInit {
       ...(dto.target_mac ? { target_mac: dto.target_mac } : {}),
     }, { versaoFirmware: versaoDoFirmware(dto.files as Record<string, string>), tamanho: artifact.size });
 
-    return { ...result, size: artifact.size, md5: artifact.md5 };
+    // TON no firmware de teste de bancada: ele não ouve o tópico normal — manda também pelo canal de teste.
+    const mac = await this.macDaTon(equipamentoId);
+    let viaTeste = false;
+    if (mac && noTeste) {
+      await this.publicarNoCanalTeste({ url, version: artifact.version, md5: artifact.md5, target_mac: dto.target_mac || mac });
+      viaTeste = true;
+    }
+
+    return { ...result, size: artifact.size, md5: artifact.md5, ...(viaTeste ? { via_teste: true } : {}) };
   }
 
   /**

@@ -6,6 +6,7 @@ import {
   IsUrl,
   IsObject,
   Matches,
+  IsIn,
   MaxLength,
 } from 'class-validator';
 
@@ -104,6 +105,13 @@ export class OtaStatusResponseDto {
   @ApiProperty({ example: '1.0.1' }) version!: string;
   @ApiProperty({ example: 'a3b1c2...' }) md5!: string;
   @ApiProperty({ example: 189234 }) size!: number;
+}
+
+/** Teste de bancada por OTA (11/12/2026): manda o firmware de teste pré-compilado para a TON. */
+export class TesteBancadaOtaDto {
+  @ApiProperty({ description: 'Placa: ton-v1 (TON1-4) ou ton-v2 (TON-V2)', enum: ['ton-v1', 'ton-v2'] })
+  @IsIn(['ton-v1', 'ton-v2'])
+  modelo!: 'ton-v1' | 'ton-v2';
 }
 
 /** Gravação local pela USB: a tela informa a versão gravada para o NexON confirmar no anúncio da TON. */

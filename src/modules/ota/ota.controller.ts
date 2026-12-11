@@ -22,6 +22,7 @@ import {
   OtaStatusResponseDto,
   GravacaoUsbDto,
   MacUsbDto,
+  TesteBancadaOtaDto,
 } from './dto/trigger-ota.dto';
 import { JwtAuthGuard, Permissions } from '@/core';
 import { PlantaScopeGuard } from '@/core/modules/auth/guards/planta-scope.guard';
@@ -57,6 +58,18 @@ export class OtaController {
     @Body() dto: TriggerOtaDto,
   ): Promise<OtaStatusResponseDto> {
     return this.otaService.triggerOta(id, dto);
+  }
+
+  @Post('teste-bancada')
+  @HttpCode(HttpStatus.ACCEPTED)
+  @ApiOperation({
+    summary: 'Grava o firmware de TESTE DE BANCADA por OTA (volta ao normal pelo compilar-e-publicar)',
+    description: 'Publica em {topico_mqtt}/ota/cmd o .bin pré-compilado do teste, com target_mac. O teste (ota_safety v3) '
+      + 'escuta AUPUS_TESTE/ota/cmd pelo cabo ou WiFi; o próximo compilar-e-publicar desta TON vai também por lá.',
+  })
+  @ApiParam({ name: 'id', description: 'ID do equipamento da TON (CUID)' })
+  async testeBancada(@Param('id') id: string, @Body() dto: TesteBancadaOtaDto) {
+    return this.otaService.enviarTesteBancada(id, dto.modelo);
   }
 
   @Post('gravacao-usb')
