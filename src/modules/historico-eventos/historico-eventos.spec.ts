@@ -236,6 +236,7 @@ describe('linha do tempo sem repetição', () => {
         { em: '2026-12-11T10:05:02Z', texto: 'Pivô parado' },
       ],
     });
+    expect(polirLinhaDoTempo({ origem: 'x', confirmacao: 'confirmado_atrasado', linha_do_tempo: [] }).confirmacao).toBe('confirmado');
     expect(ev.linha_do_tempo.map((p) => [p.texto, p.quem ?? null])).toEqual([
       ['Comando enviado', null],
       ['O pivô confirmou depois · partindo', null],
