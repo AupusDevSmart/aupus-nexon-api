@@ -194,6 +194,17 @@ export class PivoSequenciaService implements OnModuleInit {
    * motivo (parada encerra a irrigação na hora). Uma pergunta por TON a cada VIGIA_MS, no máximo.
    */
   private static readonly VIGIA_MS = 45_000;
+  /** Status da TON com até isto de idade vale mais que as BIs (ver estado()). */
+  private static readonly TON_RECENTE_MS = 5 * 60_000;
+  private readonly divergenciaAvisada = new Map<string, number>();
+  /** Diagnóstico (12/12/2026): BIs × status da TON discordando com a irrigação na TON — no máx. 1 linha a cada 5 min por pivô. */
+  private avisarDivergencia(id: string, lidoEm: Date | string | null, tonEm: Date | string | null, txt: string) {
+    const ult = this.divergenciaAvisada.get(id) ?? 0;
+    if (Date.now() - ult < 5 * 60_000) return;
+    this.divergenciaAvisada.set(id, Date.now());
+    const iso = (d: Date | string | null) => (d ? new Date(d).toISOString() : '-');
+    this.logger.warn(`[pivo-diverge] ${id}: ${txt} · BIs ${iso(lidoEm)} · TON ${iso(tonEm)}`);
+  }
   private readonly vigiaPergunta = new Map<string, number>();
   private vigiando = false;
   @Interval(15_000)
@@ -648,13 +659,21 @@ export class PivoSequenciaService implements OnModuleInit {
       const t0 = new Date(ativa.created_at).getTime();
       const biVelha = !lidoEm || new Date(lidoEm).getTime() < t0;
       const tonVelha = !tonLocal || new Date(tonLocal.em).getTime() < t0;
-      // TON com status mais novo que as BIs dizendo "girando" (e=2): vale a TON, confirmado (sem aviso).
-      const tonGirando = !!tonLocal && !tonVelha && tonLocal.e === 2
-        && (!lidoEm || new Date(tonLocal.em).getTime() > new Date(lidoEm).getTime());
+      // TON dizendo "girando" (e=2), com status mais novo que as BIs OU recente (12/12/2026, Pivô 11: com a
+      // TON girando — ela recusava o Ligar por "irrigação em curso" — as BIs chegavam mais novas dizendo parado
+      // e a ficha mostrava Ligar). Com a irrigação na TON, quem manda é ela; a parada dela vem pelo evento ou
+      // pela vigia (45 s). Vale confirmado (sem aviso).
+      const tonEm = tonLocal ? new Date(tonLocal.em).getTime() : 0;
+      const tonRecente = Date.now() - tonEm < PivoSequenciaService.TON_RECENTE_MS;
+      const biMaisNova = !!lidoEm && new Date(lidoEm).getTime() >= tonEm;
+      const tonGirando = !!tonLocal && !tonVelha && tonLocal.e === 2 && (!biMaisNova || tonRecente);
+      if (tonGirando && biMaisNova) this.avisarDivergencia(id, lidoEm, tonLocal.em, 'BIs mais novas dizem parado, TON diz girando — vale a TON');
       if ((biVelha && tonVelha) || tonGirando) {
         const esq = ativa.acao === 'girar_esquerda' || (ativa.irrigacao as any)?.config?.direcao === 'Reverso';
         st.direita = esq ? 0 : 1; st.esquerda = esq ? 1 : 0; st.desligado = 0;
         statusPresumido = !tonGirando;
+      } else {
+        this.avisarDivergencia(id, lidoEm, tonLocal?.em ?? null, `ficha PARADO com a irrigação na TON (TON e=${tonLocal?.e ?? '-'})`);
       }
     } else if (!ativa && seq[0]?.acao === 'desligar' && seq[0]?.status === 'concluida' && (st.direita === 1 || st.esquerda === 1)) {
       // O inverso (11/12/2026, Pivô 11): Desligar confirmado, mas a última leitura das BIs (e do status da
