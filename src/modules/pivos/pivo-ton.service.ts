@@ -667,15 +667,25 @@ export class PivoTonService implements OnModuleInit {
       const plano = this.montarLigar(x, await this.encoderNaTon(x.pivoId, t, false));
       const t0 = Date.now();
       const n0 = this.n;
+      // Estado da TON ANTES do Ligar (para separar "já ligado" de verdade do eco da nossa própria repetição).
+      const eAntes = (this.status.get(t) ?? this.status.get(t.trim()))?.s.e;
       try {
         await this.cmd.comandoTon({ equipamentoId: x.pivoId, tonId: t, cmd: plano.cmd, rotulo: 'Ligar (sequência na TON)', ackOk: /^pivo_ligando$/ }, x.user, x.cliente);
       } catch (e) {
         // Recusa da TON vem como 502 "TON não aplicou "<cmd>": <motivo> (…)" — traduz o motivo.
         const m = /não aplicou "[^"]*": (pivo_\w+)/.exec(msgErro(e));
-        if (m) { await x.fim('falhou', `A TON não ligou: ${TXT_RECUSA[m[1]] ?? m[1]}`); return; }
-        // Sem ack (rádio): a TON pode ter recebido e já estar partindo — pergunta o estado antes de dar falha.
-        if (!(await this.confirmarPeloEstado(x, t, (st) => st.e !== 0))) throw e;
-        await x.passo('ton', 'Sem confirmação do rádio, mas a TON está partindo', true);
+        // "já ligado" com a TON parada (ou sem estado) antes do Ligar (13/12/2026, Pivô 11): o 1º envio chegou e a TON
+        // partiu, o ack se perdeu no rádio e a REPETIÇÃO (cmd_id novo) recebeu "pivo_ja_ligado" — o NexON dava falha
+        // com o pivô irrigando. Confere o estado: partindo/girando = foi o nosso Ligar.
+        if (m?.[1] === 'pivo_ja_ligado' && eAntes !== 1 && eAntes !== 2
+            && (await this.confirmarPeloEstado(x, t, (st) => st.e !== 0))) {
+          await x.passo('ton', 'O 1º envio do Ligar chegou (o ack se perdeu no rádio) — a TON está partindo', true);
+        } else if (m) { await x.fim('falhou', `A TON não ligou: ${TXT_RECUSA[m[1]] ?? m[1]}`); return; }
+        else {
+          // Sem ack (rádio): a TON pode ter recebido e já estar partindo — pergunta o estado antes de dar falha.
+          if (!(await this.confirmarPeloEstado(x, t, (st) => st.e !== 0))) throw e;
+          await x.passo('ton', 'Sem confirmação do rádio, mas a TON está partindo', true);
+        }
       }
       await this.prisma.$executeRaw`
         UPDATE pivo_sequencias SET parar_em = ${plano.pararEm},

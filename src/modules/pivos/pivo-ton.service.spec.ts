@@ -289,6 +289,30 @@ describe('PivoTonService', () => {
     expect(e.fins).toEqual([['falhou', 'A TON não ligou: Condição de partida não OK: tensão (BI02) ou segurança (BI05) em 0']]);
   });
 
+  it('ligar: "já ligado" na repetição (ack do 1º envio perdido) com a TON partindo → segue como sucesso', async () => {
+    let ligou = false;
+    const { svc } = montar(LAB, (c) => {
+      if (c.startsWith('pivo ligar')) { ligou = true; return 'pivo_ja_ligado'; }
+      if (c === 'pivo status' && ligou) return 'pivo_st 1 1 600 nenhuma a0 r00 i0 x0 o03 b0';
+      return respostaPadrao(c);
+    });
+    const alvo = (await svc.alvo('PIV'))!;
+    const e = exec('SEQ00000000000000000000EEEE', 'girar_direita', IRR({ tipo: 'porTempo', minutos: 30 }));
+    setTimeout(() => svc.receberStatus('T', ST(2)), 1500);
+    await svc.executar(e.x as any, alvo);
+    expect(e.passos.some((m) => /1º envio do Ligar chegou/.test(m))).toBe(true);
+    expect(e.fins).toEqual([['concluida', undefined]]);
+  });
+
+  it('ligar: "já ligado" com a TON JÁ girando antes do Ligar → recusa de verdade', async () => {
+    const { svc } = montar(LAB, (c) => (c.startsWith('pivo ligar') ? 'pivo_ja_ligado' : respostaPadrao(c)));
+    const alvo = (await svc.alvo('PIV'))!;
+    svc.receberStatus('T', ST(2));
+    const e = exec('SEQ00000000000000000000FFFF', 'girar_direita', IRR({ tipo: 'porTempo', minutos: 30 }));
+    await svc.executar(e.x as any, alvo);
+    expect(e.fins).toEqual([['falhou', 'A TON não ligou: A TON já está com uma irrigação em curso']]);
+  });
+
   it('ligar: a TON parou na partida (pressão não subiu) encerra com o motivo', async () => {
     const { svc } = montar(LAB, respostaPadrao);
     const alvo = (await svc.alvo('PIV'))!;
