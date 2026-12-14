@@ -120,6 +120,7 @@ function tabelaVinculoAusente(e: unknown): boolean {
 export class PermissionScopeService {
   private cacheAcesso = new Map<string, { em: number; valor: AcessoOperador | null }>();
   private cacheConta = new Map<string, { em: number; valor: ContaGestor | null }>();
+  private cacheAdmin = new Map<string, { em: number; valor: string[] }>();
 
   constructor(private prisma: PrismaService) {}
 
@@ -200,8 +201,11 @@ export class PermissionScopeService {
   /** Esquece o acesso guardado (depois de gravar vínculo, para valer já). */
   invalidarAcesso(userId?: string | null): void {
     if (userId?.trim()) {
-      this.cacheAcesso.delete(userId.trim());
-      this.cacheConta.delete(userId.trim());
+      const id = userId.trim();
+      this.cacheAcesso.delete(id);
+      // A chave do cache de conta é `${id}:${papel}`.
+      for (const k of [...this.cacheConta.keys()]) if (k === id || k.startsWith(`${id}:`)) this.cacheConta.delete(k);
+      for (const k of [...this.cacheAdmin.keys()]) if (k === id) this.cacheAdmin.delete(k);
     } else {
       this.cacheAcesso.clear();
       this.cacheConta.clear();
@@ -216,6 +220,34 @@ export class PermissionScopeService {
    * Conta que o usuário administra (titular ou Administrador da conta).
    * `null` = o usuário não administra conta nenhuma (Aupus, operador, morador...).
    */
+  /**
+   * Plantas em que o usuário é Administrador, somando TODAS as contas (NEXON-224:
+   * um proprietário ou administrador pode ser Administrador em outra conta).
+   */
+  async plantasComoAdmin(userId: string): Promise<string[]> {
+    const id = userId?.trim();
+    if (!id) return [];
+    const c = this.cacheAdmin.get(id);
+    if (c && Date.now() - c.em < TTL_ACESSO_MS) return c.valor;
+    let valor: string[] = [];
+    try {
+      valor = (
+        await this.prisma.$queryRaw<Array<{ planta_id: string }>>`
+          SELECT DISTINCT TRIM(p.id) AS planta_id
+          FROM conta_usuarios m
+          JOIN contas c ON c.id = m.conta_id AND c.removido_em IS NULL AND c.ativo
+          JOIN conta_admin_plantas ap ON ap.conta_id = c.id AND ap.usuario_id = m.usuario_id
+          JOIN plantas p ON p.id = ap.planta_id AND p.proprietario_id = c.titular_id AND p.deleted_at IS NULL
+          WHERE m.usuario_id = ${id}::bpchar AND m.papel = 'admin' AND m.removido_em IS NULL`
+      ).map((r) => r.planta_id);
+    } catch (e) {
+      if (!tabelaContaAusente(e)) throw e;
+    }
+    this.cacheAdmin.set(id, { em: Date.now(), valor });
+    if (this.cacheAdmin.size > 500) this.cacheAdmin.clear();
+    return valor;
+  }
+
   async getConta(user?: ScopedUser | null): Promise<ContaGestor | null> {
     const id = user?.id?.trim();
     if (!id) return null;
@@ -359,9 +391,13 @@ export class PermissionScopeService {
       ).map((r) => r.id.trim());
 
     if (papel === 'operador') return comoOperador();
-    if (papel === 'proprietario') return comoProprietario();
-    // Administrador da conta: só as plantas alocadas a ele (ADR 0008).
-    if (papel === 'admin_conta') return (await this.getConta({ id, role: papel }))?.plantas ?? [];
+    // Proprietário: as plantas dele + as que administra em outras contas (NEXON-224).
+    if (papel === 'proprietario') {
+      const [proprias, admin] = await Promise.all([comoProprietario(), this.plantasComoAdmin(id)]);
+      return Array.from(new Set([...proprias, ...admin]));
+    }
+    // Administrador da conta: só as plantas alocadas a ele, em todas as contas (ADR 0008).
+    if (papel === 'admin_conta') return this.plantasComoAdmin(id);
     // Morador: nada além da própria recarga (o carregador resolve pelo cadastro de moradores).
     if (papel === 'morador') return [];
 

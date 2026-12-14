@@ -36,14 +36,31 @@ export interface UsuarioPorEmail {
   nome?: string;
   email?: string;
   telefone?: string | null;
-  /** Papel em que dá para adicionar; null = papel que esta tela não adiciona. */
+  /** Papel em que dá para adicionar (o primeiro de `papeis`); null = nenhum. */
   papel?: PapelNovoMembro | null;
+  /** Papéis em que ele pode entrar neste proprietário. */
+  papeis?: PapelNovoMembro[];
+  /** Papel que ele já tem no NexON, como a tela mostra. */
+  papelAtual?: 'proprietario' | 'admin' | 'operador' | 'morador' | null;
   /** Já é membro deste proprietário. */
   jaNaConta?: boolean;
   /** Quantos outros proprietários o usuário já tem. */
   outrosProprietarios?: number;
   podeAdicionar?: boolean;
   motivo?: string | null;
+}
+
+/**
+ * Em que papel um usuário que já existe pode entrar em outro proprietário
+ * (NEXON-224). Operador e morador entram no mesmo papel. Proprietário ou
+ * Administrador de outra conta entra como Administrador, só pela equipe Aupus:
+ * o papel global dele não muda e o acesso às plantas soma as contas.
+ */
+export function papeisParaExistente(papelExistente: Papel, papelReq: Papel): PapelNovoMembro[] {
+  if (papelExistente === 'operador') return ['operador'];
+  if (papelExistente === 'morador') return ['morador'];
+  if ((papelExistente === 'proprietario' || papelExistente === 'admin_conta') && isGlobal(papelReq)) return ['admin'];
+  return [];
 }
 
 const PAPEL_DO_MEMBRO: Record<PapelNovoMembro, { papel: Papel; naConta: PapelNaConta }> = {
@@ -252,7 +269,7 @@ export class ContasClienteService {
     let reaproveitado = false;
     if (existente) {
       const { papel } = await this.usuarios.papelDoUsuario(existente.id);
-      if (papel !== alvo.papel || dto.papel === 'admin') {
+      if (!papeisParaExistente(papel, papelReq).includes(dto.papel)) {
         throw new BadRequestException('Este e-mail já tem usuário no NexON com outro papel. Use outro e-mail ou fale com a Aupus.');
       }
       usuario = { id: existente.id.trim(), nome: existente.nome };
@@ -303,11 +320,15 @@ export class ContasClienteService {
     const contas = await this.repo.contasDoMembro(id);
     const jaNaConta = contas.some((c) => c.conta_id === conta.id);
     const outrosProprietarios = new Set(contas.filter((c) => c.conta_id !== conta.id).map((c) => c.conta_id)).size;
-    const papelTela: PapelNovoMembro | null = papel === 'operador' ? 'operador' : papel === 'morador' ? 'morador' : null;
+    const podeCriar = this.papeisNovos(papelReq);
+    const possiveis = papeisParaExistente(papel, papelReq);
+    const papeis = possiveis.filter((p) => podeCriar.includes(p));
+    const papelAtual =
+      papel === 'proprietario' ? 'proprietario' : papel === 'admin_conta' ? 'admin' : papel === 'operador' ? 'operador' : papel === 'morador' ? 'morador' : null;
     let motivo: string | null = null;
-    if (jaNaConta) motivo = 'Este usuário já está neste proprietário.';
-    else if (!papelTela) motivo = 'Este e-mail é de um administrador ou proprietário. Para dar acesso aqui, fale com a Aupus.';
-    else if (!this.papeisNovos(papelReq).includes(papelTela)) motivo = mensagemPapel(PAPEL_DO_MEMBRO[papelTela].papel);
+    if (jaNaConta) motivo = 'Já faz parte deste proprietário.';
+    else if (!possiveis.length) motivo = 'Este e-mail é de um administrador ou proprietário de outra conta. Para dar acesso aqui, fale com a Aupus.';
+    else if (!papeis.length) motivo = mensagemPapel(PAPEL_DO_MEMBRO[possiveis[0]].papel);
     // Fora do que dá para adicionar: só o motivo, sem dados de quem é de outro proprietário.
     if (motivo) return { existe: true, podeAdicionar: false, motivo, jaNaConta };
     return {
@@ -316,7 +337,9 @@ export class ContasClienteService {
       nome: u.nome,
       email: u.email,
       telefone: u.telefone ?? null,
-      papel: papelTela,
+      papel: papeis[0] ?? null,
+      papeis,
+      papelAtual,
       jaNaConta,
       outrosProprietarios,
       podeAdicionar: !motivo,

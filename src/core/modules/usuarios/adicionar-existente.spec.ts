@@ -1,5 +1,5 @@
 import { BadRequestException, ForbiddenException } from '@nestjs/common';
-import { ContasClienteService } from './contas-cliente.service';
+import { ContasClienteService, papeisParaExistente } from './contas-cliente.service';
 
 /** NEXON-224: adicionar no proprietário um usuário que já existe em outro. */
 describe('adicionar usuário existente (NEXON-224)', () => {
@@ -47,6 +47,32 @@ describe('adicionar usuário existente (NEXON-224)', () => {
     expect(r.motivo).toMatch(/Aupus/);
     expect(r.nome).toBeUndefined();
     expect(r.telefone).toBeUndefined();
+  });
+
+  it('em que papel o usuário existente entra', () => {
+    expect(papeisParaExistente('operador', 'proprietario')).toEqual(['operador']);
+    expect(papeisParaExistente('morador', 'admin_conta')).toEqual(['morador']);
+    expect(papeisParaExistente('proprietario', 'proprietario')).toEqual([]);
+    expect(papeisParaExistente('admin_conta', 'admin_conta')).toEqual([]);
+    expect(papeisParaExistente('proprietario', 'admin')).toEqual(['admin']);
+    expect(papeisParaExistente('admin_conta', 'analista_automacao')).toEqual(['admin']);
+    expect(papeisParaExistente('operador', 'admin')).toEqual(['operador']);
+  });
+
+  it('equipe Aupus adiciona proprietário de outra conta como Administrador', async () => {
+    const { svc, repo } = montar({ papel: 'proprietario', contas: [{ conta_id: 'C1', papel: 'titular' }] });
+    repo.definirPlantasAdmin = jest.fn().mockResolvedValue(undefined);
+    const aupus = { id: 'A1', nome: 'Aupus', role: 'admin' } as any;
+    const busca = await svc.buscarPorEmail('C2', 'joao@x.com', aupus);
+    expect(busca).toMatchObject({ podeAdicionar: true, papeis: ['admin'], papelAtual: 'proprietario' });
+    await svc.criarMembro('C2', { nome: 'João', email: 'joao@x.com', papel: 'admin', plantaIds: ['P1'] }, aupus);
+    expect(repo.incluirMembro).toHaveBeenCalledWith('C2', expect.objectContaining({ id: 'U1' }), 'admin', aupus, ['P1']);
+    expect(repo.definirPlantasAdmin).toHaveBeenCalled();
+  });
+
+  it('proprietário não adiciona outro proprietário como administrador', async () => {
+    const { svc } = montar({ papel: 'proprietario' });
+    await expect(svc.criarMembro('C2', { nome: 'João', email: 'joao@x.com', papel: 'admin', plantaIds: ['P1'] }, req)).rejects.toBeInstanceOf(BadRequestException);
   });
 
   it('quem não pode cadastrar não busca', async () => {
