@@ -1,6 +1,7 @@
 import { pbkdf2Sync } from 'crypto';
 import {
   MqttCredenciaisService,
+  conflitoDeTopico,
   hashMosquitto,
   localizarConfigMqtt,
   usuarioMqttDaTon,
@@ -17,7 +18,7 @@ const CONFIG_H = [
 
 const SEGREDO = 'x'.repeat(40);
 
-function montar(opts: { topico?: string | null; linha?: any; env?: Record<string, string>; outraTon?: string } = {}) {
+function montar(opts: { topico?: string | null; linha?: any; env?: Record<string, string>; ocupados?: any[]; creds?: any[] } = {}) {
   const env: Record<string, string> = { MQTT_CRED_SECRET: SEGREDO, MQTT_BROKER_SYNC_TOKEN: 't'.repeat(40), ...opts.env };
   const config: any = { get: (k: string) => env[k] };
   // Banco de mentira com uma linha só: o serviço relê depois de gravar.
@@ -34,7 +35,9 @@ function montar(opts: { topico?: string | null; linha?: any; env?: Record<string
     return Promise.resolve(1);
   });
   const queryRaw = jest.fn().mockImplementation((sql: TemplateStringsArray) => {
-    if (sql.join('?').includes('starts_with')) return Promise.resolve(opts.outraTon ? [{ t: opts.outraTon }] : []);
+    const q = sql.join('?');
+    if (q.includes("ILIKE 'TON%'")) return Promise.resolve(opts.ocupados ?? []);
+    if (q.includes('interval')) return Promise.resolve(opts.creds ?? []);
     return Promise.resolve(linha ? [linha] : []);
   });
   const prisma: any = {
@@ -114,10 +117,12 @@ describe('MqttCredenciaisService.injetar', () => {
     expect(executeRaw).toHaveBeenCalledTimes(1);
   });
 
-  it('senha guardada que não decifra (chave trocada) é regerada', async () => {
-    const { svc } = montar({ linha: { usuario: 'ton-t1aaaaaa', senha_cifrada: 'v1.a.b.c', topico_base: 'AUPUS/GO/SEDE/RELE', topico_anterior: null } });
+  it('senha guardada que não decifra (chave trocada): não regera (derrubaria a TON em campo)', async () => {
+    const { svc, executeRaw } = montar({ linha: { usuario: 'ton-t1aaaaaa', senha_cifrada: 'v1.a.b.c', topico_base: 'AUPUS/GO/SEDE/RELE', topico_anterior: null } });
     const r = await svc.injetar('T1aaaaaa', files);
-    expect(r.credencial.mudanca).toBe('regerada');
+    expect(r.credencial.status).toBe('chave_trocada');
+    expect(r.files).toBe(files);
+    expect(executeRaw).not.toHaveBeenCalled();
   });
 
   it('duas compilações ao mesmo tempo: a segunda usa a senha que ficou no banco', async () => {
@@ -128,7 +133,8 @@ describe('MqttCredenciaisService.injetar', () => {
     const linhaOutra = outra.linhaAtual();
     let primeiraLeitura = true;
     (svc as any).prisma.$queryRaw = jest.fn().mockImplementation((sql: TemplateStringsArray) => {
-      if (sql.join('?').includes('starts_with')) return Promise.resolve([]);
+      const q = sql.join('?');
+      if (q.includes("ILIKE 'TON%'") || q.includes('interval')) return Promise.resolve([]);
       if (primeiraLeitura) { primeiraLeitura = false; return Promise.resolve([]); }
       return Promise.resolve([linhaOutra]);
     });
@@ -138,12 +144,13 @@ describe('MqttCredenciaisService.injetar', () => {
     expect(r.credencial.mudanca).toBeUndefined();
   });
 
-  it('credencial revogada ganha senha nova', async () => {
+  it('credencial revogada não volta sozinha', async () => {
     const primeiro = montar();
     await primeiro.svc.injetar('T1aaaaaa', files);
-    const { svc } = montar({ linha: { ...primeiro.linhaAtual(), revogada: true } });
+    const { svc, executeRaw } = montar({ linha: { ...primeiro.linhaAtual(), revogada: true } });
     const r = await svc.injetar('T1aaaaaa', files);
-    expect(r.credencial).toMatchObject({ status: 'ok', mudanca: 'regerada' });
+    expect(r.credencial.status).toBe('revogado');
+    expect(executeRaw).not.toHaveBeenCalled();
   });
 
   it('erro no banco: firmware segue anônimo e a compilação continua', async () => {
@@ -174,7 +181,10 @@ describe('MqttCredenciaisService.injetar', () => {
   });
 
   it('tópico que cobre (ou fica dentro de) outra TON: anônimo, sem credencial', async () => {
-    const { svc, executeRaw } = montar({ outraTon: 'AUPUS/GO/SEDE/RELE/OUTRA' });
+    const { svc, executeRaw } = montar({ ocupados: [
+      { id: 'T1aaaaaa', topico: 'AUPUS/GO/SEDE/RELE', ton: true, planta: 'P1' },
+      { id: 'T2bbbbbb', topico: 'AUPUS/GO/SEDE/RELE/OUTRA', ton: true, planta: 'P2' },
+    ] });
     const r = await svc.injetar('T1aaaaaa', files);
     expect(r.credencial.status).toBe('topico_sobreposto');
     expect(r.files).toBe(files);
@@ -188,18 +198,44 @@ describe('MqttCredenciaisService.injetar', () => {
   });
 });
 
+describe('conflitoDeTopico', () => {
+  const dono = { id: 'T1', planta: 'P1' };
+  it.each([
+    ['outra TON dentro do nosso tópico', { equipamentoId: 'T2', topico: 'A/B/C', ton: true, planta: 'P1' }, 'A/B/C'],
+    ['nosso tópico dentro do de outra TON', { equipamentoId: 'T2', topico: 'A', ton: true, planta: 'P1' }, 'A'],
+    ['outra TON com o mesmo tópico', { equipamentoId: 'T2', topico: 'A/B', ton: true, planta: 'P1' }, 'A/B'],
+    ['medidor de outra planta dentro do nosso tópico', { equipamentoId: 'M9', topico: 'A/B/med_1/data', ton: false, planta: 'P2' }, 'A/B/med_1/data'],
+    ['medidor da mesma planta (da própria TON)', { equipamentoId: 'M1', topico: 'A/B/med_1/data', ton: false, planta: 'P1' }, null],
+    ['pivô da mesma planta no mesmo tópico', { equipamentoId: 'V1', topico: 'A/B', ton: false, planta: 'P1' }, null],
+    ['satélite LoRa do próprio gateway', { equipamentoId: 'S1', topico: 'A/B/satellite/98:A3', ton: true, planta: 'P1' }, null],
+    ['tópico só com prefixo em comum de texto', { equipamentoId: 'T2', topico: 'A/BC', ton: true, planta: 'P2' }, null],
+  ])('%s', (_n, o, esperado) => {
+    expect(conflitoDeTopico('A/B', dono, [o])).toBe(esperado);
+  });
+  it('modo Simular compara também sem o TESTE/', () => {
+    expect(conflitoDeTopico('TESTE/A/B', dono, [{ equipamentoId: 'T2', topico: 'A/B/C', ton: true, planta: 'P1' }])).toBe('A/B/C');
+  });
+});
+
 describe('MqttCredenciaisService broker', () => {
-  it('lista usuário, hash e tópicos (atual + anterior), sem linha fora do padrão', async () => {
-    const { svc, queryRaw } = montar();
-    queryRaw.mockResolvedValueOnce([
-      { usuario: 'ton-t1aaaaaa', senha_hash: '$7$101$a$b', topico_base: 'A/B', topico_anterior: 'A/C' },
-      { usuario: 'ton-t2aaaaaa', senha_hash: '$7$101$a$b', topico_base: 'A/#', topico_anterior: null },
-      { usuario: 'root', senha_hash: '$7$101$a$b', topico_base: 'A/D', topico_anterior: null },
-      { usuario: 'ton-t3aaaaaa', senha_hash: '$7$101$a$b', topico_base: 'A/E', topico_anterior: 'A/E' },
-    ]);
+  it('lista usuário, hash e tópicos; tira tópico fora do padrão ou sobreposto', async () => {
+    const h = '$7$101$a$b';
+    const { svc } = montar({
+      ocupados: [
+        { id: 'T1aaaaaa', topico: 'A/B', ton: true, planta: 'P1' },
+        { id: 'T4aaaaaa', topico: 'X/Y/Z', ton: true, planta: 'P2' },
+      ],
+      creds: [
+        { id: 'T1aaaaaa', usuario: 'ton-t1aaaaaa', senha_hash: h, topico_base: 'A/B', topico_anterior: 'A/C' },
+        { id: 'T2aaaaaa', usuario: 'ton-t2aaaaaa', senha_hash: h, topico_base: 'A/#', topico_anterior: null },
+        { id: 'R', usuario: 'root', senha_hash: h, topico_base: 'A/D', topico_anterior: null },
+        { id: 'T3aaaaaa', usuario: 'ton-t3aaaaaa', senha_hash: h, topico_base: 'A/E', topico_anterior: 'A/E' },
+        { id: 'T5aaaaaa', usuario: 'ton-t5aaaaaa', senha_hash: h, topico_base: 'X/Y', topico_anterior: null },
+      ],
+    });
     expect(await svc.listarParaBroker()).toEqual([
-      { usuario: 'ton-t1aaaaaa', hash: '$7$101$a$b', topicos: ['A/B', 'A/C'] },
-      { usuario: 'ton-t3aaaaaa', hash: '$7$101$a$b', topicos: ['A/E'] },
+      { usuario: 'ton-t1aaaaaa', hash: h, topicos: ['A/B', 'A/C'] },
+      { usuario: 'ton-t3aaaaaa', hash: h, topicos: ['A/E'] },
     ]);
   });
 

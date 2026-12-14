@@ -32,14 +32,16 @@ export type StatusCredencial =
   | 'topico_divergente' // MQTT_TOPIC_BASE do firmware ≠ tópico do equipamento
   | 'topico_invalido' // tópico com caractere que a ACL não aceita
   | 'topico_sobreposto' // tópico dentro do de outra TON (ou ao contrário): a ACL daria acesso a ela
+  | 'revogado' // credencial revogada à mão: não volta sozinha
+  | 'chave_trocada' // senha guardada não decifra (MQTT_CRED_SECRET trocado): não regera sozinha
   | 'erro'; // falha ao gravar a credencial (ex.: SQL não aplicado): segue anônimo
 
 export interface ResultadoCredencial {
   status: StatusCredencial;
   usuario?: string;
   topicoBase?: string;
-  /** 'criada' | 'regerada' | 'topico_alterado' quando a credencial mudou nesta compilação. */
-  mudanca?: 'criada' | 'regerada' | 'topico_alterado';
+  /** 'criada' | 'topico_alterado' quando a credencial mudou nesta compilação. */
+  mudanca?: 'criada' | 'topico_alterado';
   topicoAnterior?: string | null;
   /** Só para o OTA conferir no broker antes de publicar. Nunca devolver ao cliente. */
   senha?: string;
@@ -51,6 +53,48 @@ interface LinhaCredencial {
   topico_base: string;
   topico_anterior: string | null;
   revogada: boolean;
+}
+
+interface LinhaBroker {
+  id: string;
+  usuario: string;
+  senha_hash: string;
+  topico_base: string;
+  topico_anterior: string | null;
+}
+
+class CredencialIndisponivel extends Error {
+  constructor(readonly status: 'revogado' | 'chave_trocada', msg: string) {
+    super(msg);
+  }
+}
+
+export interface TopicoOcupado {
+  equipamentoId: string;
+  topico: string;
+  /** TON (ou credencial de TON): ocupa o tópico como dona, de qualquer planta. */
+  ton: boolean;
+  planta: string | null;
+}
+
+/**
+ * A ACL dá `<t>/#` à TON `dono`. Devolve o tópico de outro equipamento que ela alcançaria (ou que
+ * alcançaria o dela), ou null. Não conta: equipamento da mesma planta que não é TON (medidor, pivô e
+ * bomba da própria TON moram em `<base>/...` ou dividem o tópico) e `<t>/satellite/...` (satélites
+ * LoRa que o próprio gateway republica). `TESTE/<t>` é comparado também sem o prefixo.
+ */
+export function conflitoDeTopico(t: string, dono: { id: string; planta: string | null }, ocupados: TopicoOcupado[]): string | null {
+  const formas = t.startsWith('TESTE/') ? [t, t.slice(6)] : [t];
+  for (const o of ocupados) {
+    if (o.equipamentoId === dono.id) continue;
+    const alheio = o.ton || o.planta !== dono.planta;
+    if (!alheio) continue;
+    for (const x of formas) {
+      if (o.topico === x || x.startsWith(`${o.topico}/`)) return o.topico;
+      if (o.topico.startsWith(`${x}/`) && !o.topico.startsWith(`${x}/satellite/`)) return o.topico;
+    }
+  }
+  return null;
 }
 
 export function usuarioMqttDaTon(equipamentoId: string): string {
@@ -99,7 +143,7 @@ export class MqttCredenciaisService {
     return `v1.${iv.toString('base64url')}.${c.getAuthTag().toString('base64url')}.${ct.toString('base64url')}`;
   }
 
-  /** '' se não decifra (chave trocada): a credencial é regerada na próxima compilação. */
+  /** '' se não decifra (chave trocada). */
   private decifrar(cifrado: string | null | undefined): string {
     const [ver, iv, tag, ct] = (cifrado ?? '').split('.');
     if (ver !== 'v1' || !iv || !tag || ct === undefined) return '';
@@ -140,15 +184,17 @@ export class MqttCredenciaisService {
 
     let cred: Awaited<ReturnType<MqttCredenciaisService['garantir']>>;
     try {
-      const outra = await this.sobreposicao(id, topico, cfg.base);
+      const { ocupados, plantaDe } = await this.mapaDeTopicos();
+      const outra = conflitoDeTopico(cfg.base, { id, planta: plantaDe.get(id) ?? null }, ocupados);
       if (outra) {
-        this.logger.warn(`[mqtt-cred] ${id}: tópico "${cfg.base}" sobrepõe "${outra}" de outra TON; segue anônimo`);
+        this.logger.warn(`[mqtt-cred] ${id}: tópico "${cfg.base}" sobrepõe "${outra}" de outro equipamento; segue anônimo`);
         return { files, credencial: { status: 'topico_sobreposto', topicoBase: cfg.base } };
       }
       cred = await this.garantir(id, cfg.base);
     } catch (e) {
-      this.logger.error(`[mqtt-cred] ${id}: credencial não gravada, firmware segue anônimo: ${(e as Error).message}`);
-      return { files, credencial: { status: 'erro', topicoBase: cfg.base } };
+      const status = e instanceof CredencialIndisponivel ? e.status : 'erro';
+      this.logger.error(`[mqtt-cred] ${id}: sem credencial (${status}), firmware segue anônimo: ${(e as Error).message}`);
+      return { files, credencial: { status, topicoBase: cfg.base } };
     }
     const conteudo = files[cfg.arquivo]
       .replace(DEF_USER_RE, `#define MQTT_USER           "${cred.usuario}"`)
@@ -157,31 +203,42 @@ export class MqttCredenciaisService {
   }
 
   /**
-   * A ACL dá `<base>/#`: se o tópico de outra TON estiver dentro dele (ou o dela contiver o nosso),
-   * esta TON leria e comandaria a outra. Exceção: `<base>/satellite/...` são os satélites LoRa que
-   * este gateway republica (não entram no MQTT).
+   * Tudo que ocupa tópico hoje: equipamentos com tópico (com a planta) e as credenciais ativas das
+   * TONs (tópico atual e o anterior ainda válido). Base da checagem de sobreposição.
    */
-  private async sobreposicao(id: string, topico: string, base: string): Promise<string | null> {
-    const r = await this.prisma.$queryRaw<Array<{ t: string }>>`
-      SELECT TRIM(topico_mqtt) AS t FROM equipamentos
-      WHERE deleted_at IS NULL AND id <> ${id}::bpchar AND tipo_equipamento ILIKE 'TON%'
-        AND COALESCE(TRIM(topico_mqtt), '') <> ''
-        AND (TRIM(topico_mqtt) = ${topico}
-             OR starts_with(${topico}, TRIM(topico_mqtt) || '/')
-             OR (starts_with(TRIM(topico_mqtt), ${topico} || '/')
-                 AND NOT starts_with(TRIM(topico_mqtt), ${topico} || '/satellite/')))
-      UNION ALL
-      SELECT topico_base AS t FROM mqtt_credenciais
-      WHERE equipamento_id <> ${id}::bpchar AND revogado_em IS NULL
-        AND (topico_base = ${base} OR starts_with(${base}, topico_base || '/') OR starts_with(topico_base, ${base} || '/'))
-      LIMIT 1`;
-    return r[0]?.t ?? null;
+  private async mapaDeTopicos(): Promise<{ ocupados: TopicoOcupado[]; plantaDe: Map<string, string | null>; creds: LinhaBroker[] }> {
+    const eqs = await this.prisma.$queryRaw<Array<{ id: string; topico: string; ton: boolean; planta: string | null }>>`
+      SELECT TRIM(e.id) AS id, TRIM(e.topico_mqtt) AS topico, (e.tipo_equipamento ILIKE 'TON%') AS ton, TRIM(pl.id) AS planta
+      FROM equipamentos e
+      LEFT JOIN equipamentos pai ON pai.id = e.equipamento_pai_id
+      LEFT JOIN unidades un ON un.id = COALESCE(e.unidade_id, pai.unidade_id)
+      LEFT JOIN plantas pl ON pl.id = un.planta_id
+      WHERE e.deleted_at IS NULL AND COALESCE(TRIM(e.topico_mqtt), '') <> ''`;
+    const creds = await this.prisma.$queryRaw<LinhaBroker[]>`
+      SELECT TRIM(c.equipamento_id) AS id, c.usuario, c.senha_hash, c.topico_base,
+             CASE WHEN c.atualizado_em > now() - interval '7 days' THEN c.topico_anterior END AS topico_anterior
+      FROM mqtt_credenciais c
+      JOIN equipamentos e ON e.id = c.equipamento_id
+      WHERE c.revogado_em IS NULL AND e.deleted_at IS NULL
+      ORDER BY c.usuario`;
+    const plantaDe = new Map(eqs.map((e) => [e.id, e.planta] as const));
+    const ocupados: TopicoOcupado[] = eqs.map((e) => ({
+      equipamentoId: e.id, topico: e.topico.replace(/\/+$/, ''), ton: !!e.ton, planta: e.planta,
+    }));
+    for (const c of creds) {
+      for (const t of [c.topico_base, c.topico_anterior]) {
+        if (t) ocupados.push({ equipamentoId: c.id, topico: t, ton: true, planta: plantaDe.get(c.id) ?? null });
+      }
+    }
+    return { ocupados, plantaDe, creds };
   }
 
   /**
-   * Cria (ou reaproveita) a credencial da TON e acompanha a troca de tópico base.
-   * Duas compilações ao mesmo tempo: só uma grava (INSERT ... DO NOTHING / UPDATE condicional) e
-   * as duas usam o que ficou no banco, para o firmware nunca levar uma senha que o broker não terá.
+   * Cria ou reaproveita a credencial da TON e acompanha a troca de tópico base. Nunca regera
+   * sozinha (senha nova derrubaria a TON em campo antes de ela receber o firmware novo):
+   * - não decifra (MQTT_CRED_SECRET trocado) → erro `chave_trocada`;
+   * - revogada → `revogado`, não reativa.
+   * Duas compilações ao mesmo tempo: INSERT ... DO NOTHING e as duas usam o que ficou no banco.
    */
   private async garantir(
     equipamentoId: string,
@@ -192,44 +249,38 @@ export class MqttCredenciaisService {
       SELECT usuario, senha_cifrada, topico_base, topico_anterior, revogado_em IS NOT NULL AS revogada
       FROM mqtt_credenciais WHERE equipamento_id = ${equipamentoId}::bpchar`)[0];
     const atual = await ler();
-    const senhaAtual = atual && !atual.revogada ? this.decifrar(atual.senha_cifrada) : '';
 
-    if (atual && senhaAtual) {
-      if (atual.topico_base === base) return { usuario, senha: senhaAtual };
-      // Tópico mudou: a ACL mantém o anterior até a próxima troca (a TON roda o firmware velho até o OTA terminar).
+    if (atual) {
+      if (atual.revogada) throw new CredencialIndisponivel('revogado', 'credencial revogada');
+      const senha = this.decifrar(atual.senha_cifrada);
+      if (!senha) throw new CredencialIndisponivel('chave_trocada', 'senha guardada não decifra com o MQTT_CRED_SECRET atual');
+      if (atual.topico_base === base) return { usuario, senha };
+      // Tópico mudou: a ACL mantém o anterior por 7 dias (a TON roda o firmware velho até o OTA terminar).
       await this.prisma.$executeRaw`
         UPDATE mqtt_credenciais SET topico_anterior = topico_base, topico_base = ${base}, atualizado_em = now()
         WHERE equipamento_id = ${equipamentoId}::bpchar AND topico_base <> ${base}`;
-      return { usuario, senha: senhaAtual, mudanca: 'topico_alterado', topicoAnterior: atual.topico_base };
+      return { usuario, senha, mudanca: 'topico_alterado', topicoAnterior: atual.topico_base };
     }
 
     // 18 bytes → 24 caracteres base64url (A-Z a-z 0-9 - _): cabe no #define sem escape.
     const senha = randomBytes(18).toString('base64url');
-    if (!atual) {
-      await this.prisma.$executeRaw`
-        INSERT INTO mqtt_credenciais (equipamento_id, usuario, senha_cifrada, senha_hash, topico_base)
-        VALUES (${equipamentoId}::bpchar, ${usuario}, ${this.cifrar(senha)}, ${hashMosquitto(senha)}, ${base})
-        ON CONFLICT (equipamento_id) DO NOTHING`;
-    } else {
-      // Revogada ou não decifra (chave trocada): senha nova, só se ninguém trocou antes.
-      await this.prisma.$executeRaw`
-        UPDATE mqtt_credenciais SET usuario = ${usuario}, senha_cifrada = ${this.cifrar(senha)},
-          senha_hash = ${hashMosquitto(senha)}, topico_anterior = NULLIF(topico_base, ${base}),
-          topico_base = ${base}, revogado_em = NULL, atualizado_em = now()
-        WHERE equipamento_id = ${equipamentoId}::bpchar AND senha_cifrada = ${atual.senha_cifrada}`;
-    }
+    await this.prisma.$executeRaw`
+      INSERT INTO mqtt_credenciais (equipamento_id, usuario, senha_cifrada, senha_hash, topico_base)
+      VALUES (${equipamentoId}::bpchar, ${usuario}, ${this.cifrar(senha)}, ${hashMosquitto(senha)}, ${base})
+      ON CONFLICT (equipamento_id) DO NOTHING`;
     const final = await ler();
     const senhaFinal = final && !final.revogada ? this.decifrar(final.senha_cifrada) : '';
     if (!senhaFinal) throw new Error(`credencial MQTT de ${equipamentoId} não gravou`);
     if (senhaFinal !== senha) return { usuario, senha: senhaFinal }; // outra compilação gravou primeiro
-    return { usuario, senha, mudanca: atual ? 'regerada' : 'criada', topicoAnterior: atual?.topico_base ?? null };
+    return { usuario, senha, mudanca: 'criada', topicoAnterior: null };
   }
 
   /**
-   * Confere no broker que a TON vai conseguir entrar com essa senha antes de mandar o firmware
-   * (o broker sincroniza a cada minuto). Tenta até `prazoMs`.
+   * Antes de mandar o firmware: o broker já aceita a senha E a ACL já libera `<base>/#` para ela
+   * (o broker sincroniza a cada minuto; na troca de tópico a senha já existe, mas a ACL ainda não).
+   * Tenta até `prazoMs`.
    */
-  async aguardarNoBroker(usuario: string, senha: string, prazoMs = 150_000): Promise<boolean> {
+  async aguardarNoBroker(usuario: string, senha: string, base: string, prazoMs = 90_000): Promise<boolean> {
     const host = this.config.get<string>('MQTT_HOST') || 'localhost';
     const port = Number(this.config.get<string>('MQTT_PORT') || 1883);
     const fim = Date.now() + prazoMs;
@@ -250,9 +301,23 @@ export class MqttCredenciaisService {
           c.end(true);
           resolve(r);
         };
-        c.once('connect', () => fim1(true));
+        // Mosquitto 2.0 aceita a inscrição mesmo com a ACL negando (só não entrega): a prova é
+        // publicar e receber a própria mensagem em <base>/...
+        const sonda = `${base}/nexon-acl-check/${randomBytes(4).toString('hex')}`;
+        const nonce = randomBytes(8).toString('hex');
+        c.on('message', (topico, msg) => {
+          if (topico === sonda && msg.toString() === nonce) fim1(true);
+        });
+        c.once('connect', () => {
+          c.subscribe(sonda, { qos: 1 }, (err) => {
+            if (err) return fim1(false);
+            c.publish(sonda, nonce, { qos: 1 });
+            setTimeout(() => fim1(false), 3_000).unref();
+          });
+        });
         c.once('error', () => fim1(false));
         c.once('close', () => fim1(false));
+        setTimeout(() => fim1(false), 12_000).unref();
       });
       if (ok) return true;
       if (Date.now() + 10_000 > fim) return false;
@@ -260,23 +325,29 @@ export class MqttCredenciaisService {
     }
   }
 
-  /** O que o broker precisa: usuário, hash e tópicos liberados. Linha fora do padrão fica de fora. */
+  /**
+   * O que o broker precisa: usuário, hash e tópicos liberados. É a palavra final da ACL: refaz a
+   * checagem de sobreposição a cada minuto (pega corrida entre compilações e tópico trocado
+   * depois). Tópico que sobrepõe outro equipamento sai da lista; usuário sem tópico sai também.
+   */
   async listarParaBroker(): Promise<Array<{ usuario: string; hash: string; topicos: string[] }>> {
-    const linhas = await this.prisma.$queryRaw<Array<{ usuario: string; senha_hash: string; topico_base: string; topico_anterior: string | null }>>`
-      SELECT c.usuario, c.senha_hash, c.topico_base, c.topico_anterior
-      FROM mqtt_credenciais c
-      JOIN equipamentos e ON e.id = c.equipamento_id
-      WHERE c.revogado_em IS NULL AND e.deleted_at IS NULL
-      ORDER BY c.usuario`;
-    return linhas
-      .filter((l) => USUARIO_RE.test(l.usuario) && TOPICO_BASE_RE.test(l.topico_base))
-      .map((l) => ({
-        usuario: l.usuario,
-        hash: l.senha_hash,
-        topicos: [l.topico_base, l.topico_anterior].filter(
-          (t): t is string => !!t && TOPICO_BASE_RE.test(t),
-        ).filter((t, i, a) => a.indexOf(t) === i),
-      }));
+    const { ocupados, plantaDe, creds } = await this.mapaDeTopicos();
+    const saida: Array<{ usuario: string; hash: string; topicos: string[] }> = [];
+    for (const c of creds) {
+      if (!USUARIO_RE.test(c.usuario)) continue;
+      const topicos: string[] = [];
+      for (const t of [c.topico_base, c.topico_anterior]) {
+        if (!t || !TOPICO_BASE_RE.test(t) || topicos.includes(t)) continue;
+        const outra = conflitoDeTopico(t, { id: c.id, planta: plantaDe.get(c.id) ?? null }, ocupados);
+        if (outra) {
+          this.logger.warn(`[mqtt-cred] ${c.usuario}: "${t}" sobrepõe "${outra}"; fora da ACL`);
+          continue;
+        }
+        topicos.push(t);
+      }
+      if (topicos.length) saida.push({ usuario: c.usuario, hash: c.senha_hash, topicos });
+    }
+    return saida;
   }
 
   /** Token do broker (`MQTT_BROKER_SYNC_TOKEN`, ≥ 32 caracteres), comparado em tempo constante. */

@@ -35,9 +35,13 @@ grep "New client connected" /var/log/mosquitto/mosquitto.log | grep -v ", u'" | 
 
 ## Fechar o anônimo (só depois que todas as TONs entrarem com usuário)
 
+0. Trocar a senha de todas as TONs (as da transição passaram por `<base>/ota/cmd`, que o anônimo
+   lê, e o .bin ficou público por até 6 h). Exige credencial "pendente" (senha nova só vai para o
+   broker depois que a TON confirma o OTA): ainda não existe, ver card de fechamento.
 1. `acl.base`: apagar as linhas antes de `user root` (regra dos anônimos).
 2. `conf.d/default.conf`: `allow_anonymous false` no listener 1883 e no 8883.
-3. `systemctl reload mosquitto` e conferir de fora: `mosquitto_sub -h <broker> -t '#'` precisa dar `not authorised`.
+3. `.env` da API: `MQTT_EXIGE_CREDENCIAL=true` (firmware sem usuário passa a ser recusado).
+4. `systemctl reload mosquitto` e conferir de fora: `mosquitto_sub -h <broker> -t '#'` precisa dar `not authorised`.
 
 Antes disso, dar usuário a quem não é TON: inversores `INV-xxxx` (datalogger de terceiro),
 clientes `go` e `2`, `aupus-staging-ponte-*` e o firmware de bancada (`AUPUS_TESTE/#`).
