@@ -2130,9 +2130,10 @@ export class EquipamentosService {
       LEFT JOIN unidades un ON un.id = COALESCE(o.unidade_id, pai.unidade_id)
       WHERE o.deleted_at IS NULL
         AND (${alvo.id ?? null}::text IS NULL OR o.id <> ${alvo.id ?? null}::bpchar)
-        AND (lower(trim(o.topico_mqtt)) = lower(${tSem})
-             OR starts_with(lower(trim(o.topico_mqtt)), lower(${tSem}) || '/')
-             OR starts_with(lower(${tSem}), lower(trim(o.topico_mqtt)) || '/'))`;
+        AND COALESCE(trim(o.topico_mqtt), '') <> ''
+        AND (regexp_replace(lower(trim(o.topico_mqtt)), '^teste/', '') = lower(${tSem})
+             OR starts_with(regexp_replace(lower(trim(o.topico_mqtt)), '^teste/', ''), lower(${tSem}) || '/')
+             OR starts_with(lower(${tSem}), regexp_replace(lower(trim(o.topico_mqtt)), '^teste/', '') || '/'))`;
     // Tópicos de ACL das TONs (usuário MQTT próprio, NEXON-208), inclusive o anterior ainda válido.
     const acl = await this.prisma.$queryRaw<Array<{ planta_id: string | null }>>`
       SELECT TRIM(un.planta_id) AS planta_id
@@ -2146,7 +2147,7 @@ export class EquipamentosService {
         AND (${alvo.id ?? null}::text IS NULL OR c.equipamento_id <> ${alvo.id ?? null}::bpchar)
         AND (lower(v.tp) = lower(${tSem})
              OR starts_with(lower(v.tp), lower(${tSem}) || '/')
-             OR starts_with(lower(${tSem}), lower(v.tp) || '/'))`.catch(() => []);
+             OR starts_with(lower(${tSem}), lower(v.tp) || '/'))`;
     if ([...outros, ...acl].some((o) => (o.planta_id ?? null) !== plantaAlvo)) {
       throw new ConflictException('Este tópico MQTT já é de um equipamento de outra planta (ou fica dentro ou por cima do tópico dele).');
     }
