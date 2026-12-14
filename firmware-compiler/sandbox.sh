@@ -27,9 +27,12 @@ chmod 700 "$HOME_FW"
 
 if [ ! -e "$HOME_FW/.platformio" ] && [ ! -L "$HOME_FW/.platformio" ] && [ -d /root/.platformio ]; then
   echo "copiando /root/.platformio para $HOME_FW/.platformio"
-  cp -a /root/.platformio "$HOME_FW/.platformio.novo"
-  chown -R -P "$USUARIO:$USUARIO" "$HOME_FW/.platformio.novo"
-  mv -T "$HOME_FW/.platformio.novo" "$HOME_FW/.platformio"
+  # Cópia montada em pasta do root (/home, mesmo disco) e só depois movida para a home dele.
+  NOVO="$(mktemp -d /home/.platformio-fwbuild.XXXXXX)"
+  cp -a /root/.platformio/. "$NOVO/"
+  chown -R -P "$USUARIO:$USUARIO" "$NOVO"
+  chmod 755 "$NOVO"
+  mv -T "$NOVO" "$HOME_FW/.platformio"
 fi
 
 # artifacts/ fica dentro de pasta do root (o fwbuild não troca a pasta): só a pasta muda de
