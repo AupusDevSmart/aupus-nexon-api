@@ -17,7 +17,7 @@ const CONFIG_H = [
 
 const SEGREDO = 'x'.repeat(40);
 
-function montar(opts: { topico?: string | null; linha?: any; env?: Record<string, string> } = {}) {
+function montar(opts: { topico?: string | null; linha?: any; env?: Record<string, string>; outraTon?: string } = {}) {
   const env: Record<string, string> = { MQTT_CRED_SECRET: SEGREDO, MQTT_BROKER_SYNC_TOKEN: 't'.repeat(40), ...opts.env };
   const config: any = { get: (k: string) => env[k] };
   // Banco de mentira com uma linha só: o serviço relê depois de gravar.
@@ -33,7 +33,10 @@ function montar(opts: { topico?: string | null; linha?: any; env?: Record<string
     }
     return Promise.resolve(1);
   });
-  const queryRaw = jest.fn().mockImplementation(() => Promise.resolve(linha ? [linha] : []));
+  const queryRaw = jest.fn().mockImplementation((sql: TemplateStringsArray) => {
+    if (sql.join('?').includes('starts_with')) return Promise.resolve(opts.outraTon ? [{ t: opts.outraTon }] : []);
+    return Promise.resolve(linha ? [linha] : []);
+  });
   const prisma: any = {
     equipamentos: { findUnique: jest.fn().mockResolvedValue(opts.topico === null ? null : { topico_mqtt: opts.topico ?? 'AUPUS/GO/SEDE/RELE' }) },
     $queryRaw: queryRaw,
@@ -124,7 +127,8 @@ describe('MqttCredenciaisService.injetar', () => {
     const rOutra = await outra.svc.injetar('T1aaaaaa', files);
     const linhaOutra = outra.linhaAtual();
     let primeiraLeitura = true;
-    (svc as any).prisma.$queryRaw = jest.fn().mockImplementation(() => {
+    (svc as any).prisma.$queryRaw = jest.fn().mockImplementation((sql: TemplateStringsArray) => {
+      if (sql.join('?').includes('starts_with')) return Promise.resolve([]);
       if (primeiraLeitura) { primeiraLeitura = false; return Promise.resolve([]); }
       return Promise.resolve([linhaOutra]);
     });
@@ -165,6 +169,14 @@ describe('MqttCredenciaisService.injetar', () => {
     const { svc, executeRaw } = montar(o);
     const r = await svc.injetar(o.id ?? 'T1aaaaaa', files);
     expect(r.credencial.status).toBe(status);
+    expect(r.files).toBe(files);
+    expect(executeRaw).not.toHaveBeenCalled();
+  });
+
+  it('tópico que cobre (ou fica dentro de) outra TON: anônimo, sem credencial', async () => {
+    const { svc, executeRaw } = montar({ outraTon: 'AUPUS/GO/SEDE/RELE/OUTRA' });
+    const r = await svc.injetar('T1aaaaaa', files);
+    expect(r.credencial.status).toBe('topico_sobreposto');
     expect(r.files).toBe(files);
     expect(executeRaw).not.toHaveBeenCalled();
   });

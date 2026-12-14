@@ -48,7 +48,8 @@ async function comAuditoria<T>(
 
 const resumoOta = (r: any) => ({
   versao: r?.versao_firmware ?? r?.version ?? null, md5: r?.md5 ?? null, tamanho: r?.size ?? null,
-  execucao_id: r?.execucao_id ?? null, url: r?.url ?? null,
+  // Sem a URL do .bin: ele carrega a senha MQTT da TON (NEXON-208).
+  execucao_id: r?.execucao_id ?? null,
   mqtt_credencial: r?.mqtt_credencial ?? null, mqtt_usuario: r?.mqtt_usuario ?? null,
 });
 import { JwtAuthGuard, Permissions, CurrentUser, Cliente, ClienteInfo } from '@/core';

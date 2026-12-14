@@ -31,6 +31,7 @@ export type StatusCredencial =
   | 'sem_config' // projeto sem os #define do gerador (firmware antigo/outro)
   | 'topico_divergente' // MQTT_TOPIC_BASE do firmware ≠ tópico do equipamento
   | 'topico_invalido' // tópico com caractere que a ACL não aceita
+  | 'topico_sobreposto' // tópico dentro do de outra TON (ou ao contrário): a ACL daria acesso a ela
   | 'erro'; // falha ao gravar a credencial (ex.: SQL não aplicado): segue anônimo
 
 export interface ResultadoCredencial {
@@ -139,6 +140,11 @@ export class MqttCredenciaisService {
 
     let cred: Awaited<ReturnType<MqttCredenciaisService['garantir']>>;
     try {
+      const outra = await this.sobreposicao(id, topico, cfg.base);
+      if (outra) {
+        this.logger.warn(`[mqtt-cred] ${id}: tópico "${cfg.base}" sobrepõe "${outra}" de outra TON; segue anônimo`);
+        return { files, credencial: { status: 'topico_sobreposto', topicoBase: cfg.base } };
+      }
       cred = await this.garantir(id, cfg.base);
     } catch (e) {
       this.logger.error(`[mqtt-cred] ${id}: credencial não gravada, firmware segue anônimo: ${(e as Error).message}`);
@@ -148,6 +154,28 @@ export class MqttCredenciaisService {
       .replace(DEF_USER_RE, `#define MQTT_USER           "${cred.usuario}"`)
       .replace(DEF_PASS_RE, `#define MQTT_PASS           "${cred.senha}"`);
     return { files: { ...files, [cfg.arquivo]: conteudo }, credencial: { status: 'ok', topicoBase: cfg.base, ...cred } };
+  }
+
+  /**
+   * A ACL dá `<base>/#`: se o tópico de outra TON estiver dentro dele (ou o dela contiver o nosso),
+   * esta TON leria e comandaria a outra. Exceção: `<base>/satellite/...` são os satélites LoRa que
+   * este gateway republica (não entram no MQTT).
+   */
+  private async sobreposicao(id: string, topico: string, base: string): Promise<string | null> {
+    const r = await this.prisma.$queryRaw<Array<{ t: string }>>`
+      SELECT TRIM(topico_mqtt) AS t FROM equipamentos
+      WHERE deleted_at IS NULL AND id <> ${id}::bpchar AND tipo_equipamento ILIKE 'TON%'
+        AND COALESCE(TRIM(topico_mqtt), '') <> ''
+        AND (TRIM(topico_mqtt) = ${topico}
+             OR starts_with(${topico}, TRIM(topico_mqtt) || '/')
+             OR (starts_with(TRIM(topico_mqtt), ${topico} || '/')
+                 AND NOT starts_with(TRIM(topico_mqtt), ${topico} || '/satellite/')))
+      UNION ALL
+      SELECT topico_base AS t FROM mqtt_credenciais
+      WHERE equipamento_id <> ${id}::bpchar AND revogado_em IS NULL
+        AND (topico_base = ${base} OR starts_with(${base}, topico_base || '/') OR starts_with(topico_base, ${base} || '/'))
+      LIMIT 1`;
+    return r[0]?.t ?? null;
   }
 
   /**

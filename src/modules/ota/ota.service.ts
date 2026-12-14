@@ -64,6 +64,10 @@ export function versaoDoFirmware(files: Record<string, string> | undefined): str
   return null;
 }
 
+/** Nome dado pelo compilador desde o NEXON-208: <nome>-<versão>-<ms>-<24 hex>.bin. */
+const ARTEFATO_COM_SENHA_RE = /-\d{13}-[0-9a-f]{24}\.bin$/;
+const ARTEFATO_TTL_MS = 6 * 3_600_000;
+
 export type QuemCompila = { user?: { id?: string; nome?: string; role?: string } | null; cliente?: ClienteInfo };
 
 @Injectable()
@@ -140,6 +144,29 @@ export class OtaService implements OnModuleInit {
       otaStatus: (topic, dados) => void this.aoStatusOta(topic, dados).catch((e) => this.logger.warn(`ota/status: ${(e as Error).message}`)),
       tonStatus: (eqId, dados) => void this.aoAnuncioTon(eqId, dados).catch((e) => this.logger.warn(`status TON: ${(e as Error).message}`)),
     });
+    // O .bin compilado carrega a senha MQTT da TON e a pasta é pública (a TON baixa sem login):
+    // some depois de ARTEFATO_TTL_MS. Reenviar firmware antigo = compilar de novo.
+    const limpar = () => void this.limparArtefatosAntigos().catch((e) => this.logger.warn(`limpeza de artefatos: ${(e as Error).message}`));
+    limpar();
+    setInterval(limpar, 30 * 60_000).unref();
+  }
+
+  /** Apaga .bin compilados (nome com sufixo aleatório, NEXON-208) mais velhos que o prazo. Não toca nos de teste de bancada. */
+  async limparArtefatosAntigos(agora = Date.now()): Promise<number> {
+    const dir = path.resolve(process.cwd(), 'firmware-compiler', 'artifacts');
+    const nomes = await fs.readdir(dir).catch(() => [] as string[]);
+    let apagados = 0;
+    for (const nome of nomes) {
+      if (!ARTEFATO_COM_SENHA_RE.test(nome)) continue;
+      const arq = path.join(dir, nome);
+      const st = await fs.stat(arq).catch(() => null);
+      if (st && agora - st.mtimeMs > ARTEFATO_TTL_MS) {
+        await fs.unlink(arq).catch(() => undefined);
+        apagados++;
+      }
+    }
+    if (apagados) this.logger.log(`[ota] ${apagados} artefato(s) de firmware apagado(s) (passaram de ${ARTEFATO_TTL_MS / 3_600_000} h)`);
+    return apagados;
   }
 
   private novoId(): string {
