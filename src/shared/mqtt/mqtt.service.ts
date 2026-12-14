@@ -1,5 +1,6 @@
 import { Injectable, OnModuleInit, OnModuleDestroy, Inject, forwardRef, Optional } from '@nestjs/common';
 import { keDoBloco, horasDoBloco } from '../util/ssu-bucket';
+import { aplicarRelacoesRele } from '../util/rele-relacoes';
 import { OnEvent } from '@nestjs/event-emitter';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import * as mqtt from 'mqtt';
@@ -1100,6 +1101,8 @@ export class MqttService extends EventEmitter implements OnModuleInit, OnModuleD
       }
 
       // Fluxo legado: telemetria
+      // Relé que publica leitura do secundário + RTC/RTP (URP6000) → primário antes de tudo.
+      aplicarRelacoesRele(dados);
       for (const equipamentoId of equipamentoIds) {
         await this.processarDadosEquipamento(equipamentoId, dados, topic);
       }
