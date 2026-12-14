@@ -40,8 +40,13 @@ export interface ResultadoCredencial {
   status: StatusCredencial;
   usuario?: string;
   topicoBase?: string;
-  /** 'criada' | 'topico_alterado' quando a credencial mudou nesta compilação. */
-  mudanca?: 'criada' | 'topico_alterado';
+  /**
+   * Quando a credencial mudou nesta compilação: 'criada', 'topico_alterado' ou
+   * 'senha_pendente' (troca de senha pedida: o firmware sai com o usuário/senha novos).
+   */
+  mudanca?: 'criada' | 'topico_alterado' | 'senha_pendente';
+  /** O firmware leva a credencial pendente (troca de senha em andamento). */
+  pendente?: boolean;
   topicoAnterior?: string | null;
   /** Só para o OTA conferir no broker antes de publicar. Nunca devolver ao cliente. */
   senha?: string;
@@ -53,6 +58,10 @@ interface LinhaCredencial {
   topico_base: string;
   topico_anterior: string | null;
   revogada: boolean;
+  geracao: number;
+  troca_pedida: boolean;
+  pendente_usuario: string | null;
+  pendente_senha_cifrada: string | null;
 }
 
 interface LinhaBroker {
@@ -62,6 +71,8 @@ interface LinhaBroker {
   senha_hash: string;
   topico_base: string;
   topico_anterior: string | null;
+  pendente_usuario: string | null;
+  pendente_hash: string | null;
 }
 
 class CredencialIndisponivel extends Error {
@@ -113,8 +124,10 @@ export function conflitoDeTopico(
   return null;
 }
 
-export function usuarioMqttDaTon(equipamentoId: string): string {
-  return `ton-${equipamentoId.trim().toLowerCase()}`;
+/** Geração 1: `ton-<id>`; troca de senha n: `ton-<id>g<n>` (usuário novo convive com o atual no broker). */
+export function usuarioMqttDaTon(equipamentoId: string, geracao = 1): string {
+  const u = `ton-${equipamentoId.trim().toLowerCase()}`;
+  return geracao > 1 ? `${u}g${geracao}` : u;
 }
 
 /** Hash no formato do mosquitto_passwd 2.0: `$7$<iter>$<salt b64>$<pbkdf2-sha512 b64>`. */
@@ -234,6 +247,7 @@ export class MqttCredenciaisService {
       WHERE e.deleted_at IS NULL AND COALESCE(TRIM(e.topico_mqtt), '') <> ''`;
     const creds = await this.prisma.$queryRaw<LinhaBroker[]>`
       SELECT TRIM(c.equipamento_id) AS id, c.usuario, c.senha_hash, c.topico_base, c.atualizado_em AS desde,
+             c.pendente_usuario, c.pendente_hash,
              CASE WHEN c.atualizado_em > now() - interval '7 days' THEN c.topico_anterior END AS topico_anterior
       FROM mqtt_credenciais c
       JOIN equipamentos e ON e.id = c.equipamento_id
@@ -261,23 +275,28 @@ export class MqttCredenciaisService {
   private async garantir(
     equipamentoId: string,
     base: string,
-  ): Promise<Pick<ResultadoCredencial, 'mudanca' | 'topicoAnterior'> & { usuario: string; senha: string }> {
+  ): Promise<Pick<ResultadoCredencial, 'mudanca' | 'topicoAnterior' | 'pendente'> & { usuario: string; senha: string }> {
     const usuario = usuarioMqttDaTon(equipamentoId);
     const ler = async () => (await this.prisma.$queryRaw<LinhaCredencial[]>`
-      SELECT usuario, senha_cifrada, topico_base, topico_anterior, revogado_em IS NOT NULL AS revogada
+      SELECT usuario, senha_cifrada, topico_base, topico_anterior, revogado_em IS NOT NULL AS revogada,
+             geracao, troca_pedida_em IS NOT NULL AS troca_pedida, pendente_usuario, pendente_senha_cifrada
       FROM mqtt_credenciais WHERE equipamento_id = ${equipamentoId}::bpchar`)[0];
     const atual = await ler();
 
     if (atual) {
       if (atual.revogada) throw new CredencialIndisponivel('revogado', 'credencial revogada');
-      const senha = this.decifrar(atual.senha_cifrada);
-      if (!senha) throw new CredencialIndisponivel('chave_trocada', 'senha guardada não decifra com o MQTT_CRED_SECRET atual');
-      if (atual.topico_base === base) return { usuario, senha };
+      const senhaAtual = this.decifrar(atual.senha_cifrada);
+      if (!senhaAtual) throw new CredencialIndisponivel('chave_trocada', 'senha guardada não decifra com o MQTT_CRED_SECRET atual');
+      // Troca de senha (NEXON-222): o firmware sai com a credencial pendente; a atual segue valendo
+      // no broker até a TON voltar rodando o firmware novo (confirmarFirmware).
+      const troca = await this.credencialPendente(equipamentoId, atual);
+      const acesso = troca ?? { usuario: atual.usuario, senha: senhaAtual };
+      if (atual.topico_base === base) return { ...acesso, ...(troca?.criada ? { mudanca: 'senha_pendente' as const } : {}) };
       // Tópico mudou: a ACL mantém o anterior por 7 dias (a TON roda o firmware velho até o OTA terminar).
       await this.prisma.$executeRaw`
         UPDATE mqtt_credenciais SET topico_anterior = topico_base, topico_base = ${base}, atualizado_em = now()
         WHERE equipamento_id = ${equipamentoId}::bpchar AND topico_base <> ${base}`;
-      return { usuario, senha, mudanca: 'topico_alterado', topicoAnterior: atual.topico_base };
+      return { ...acesso, mudanca: 'topico_alterado', topicoAnterior: atual.topico_base };
     }
 
     // 18 bytes → 24 caracteres base64url (A-Z a-z 0-9 - _): cabe no #define sem escape.
@@ -291,6 +310,71 @@ export class MqttCredenciaisService {
     if (!senhaFinal) throw new Error(`credencial MQTT de ${equipamentoId} não gravou`);
     if (senhaFinal !== senha) return { usuario, senha: senhaFinal }; // outra compilação gravou primeiro
     return { usuario, senha, mudanca: 'criada', topicoAnterior: null };
+  }
+
+  /**
+   * Credencial pendente da troca de senha: reaproveita a que já existe (OTA anterior que não
+   * confirmou) ou, com a troca pedida, gera usuário (`ton-<id>g<n+1>`) e senha novos. Sem troca
+   * pedida nem pendente: null (firmware sai com a atual).
+   */
+  private async credencialPendente(
+    equipamentoId: string,
+    atual: LinhaCredencial,
+  ): Promise<{ usuario: string; senha: string; pendente: true; criada?: boolean } | null> {
+    if (atual.pendente_usuario) {
+      const senha = this.decifrar(atual.pendente_senha_cifrada);
+      if (!senha) throw new CredencialIndisponivel('chave_trocada', 'senha pendente não decifra com o MQTT_CRED_SECRET atual');
+      return { usuario: atual.pendente_usuario, senha, pendente: true };
+    }
+    if (!atual.troca_pedida) return null;
+    const usuario = usuarioMqttDaTon(equipamentoId, (atual.geracao ?? 1) + 1);
+    const senha = randomBytes(18).toString('base64url');
+    const n = await this.prisma.$executeRaw`
+      UPDATE mqtt_credenciais SET pendente_usuario = ${usuario}, pendente_senha_cifrada = ${this.cifrar(senha)},
+        pendente_hash = ${hashMosquitto(senha)}, pendente_desde = now(), atualizado_em = now()
+      WHERE equipamento_id = ${equipamentoId}::bpchar AND pendente_usuario IS NULL AND troca_pedida_em IS NOT NULL`;
+    if (n === 1) return { usuario, senha, pendente: true, criada: true };
+    // Outra compilação gravou a pendente primeiro: usa a dela.
+    const r = (await this.prisma.$queryRaw<Array<{ u: string | null; s: string | null }>>`
+      SELECT pendente_usuario AS u, pendente_senha_cifrada AS s FROM mqtt_credenciais WHERE equipamento_id = ${equipamentoId}::bpchar`)[0];
+    const s = this.decifrar(r?.s);
+    if (!r?.u || !s) throw new Error(`credencial pendente de ${equipamentoId} não gravou`);
+    return { usuario: r.u, senha: s, pendente: true };
+  }
+
+  /**
+   * Pede a troca de senha das TONs informadas. Nada muda no broker agora: a próxima compilação de
+   * cada TON gera a credencial pendente. Devolve as TONs marcadas (sem credencial ou revogada: fora).
+   */
+  async pedirTrocaDeSenha(equipamentoIds: string[]): Promise<Array<{ equipamentoId: string; usuario: string }>> {
+    const ids = equipamentoIds.map((i) => i.trim()).filter(Boolean);
+    if (!ids.length) return [];
+    const linhas = await this.prisma.$queryRaw<Array<{ id: string; usuario: string }>>`
+      UPDATE mqtt_credenciais SET troca_pedida_em = COALESCE(troca_pedida_em, now()), atualizado_em = now()
+      WHERE revogado_em IS NULL AND TRIM(equipamento_id) = ANY(${ids}::text[])
+      RETURNING TRIM(equipamento_id) AS id, usuario`;
+    return linhas.map((l) => ({ equipamentoId: l.id, usuario: l.usuario }));
+  }
+
+  /**
+   * A TON voltou rodando o firmware gravado (OTA ou USB confirmado). Se esse firmware foi compilado
+   * com a credencial pendente (compilação depois de `pendente_desde`), ela vira a atual e a antiga
+   * sai do broker na próxima sincronização. Devolve a troca feita, ou null.
+   */
+  async confirmarFirmware(
+    equipamentoId: string,
+    compiladoEm: Date,
+  ): Promise<{ usuario: string; usuarioAnterior: string } | null> {
+    const r = await this.prisma.$queryRaw<Array<{ usuario: string; anterior: string }>>`
+      UPDATE mqtt_credenciais c SET
+        usuario = c.pendente_usuario, senha_cifrada = c.pendente_senha_cifrada, senha_hash = c.pendente_hash,
+        geracao = c.geracao + 1, trocada_em = now(), troca_pedida_em = NULL,
+        pendente_usuario = NULL, pendente_senha_cifrada = NULL, pendente_hash = NULL, pendente_desde = NULL,
+        atualizado_em = now()
+      FROM (SELECT equipamento_id, usuario AS anterior FROM mqtt_credenciais WHERE equipamento_id = ${equipamentoId.trim()}::bpchar FOR UPDATE) a
+      WHERE c.equipamento_id = a.equipamento_id AND c.pendente_usuario IS NOT NULL AND c.pendente_desde <= ${compiladoEm}
+      RETURNING c.usuario, a.anterior`;
+    return r[0] ? { usuario: r[0].usuario, usuarioAnterior: r[0].anterior } : null;
   }
 
   /**
@@ -363,7 +447,12 @@ export class MqttCredenciaisService {
         }
         topicos.push(t);
       }
-      if (topicos.length) saida.push({ usuario: c.usuario, hash: c.senha_hash, topicos });
+      if (!topicos.length) continue;
+      saida.push({ usuario: c.usuario, hash: c.senha_hash, topicos });
+      // Troca de senha em andamento: o usuário novo vale junto do atual, com a mesma ACL.
+      if (c.pendente_usuario && c.pendente_hash && USUARIO_RE.test(c.pendente_usuario)) {
+        saida.push({ usuario: c.pendente_usuario, hash: c.pendente_hash, topicos });
+      }
     }
     return saida;
   }

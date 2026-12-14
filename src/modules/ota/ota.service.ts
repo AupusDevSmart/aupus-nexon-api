@@ -228,8 +228,8 @@ export class OtaService implements OnModuleInit {
   private async aoAnuncioTon(eqId: string, dados: any): Promise<void> {
     const versao = dados?.version != null ? String(dados.version) : null;
     if (!versao) return;
-    const abertos = await this.prisma.$queryRaw<Array<{ id: string; estado: string; versao_firmware: string | null }>>`
-      SELECT id, estado, versao_firmware FROM ota_execucoes
+    const abertos = await this.prisma.$queryRaw<Array<{ id: string; estado: string; versao_firmware: string | null; criado_em: Date }>>`
+      SELECT id, estado, versao_firmware, criado_em FROM ota_execucoes
       WHERE equipamento_id = ${eqId.trim()}::bpchar AND estado IN ('publicado', 'baixando', 'reiniciando')
       ORDER BY criado_em DESC LIMIT 1`;
     const ex = abertos[0];
@@ -239,16 +239,45 @@ export class OtaService implements OnModuleInit {
         UPDATE ota_execucoes SET estado = 'confirmado', progresso = 100, detalhe = ${`rodando ${versao}`},
           concluido_em = now(), atualizado_em = now() WHERE id = ${ex.id.trim()}::bpchar`;
       this.logger.log(`OTA confirmado: ${eqId.trim()} rodando ${versao}`);
+      await this.trocaDeSenhaConfirmada(eqId, ex.criado_em, versao);
     } else if (!ex.versao_firmware && ex.estado === 'reiniciando') {
       // OTA sem a versão do binário (rota "publicar" com .bin pronto): voltou depois de gravar.
       await this.prisma.$executeRaw`
         UPDATE ota_execucoes SET estado = 'confirmado', progresso = 100,
           detalhe = ${`voltou rodando ${versao} (versão esperada desconhecida)`},
           concluido_em = now(), atualizado_em = now() WHERE id = ${ex.id.trim()}::bpchar`;
+      await this.trocaDeSenhaConfirmada(eqId, ex.criado_em, versao);
     } else if (ex.estado === 'reiniciando') {
       await this.prisma.$executeRaw`
         UPDATE ota_execucoes SET estado = 'falhou', detalhe = ${`voltou com a versão ${versao} (esperada ${ex.versao_firmware ?? '?'}) — rollback?`},
           concluido_em = now(), atualizado_em = now() WHERE id = ${ex.id.trim()}::bpchar`;
+    }
+  }
+
+  /** NEXON-222: marca a TON para trocar a senha MQTT no próximo firmware compilado. */
+  async pedirTrocaDeSenhaMqtt(equipamentoId: string): Promise<{ usuario: string; mensagem: string }> {
+    const [r] = await this.credenciais.pedirTrocaDeSenha([equipamentoId]);
+    if (!r) throw new NotFoundException('Esta TON ainda não tem usuário MQTT: ele nasce na primeira compilação do firmware.');
+    return { usuario: r.usuario, mensagem: 'Troca pedida: o próximo firmware enviado a esta TON sai com usuário e senha novos.' };
+  }
+
+  /**
+   * NEXON-222: a TON voltou com o firmware novo. Se ele levava a credencial pendente (troca de
+   * senha), ela vira a atual e a antiga sai do broker. Falha aqui não desfaz a confirmação: a
+   * pendente continua aceita no broker e a próxima confirmação tenta de novo.
+   */
+  private async trocaDeSenhaConfirmada(eqId: string, compiladoEm: Date, versao: string): Promise<void> {
+    try {
+      const t = await this.credenciais.confirmarFirmware(eqId, compiladoEm);
+      if (!t) return;
+      this.logger.log(`[mqtt-cred] ${eqId.trim()}: senha trocada (${t.usuarioAnterior} → ${t.usuario})`);
+      await this.auditar({
+        acao: 'mqtt_credencial', equipamentoId: eqId.trim(), operacao: 'Senha MQTT da TON trocada (firmware novo confirmado)',
+        rota: 'mqtt <base>/status', resultado: 'ok', user: null,
+        detalhes: { mudanca: 'senha_trocada', mqtt_usuario: t.usuario, mqtt_usuario_anterior: t.usuarioAnterior, versao },
+      });
+    } catch (e) {
+      this.logger.warn(`[mqtt-cred] ${eqId.trim()}: troca de senha não confirmada: ${(e as Error).message}`);
     }
   }
 
@@ -677,11 +706,18 @@ export class OtaService implements OnModuleInit {
     equipamentoId: string | null, c: ResultadoCredencial, quem: QuemCompila | undefined, rota: string,
   ): Promise<void> {
     if (!c.mudanca) return;
-    const texto = { criada: 'Usuário MQTT da TON criado', topico_alterado: 'Tópico do usuário MQTT da TON alterado' }[c.mudanca];
+    const texto = {
+      criada: 'Usuário MQTT da TON criado',
+      topico_alterado: 'Tópico do usuário MQTT da TON alterado',
+      senha_pendente: 'Senha MQTT nova da TON gerada (troca em andamento)',
+    }[c.mudanca];
     await this.auditar({
       acao: 'mqtt_credencial', equipamentoId, operacao: texto, rota, resultado: 'ok',
       user: quem?.user ?? null, cliente: quem?.cliente,
-      detalhes: { mqtt_usuario: c.usuario, mudanca: c.mudanca, topico_base: c.topicoBase, topico_anterior: c.topicoAnterior ?? null },
+      detalhes: {
+        mqtt_usuario: c.usuario, mudanca: c.mudanca, topico_base: c.topicoBase, topico_anterior: c.topicoAnterior ?? null,
+        ...(c.pendente ? { troca_de_senha: true } : {}),
+      },
     });
   }
 

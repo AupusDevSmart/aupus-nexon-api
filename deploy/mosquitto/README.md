@@ -33,15 +33,31 @@ journalctl -u nexon-mqtt-sync -n 20 --no-pager
 grep "New client connected" /var/log/mosquitto/mosquitto.log | grep -v ", u'" | grep -oE "as [^ ]+" | sort | uniq -c
 ```
 
-## Fechar o anônimo (só depois que todas as TONs entrarem com usuário)
+## Fechar o anônimo (só depois que todas as TONs entrarem com usuário) — NEXON-222, ADR 0014
 
-0. Trocar a senha de todas as TONs (as da transição passaram por `<base>/ota/cmd`, que o anônimo
-   lê, e o .bin ficou público por até 6 h). Exige credencial "pendente" (senha nova só vai para o
-   broker depois que a TON confirma o OTA): ainda não existe, ver card de fechamento.
-1. `acl.base`: apagar as linhas antes de `user root` (regra dos anônimos).
-2. `conf.d/default.conf`: `allow_anonymous false` no listener 1883 e no 8883.
-3. `.env` da API: `MQTT_EXIGE_CREDENCIAL=true` (firmware sem usuário passa a ser recusado).
-4. `systemctl reload mosquitto` e conferir de fora: `mosquitto_sub -h <broker> -t '#'` precisa dar `not authorised`.
+ACL da TON fica `readwrite <base>/#`: o Mosquitto não tira escrita sem tirar leitura (`deny` bloqueia
+as duas) e listar tópico de escrita descartaria telemetria dinâmica em silêncio (ADR 0014).
 
-Antes disso, dar usuário a quem não é TON: inversores `INV-xxxx` (datalogger de terceiro),
-clientes `go` e `2`, `aupus-staging-ponte-*` e o firmware de bancada (`AUPUS_TESTE/#`).
+1. Usuário para quem não é TON, em `passwd.base` + `acl.base` (o sync preserva a base):
+   `mosquitto_passwd -b /etc/mosquitto/nexon/passwd.base <usuario> <senha>` e o bloco `user` na `acl.base`.
+   - `equipe` (MQTTX da equipe): `topic read #` — comando vai pelo NexON.
+   - API de staging/ponte (`aupus-staging-*`): usa o `root`, como prod (`MQTT_USERNAME`/`MQTT_PASSWORD`).
+   - Firmware de teste de bancada (`AUPUS_TESTE/#`): precisa ser recompilado com usuário próprio
+     (`bancada-teste`, `topic readwrite AUPUS_TESTE/#`) antes do fechamento; sem isso a TON que
+     estiver no teste fica fora do ar.
+   - `go`, `nmap`, `ONYPHE`, `test`, `iw-*`: varredura da internet, não precisam de usuário.
+   - `INV-*` (179.238.89.221, conecta e sai a cada minuto) e `2` (4G): dono a confirmar.
+2. `acl.base`: apagar as linhas antes de `user root` (regra dos anônimos).
+3. `conf.d/default.conf`: `allow_anonymous false` no listener 1883 e no 8883.
+4. `.env` da API: `MQTT_EXIGE_CREDENCIAL=true` (firmware sem usuário passa a ser recusado).
+5. `systemctl reload mosquitto` e conferir de fora: `mosquitto_sub -h <broker> -t '#'` precisa dar `not authorised`.
+
+## Troca de senha (depois do fechamento)
+
+As senhas da transição passaram por `<base>/ota/cmd` (o anônimo lia a URL do .bin). Trocar todas
+**depois** do fechamento — antes, o .bin novo vaza do mesmo jeito.
+
+- `POST /api/v1/equipamentos/:id/ota/trocar-senha-mqtt` (equipe técnica) marca a troca.
+- O próximo compilar-e-publicar (ou gravação USB) sai com a credencial pendente `ton-<id>g<n>`; o
+  broker aceita a atual e a pendente até a TON voltar rodando o firmware novo, e aí a antiga sai.
+- Acompanhar: `SELECT usuario, pendente_usuario, troca_pedida_em, trocada_em FROM mqtt_credenciais;`

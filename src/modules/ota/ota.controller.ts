@@ -136,6 +136,33 @@ export class OtaController {
     return this.otaService.ultimaExecucao(id);
   }
 
+  @Post('trocar-senha-mqtt')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({
+    summary: 'Pede a troca da senha MQTT da TON (NEXON-222)',
+    description: 'Nada muda no broker agora: o próximo compilar-e-publicar (ou gravação USB) sai com usuário e senha novos, '
+      + 'o broker aceita os dois até a TON voltar rodando o firmware novo, e aí o antigo sai.',
+  })
+  @ApiParam({ name: 'id', description: 'ID do equipamento da TON (CUID)' })
+  async trocarSenhaMqtt(@Param('id') id: string, @CurrentUser() user?: Autor, @Cliente() cliente?: ClienteInfo) {
+    try {
+      const r = await this.otaService.pedirTrocaDeSenhaMqtt(id);
+      await this.otaService.auditar({
+        acao: 'mqtt_credencial', equipamentoId: id, operacao: 'Troca da senha MQTT da TON pedida',
+        rota: `/equipamentos/${id}/ota/trocar-senha-mqtt`, user, cliente, resultado: 'ok',
+        detalhes: { mudanca: 'troca_pedida', mqtt_usuario: r.usuario },
+      });
+      return r;
+    } catch (e) {
+      await this.otaService.auditar({
+        acao: 'mqtt_credencial', equipamentoId: id, operacao: 'Troca da senha MQTT da TON pedida',
+        rota: `/equipamentos/${id}/ota/trocar-senha-mqtt`, user, cliente, resultado: 'erro',
+        detalhes: { mudanca: 'troca_pedida', erro: (e as Error)?.message?.slice(0, 300) },
+      });
+      throw e;
+    }
+  }
+
   @Post('compilar-e-publicar')
   @HttpCode(HttpStatus.ACCEPTED)
   @ApiOperation({
