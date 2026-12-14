@@ -139,6 +139,22 @@ describe('cabine (disjuntor)', () => {
     expect(evs[0].linha_do_tempo.some((p) => /reenviado/.test(p.texto))).toBe(true);
   });
 
+  it('Fechar e Reset recusados pelo intertravamento (NEXON-217): evento próprio, com o motivo', () => {
+    const m = (x: string) => `DJ-MED · Fechar: ${x}`;
+    const evs = montarEventosDisjuntor(
+      [
+        { ...cmd('b1', '11:35:26', 'DJ-MED · Fechar', 'bloqueado'), mensagem: m('Proteção atuada no relé (59): fechamento bloqueado. Normalize a condição e faça o reset no painel antes de fechar.') },
+        { ...cmd('b2', '11:35:40', 'DJ-MED · Fechar', 'bloqueado'), mensagem: m('86 bloqueado: fechamento bloqueado até o reset do relé no painel.') },
+        { ...cmd('b3', '11:36:25', 'DJ-MED · Reset', 'bloqueado'), mensagem: 'DJ-MED · Reset: Reset remoto do relé bloqueado por segurança até a validação em bancada e em campo. Faça o reset no painel do relé.' },
+      ],
+      [{ em: t('11:00:00'), fechado: false }], [], [], ctx,
+    );
+    expect(evs.find((e) => e.id === 'dj:b1')?.etiqueta?.texto).toBe('Não executado · Proteção atuada (59)');
+    expect(evs.find((e) => e.id === 'dj:b2')?.etiqueta?.texto).toBe('Não executado · 86 bloqueado');
+    expect(evs.find((e) => e.id === 'dj:b3')?.etiqueta?.texto).toBe('Não executado · Reset remoto bloqueado por segurança');
+    expect(evs.find((e) => e.id === 'dj:b1')?.linha_do_tempo.some((p) => /reenviado/.test(p.texto))).toBe(false);
+  });
+
   it('ack sem mudar de posição = "Disjuntor não mudou de posição"', () => {
     const evs = montarEventosDisjuntor([cmd('c1', '12:00:00', 'DJ-MED · Fechar')], [{ em: t('11:00:00'), fechado: false }], [], [], ctx);
     const e = evs.find((x) => x.id === 'dj:c1')!;

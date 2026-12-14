@@ -19,6 +19,7 @@ import { AcionarPontoResultDto } from './dto/acionar-ponto-result.dto';
 import { ClienteInfo } from '../../core/common/cliente-info';
 import { momentoEmSaoPaulo } from '../../shared/util/janela-horario';
 import { avaliarRestricoes, ehMedidor, sujeitoPermissaoPorUnidade } from './restricoes-comando';
+import { avaliarIntertravamento, BloqueioIntertravamento, ehFechar, ehReset, resetRemotoLiberado } from './intertravamento-rele';
 import { capacidades, MSG_SOMENTE_LEITURA, papelCanonico } from '../../core/modules/auth/papeis';
 
 /**
@@ -396,11 +397,33 @@ export class EquipamentosCmdService {
       }
     }
 
+    const rele = await this.resolveReleBo(pId);
+
+    // 1c. Intertravamento do disjuntor/relé de proteção (NEXON-217): Reset remoto bloqueado até a
+    // validação, reset nunca em saída de fechamento e Fechar só com o relé normal. Na bancada (sim)
+    // só vale o mapeamento suspeito: é lá que o reset é validado com o relé em trip.
+    const trava = await this.verificarIntertravamento(eqId, codigoTipo, pId, ponto.nome, rele?.relayEquipId ?? null);
+    if (trava && (!sim || trava.code === 'RELE_MAPEAMENTO_SUSPEITO')) {
+      this.logger.warn(`[acionar-ponto] ${equipamento.nome} · ${ponto.nome} BLOQUEADO ${trava.code} user=${user?.id ?? '-'}`);
+      await this.registrarComando(
+        {
+          equipamentoId: eqId,
+          mensagem: `${equipamento.nome} · ${ponto.nome}: ${trava.message}`,
+          status: 'bloqueado',
+          severidade: 'WARN',
+          comandoTecnico: trava.code,
+          comandoSemantico: `${equipamento.nome} · ${ponto.nome}`,
+        },
+        user,
+        cliente,
+      );
+      throw new ForbiddenException({ message: trava.message, code: trava.code });
+    }
+
     // 2-relé. Se o ponto está mapeado como BO de um RELÉ (io_config nos props do
     // componente IoT), o comando vai por MODBUS: a TON gateway recebe
     // {"device":relé,"cmd":X} e escreve o coil (func 0x05, do catálogo). Write único
     // (sem pulso ON/OFF). Se não houver mapeamento de relé, cai no fluxo ton_bo abaixo.
-    const rele = await this.resolveReleBo(pId);
     if (rele) {
       if (!this.mqtt.isConnected()) {
         throw new ServiceUnavailableException('Broker MQTT nao conectado no momento.');
@@ -842,6 +865,72 @@ export class EquipamentosCmdService {
   }
 
   /**
+   * Intertravamento do disjuntor/relé (NEXON-217, regra em intertravamento-rele.ts): carrega o
+   * mapeamento dos pontos do equipamento (modbus_bo/ton_bo), a última leitura do relé e a liberação
+   * do reset remoto (env RELE_RESET_REMOTO_LIBERADO). Falha ao ler = trava (o lado seguro).
+   */
+  private async verificarIntertravamento(
+    eqId: string,
+    codigoTipo: string,
+    pontoId: string,
+    nomePonto: string,
+    relayEquipIdDoPonto: string | null,
+  ): Promise<BloqueioIntertravamento | null> {
+    const ehDj = /DISJUNTOR/.test(codigoTipo);
+    if (!ehDj && !relayEquipIdDoPonto) return null;
+    // Só reset e fechar passam pelas travas (Abrir e outros só pelo mapeamento suspeito).
+    let saidas: Array<{ ponto_id: string; nome: string; fonte_tipo: string; fonte: string; saida: string | null; bo_id: string | null }> = [];
+    try {
+      saidas = await this.prisma.$queryRaw<typeof saidas>`
+        SELECT TRIM(p.id) AS ponto_id, p.nome, v.fonte_tipo, TRIM(v.fonte_equipamento_id) AS fonte,
+               COALESCE(v.canal::text, v.params->>'coil') AS saida, v.params->>'bo_id' AS bo_id
+        FROM iot_vinculos v JOIN equipamento_pontos p ON p.id = v.equipamento_ponto_id
+        WHERE p.equipamento_id = ${eqId}::bpchar AND p.deleted_at IS NULL AND v.deleted_at IS NULL
+          AND v.fonte_tipo IN ('modbus_bo', 'ton_bo', 'modbus_bi', 'modbus_ai')
+        UNION ALL
+        SELECT TRIM(p.id), p.nome, 'ton_bo', TRIM(b.ton_id), b.bo_numero::text, NULL
+        FROM ton_bo b JOIN equipamento_pontos p ON p.id = b.equipamento_ponto_id
+        WHERE p.equipamento_id = ${eqId}::bpchar AND p.deleted_at IS NULL AND b.deleted_at IS NULL AND b.ativo`;
+    } catch (e) {
+      this.logger.error(`[intertravamento] mapeamento não lido (${eqId}): ${(e as Error).message}`);
+      if (ehReset(nomePonto) || ehFechar(nomePonto)) {
+        return { code: 'FECHAR_SEM_LEITURA_RELE', message: 'Não foi possível conferir o intertravamento do disjuntor. Comando bloqueado; tente de novo.' };
+      }
+      return null;
+    }
+    const saidaDe = (r: (typeof saidas)[number]) => (r.saida != null && /_bo$/.test(r.fonte_tipo) ? `${r.fonte_tipo}:${r.fonte}:${r.saida}` : null);
+    const meus = saidas.filter((r) => r.ponto_id === pontoId && /_bo$/.test(r.fonte_tipo));
+    const meu = meus.find((r) => r.fonte_tipo === 'modbus_bo') ?? meus[0];
+    const coilsFechar = saidas
+      .filter((r) => r.ponto_id !== pontoId && (ehFechar(r.nome) || ehFechar(r.bo_id)))
+      .map(saidaDe)
+      .filter((x): x is string => !!x);
+    const relayEquipId =
+      relayEquipIdDoPonto ?? saidas.find((r) => r.fonte_tipo.startsWith('modbus_'))?.fonte ?? null;
+
+    let leitura: { dados: Record<string, unknown>; em: Date } | null | undefined;
+    if (relayEquipId && ehFechar(nomePonto)) {
+      const mem = this.mqtt.ultimaLeitura(relayEquipId);
+      const rows = await this.prisma.$queryRaw<Array<{ dados: Record<string, unknown>; em: Date }>>`
+        SELECT dados, timestamp_dados AS em FROM equipamentos_dados
+        WHERE equipamento_id = ${relayEquipId}::bpchar ORDER BY timestamp_dados DESC LIMIT 1`.catch(() => []);
+      const db = rows[0] ?? null;
+      leitura = mem && (!db || mem.em >= db.em) ? mem : db;
+    }
+
+    return avaliarIntertravamento({
+      nomePonto,
+      boId: meu?.bo_id ?? null,
+      coil: meu ? saidaDe(meu) : null,
+      coilsFechar,
+      ehDisjuntorOuRele: true,
+      resetLiberado: resetRemotoLiberado(eqId, [relayEquipId]),
+      leitura,
+      agora: new Date(),
+    });
+  }
+
+  /**
    * Carrega o contexto e avalia as restrições do acionar. Tabelas/colunas do SQL
    * v2 ausentes → sem restrição (comportamento v1).
    */
@@ -973,6 +1062,8 @@ export class EquipamentosCmdService {
     cmdId: string;
     tonTopico: string;
     tonNome: string;
+    /** Equipamento do relé (onde a leitura dele é gravada) — intertravamento do Fechar. */
+    relayEquipId: string | null;
   } | null> {
     // 1. Componente de relé cujo mapa ponto→(relé, coil) atende este ponto.
     // FASE 5.5 FLIP: `iot_vinculos` (modbus_bo) é a fonte PRIMÁRIA do mapeamento;
@@ -983,9 +1074,10 @@ export class EquipamentosCmdService {
 
     // Fonte antiga (io_config.bo direto no componente) — fallback + testemunha.
     const rows = await this.prisma.$queryRaw<
-      Array<{ id: string; projeto_id: string; nome: string | null; cmd_id: string; addr: string | null }>
+      Array<{ id: string; projeto_id: string; nome: string | null; cmd_id: string; addr: string | null; equip: string | null }>
     >`
-      SELECT c.id, c.projeto_id, c.props->>'name' AS nome, k.key AS cmd_id, c.props->>'modbus_address' AS addr
+      SELECT c.id, c.projeto_id, c.props->>'name' AS nome, k.key AS cmd_id, c.props->>'modbus_address' AS addr,
+             TRIM(COALESCE(NULLIF(TRIM(c.equipamento_id), ''), c.props->>'equipamento_id')) AS equip
       FROM iot_componentes c
       CROSS JOIN LATERAL jsonb_each(COALESCE(c.props->'io_config'->'bo', '{}'::jsonb)) k
       WHERE TRIM(k.value->>'ponto_id') = ${pontoId}
@@ -999,7 +1091,9 @@ export class EquipamentosCmdService {
     let cmdId: string;
     let compId: string;
     let projetoId: string;
+    let relayEquipId: string | null;
     if (vin) {
+      relayEquipId = vin.relay_equip_id || null;
       relayName = vin.relay_name;
       relayAddr = vin.relay_addr;
       cmdId = vin.sinal;
@@ -1013,6 +1107,7 @@ export class EquipamentosCmdService {
         );
       }
     } else if (old) {
+      relayEquipId = old.equip || null;
       relayName = (old.nome ?? '').trim();
       relayAddr = Number(old.addr) > 0 ? Number(old.addr) : null;
       cmdId = old.cmd_id;
@@ -1072,7 +1167,7 @@ export class EquipamentosCmdService {
     const topico = ton?.topico_mqtt?.trim();
     if (!topico || !ton?.mqtt_habilitado) return null;
 
-    return { relayName, relayAddr, cmdId, tonTopico: topico, tonNome: ton.nome };
+    return { relayName, relayAddr, cmdId, tonTopico: topico, tonNome: ton.nome, relayEquipId };
   }
 
   /**
