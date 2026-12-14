@@ -20,7 +20,7 @@ function lerComtrade(cfg: string, dat: string) {
   const nd = parseInt(nD, 10);
   const analog = l.slice(2, 2 + na).map((s) => {
     const c = s.split(',');
-    return { n: +c[0], id: c[1], ph: c[2], uu: c[4], a: +c[5], b: +c[6], min: +c[8], max: +c[9], ps: c[12], campos: c.length };
+    return { n: +c[0], id: c[1], ph: c[2], ccbm: c[3], uu: c[4], a: +c[5], b: +c[6], min: +c[8], max: +c[9], ps: c[12], campos: c.length };
   });
   const digit = l.slice(2 + na, 2 + na + nd).map((s) => {
     const c = s.split(',');
@@ -81,7 +81,9 @@ describe('COMTRADE C37.111-1999 ASCII', () => {
     expect(c.total).toBe(9);
     expect(c.na).toBe(7);
     expect(c.nd).toBe(2);
-    expect(c.analog.map((a) => a.id)).toEqual(['VA', 'VB', 'VC', 'IA', 'IB', 'IC', 'IN calculado']);
+    expect(c.analog.map((a) => a.id)).toEqual(['VA', 'VB', 'VC', 'IA', 'IB', 'IC', 'IN']);
+    expect(c.analog.map((a) => a.ph)).toEqual(['A', 'B', 'C', 'A', 'B', 'C', 'N']);
+    expect(c.analog[6].ccbm).toBe('IA+IB+IC');
     expect(c.analog.map((a) => a.uu)).toEqual(['kV', 'kV', 'kV', 'A', 'A', 'A', 'A']);
     expect(c.analog.every((a) => a.campos === 13 && a.b === 0 && a.ps === 'P' && a.min === -COMTRADE_MAX && a.max === COMTRADE_MAX)).toBe(true);
     expect(c.digit).toEqual([

@@ -8,7 +8,6 @@ import { MqttService } from '../../shared/mqtt/mqtt.service';
 import { EquipamentosCmdService } from '../equipamentos-cmd/equipamentos-cmd.service';
 import { colunasRevisaoPresentes, temColunasRevisao } from './colunas-revisao';
 import { carimboDe, carimboPlausivel, decodificar, msDoCarimbo, palavras, type OscCfg, type Telemetria } from './osc-decoder';
-import { gerarComtrade, zipArquivos } from './comtrade';
 
 /**
  * Oscilografia de relé (URP6000 primeiro). Doc: docs/IOT-RELE-OSCILOGRAFIA.md
@@ -755,14 +754,6 @@ export class ReleOscilografiaService implements OnModuleInit, OnModuleDestroy {
       escala_pendente: o.canais.some((c) => c.escala_fonte === 'nenhuma' && c.rms_pre > 0),
       bits_sem_nome: o.bits.some((b) => !b.nomeado),
     };
-  }
-
-  async comtrade(id: string, user?: ScopedUser): Promise<{ nome: string; zip: Buffer }> {
-    const r = await this.carregar(id, user);
-    const { o } = await this.decodificarLinha(r);
-    const base = `${String(r.rele_nome).trim().replace(/[^\w.-]+/g, '_')}_${(r.ts_inicio ? new Date(r.ts_inicio).toISOString() : r.id).replace(/[:.]/g, '-').replace('Z', '')}`;
-    const { cfg, dat } = gerarComtrade(o, String(r.rele_nome).trim(), String(r.device ?? 'rele'));
-    return { nome: `${base}.zip`, zip: zipArquivos([{ nome: `${base}.cfg`, conteudo: cfg }, { nome: `${base}.dat`, conteudo: dat }]) };
   }
 
   async salvarAnalise(id: string, body: { analise?: string; analisada?: boolean }, user?: ScopedUser) {

@@ -200,7 +200,8 @@ export class OscilografiasService {
         });
       }
     }
-    return dados;
+    // Contagens do relé ficam só no COMTRADE (metade do payload a menos na tela).
+    return dados.analogicos ? { ...dados, analogicos: dados.analogicos.map(({ contagens: _c, ...c }) => c) } : dados;
   }
 
   async atualizar(
@@ -259,7 +260,20 @@ export class OscilografiasService {
 
   /** .zip com o COMTRADE (.cfg + .dat, C37.111-1999 ASCII). */
   async comtrade(id: string, user?: UsuarioOscilografia, cliente?: ClienteInfo | null): Promise<{ nome: string; zip: Buffer }> {
-    const r = await this.linhaNoEscopo(id, user);
+    return this.exportarComtrade(await this.linhaNoEscopo(id, user), user, cliente);
+  }
+
+  /**
+   * GET /rele-oscilografia/:id/comtrade (rota antiga do relé): mesmo arquivo de /oscilografias/:id/comtrade,
+   * com o escopo de antes (o relé da gravação, não o DJ).
+   */
+  async comtradeDoRele(id: string, user?: UsuarioOscilografia, cliente?: ClienteInfo | null): Promise<{ nome: string; zip: Buffer }> {
+    const r = await this.linha(id);
+    await this.scope.assertEntityInScope('equipamento', r.rele_id ?? r.equipamento_id, user);
+    return this.exportarComtrade(r, user, cliente);
+  }
+
+  private async exportarComtrade(r: LinhaOscilografia, user?: UsuarioOscilografia, cliente?: ClienteInfo | null): Promise<{ nome: string; zip: Buffer }> {
     this.assertBaixada(r);
     const dados = await this.normalizar(r);
     const estacao = r.equipamento_nome ?? 'Disjuntor';
@@ -325,6 +339,13 @@ export class OscilografiasService {
   // ---------------------------------------------------------------------------
 
   private async linhaNoEscopo(id: string, user?: UsuarioOscilografia): Promise<LinhaOscilografia> {
+    const r = await this.linha(id);
+    await this.scope.assertEntityInScope('equipamento', r.equipamento_id, user);
+    return r;
+  }
+
+  /** Linha da oscilografia SEM checar escopo (quem chama checa). */
+  private async linha(id: string): Promise<LinhaOscilografia> {
     const oid = t(id);
     if (!oid || oid.length > 26) throw new NotFoundException('Oscilografia não encontrada');
     if (!(await temColunasRevisao(this.prisma))) throw new NotFoundException('Oscilografia não encontrada');
@@ -354,7 +375,6 @@ export class OscilografiasService {
     r.equipamento_nome = t(r.equipamento_nome);
     r.status = statusRevisao({ status: r.status_download, vista_em: r.aberta_em, analisada_em: r.analisada_em }, this.rele.naFila(r.id));
     r.erro = erroRevisao({ status: r.status_download, erro: r.erro }, r.status);
-    await this.scope.assertEntityInScope('equipamento', r.equipamento_id, user);
     return r;
   }
 
@@ -408,6 +428,8 @@ export class OscilografiasService {
     if (!dados) throw new ConflictException('A oscilografia ainda não foi baixada por completo.');
     const msRele = msDoCarimbo(Number(r.carimbo), cat[0]?.osc?.bytes_invertidos === true);
     let leitura: Record<string, any> = r.rele_id ? await this.rele.leituraPerto(r.rele_id, msRele).catch(() => ({})) : {};
+    // Leitura com `_rel` já está no primário (aplicarRelacoesRele); sem ele, no secundário do TC/TP.
+    const telemetriaPrimaria = !!leitura?._rel;
     if (r.rele_id && !leitura?._rel) {
       // Relógio do relé errado ou relé sem leitura no minuto: RTC/RTP da última leitura que os trouxe (30 dias).
       const ult = await this.prisma.$queryRaw<Array<{ rel: any }>>`
@@ -425,7 +447,7 @@ export class OscilografiasService {
     for (const k of ['ia', 'ib', 'ic', 'va', 'vb', 'vc']) if (leitura?.[k] != null && Number.isFinite(Number(leitura[k]))) telemetria[k] = Number(leitura[k]);
     let out: OscilografiaNormalizada;
     try {
-      out = driver.decodificar(regsDoBruto(dados), cfg, { disparoEm: r.disparo_detectado ?? r.baixada_em ?? r.created_at, telemetria });
+      out = driver.decodificar(regsDoBruto(dados), cfg, { disparoEm: r.disparo_detectado ?? r.baixada_em ?? r.created_at, telemetria, telemetria_primaria: telemetriaPrimaria });
     } catch (e) {
       throw new ConflictException(`Não deu para decodificar a oscilografia: ${(e as Error).message}`);
     }

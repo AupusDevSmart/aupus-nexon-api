@@ -100,6 +100,7 @@ Status da revisão (o que as rotas `/oscilografias*` devolvem em `status`), calc
 | `GET /oscilografias/:id/dados` | formato normalizado; primeira abertura passa `nova` → `pendente` | `oscilografia_aberta` (só a primeira) |
 | `PATCH /oscilografias/:id` | `{ comentario?, analisada?: boolean }` | `oscilografia_analisada` / `oscilografia_comentada` |
 | `GET /oscilografias/:id/comtrade` | `.zip` com `.cfg` + `.dat` (C37.111-1999 ASCII) | `oscilografia_exportada` |
+| `GET /rele-oscilografia/:id/comtrade` | rota antiga da tela do relé: o **mesmo** arquivo (escopo no relé, não no DJ) | `oscilografia_exportada` |
 | `POST /oscilografias/baixar` | `{ equipamento_id }` — «Baixar nova do relé»: lista a memória do relé e põe a mais nova na frente da fila; devolve `{ id, status }` (`baixando`; se a mais nova já estava no NexON, o status dela). Mesmo papel que pode comandar o DJ. | `oscilografia_baixada_manual` |
 
 `rotulo` usa o mesmo dicionário do histórico (`rotuloProtecao`, driver do relé primeiro): «Sobretensão (59)».
@@ -121,11 +122,17 @@ o `motivo` sem «TRIP · », senão «Registro do relé»); código fora do dici
 
 ### COMTRADE (`oscilografias/comtrade.ts`)
 
+Único escritor (o antigo `rele-oscilografia/comtrade.ts` saiu em 14/12/2026: tempo em degraus de 1 ms pelo
+carimbo do relé a 960 Hz, correntes em contagens sem avisar, bits «Bit 6/13/91»).
 C37.111-1999 ASCII, CRLF, só ASCII (acentos e vírgulas saem dos nomes). `station_name` = nome do DJ,
-`rec_dev_id` = driver. Analógicos com valor primário: por canal `a = max|x| / 99998`, `b = 0`, `.dat` com
-inteiros (`x = a·n`), 99999 = amostra faltando, `primary,secondary,PS` = `1,1,P`. Digitais 0/1, estado
-normal = primeira amostra. Uma taxa (`nrates 1`), tempo do `.dat` em µs (`timemult 1`). Datas no horário
-de Brasília (UTC−3): 1ª = primeiro ponto, 2ª = disparo (`inicio + inicio_falta_ms`). Zip: `<DJ>_<aaaammdd>_<hhmmss>.zip`
+`rec_dev_id` = driver. Analógicos `VA VB VC IA IB IC IN` (+ `IG`, `VS`) com a fase; `IN` calculado leva
+`IA+IB+IC` no ccbm. Valor primário: por canal `a = max|x| / 99998`, `b = 0`, `.dat` com
+inteiros (`x = a·n`), 99999 = amostra faltando, `primary,secondary,PS` = `1,1,P`. Canal com escala `manual`
+(1/128 × RTC/RTP, não conferida) vai em contagens do relé: unidade `cnt`, `a = 1`. Digitais `<código> <nome>`
+do driver, 0/1, estado normal = primeira amostra. Uma taxa (`nrates 1`), tempo do `.dat` = `round(i·10⁶/taxa)` µs
+(`timemult 1`). Datas no horário de Brasília (UTC−3): 1ª = primeiro ponto, 2ª = disparo (`inicio + inicio_falta_ms`;
+a norma não tem data de fim: fim = 1ª + (n−1)/taxa). Regressão com a gravação real do DJ-MED em
+`comtrade-real.spec.ts` (bruto em `__fixtures__/`). Zip: `<DJ>_<aaaammdd>_<hhmmss>.zip`
 com `.cfg` + `.dat` (ZIP store próprio em `zip.ts`, sem dependência).
 
 ## Gráfico do DJ: `GET /equipamentos-dados/:id/fluxo?periodo=dia|semana|mes&data=YYYY-MM-DD`
@@ -238,9 +245,13 @@ Um decodificador para o normalizado; as peças que o manual não fecha vêm do d
 - **Formato dos 12 bits:** `formato_amostra` (`c2_12` · `offset_12` · `sem_sinal_12`) → `escala.formato`
   (`complemento2` · `deslocamento`) → `auto` (o que deixa a onda contínua).
 - **Escala por canal:** `escala.fatores` do catálogo (unidade primária por contagem, `{"ia": 0.31}`) →
-  1/128 × RTC/RTP quando conhecidos (RTC/RTP que o próprio relé publica — `_rel`/`rtc_fn`/`rtp` da leitura
-  mais perto da gravação —, senão `props.tc_ratio/tp_ratio` do diagrama, senão `rtc`/`rtp` do catálogo) →
-  estimada pela leitura do relé (RMS do 1º ciclo × medição) → 1/128 × 1.
+  estimada pela leitura do relé (RMS do 1º ciclo ≥ 20 contagens × medição; leitura sem `_rel` está no
+  secundário e é multiplicada por RTC/RTP) → 1/128 × RTC/RTP (`escala: manual`; RTC/RTP que o próprio relé
+  publica — `_rel`/`rtc_fn`/`rtp` da leitura mais perto da gravação —, senão `props.tc_ratio/tp_ratio` do
+  diagrama, senão `rtc`/`rtp` do catálogo, senão 1). A leitura passou na frente do 1/128 em 14/12/2026: na
+  gravação real do DJ-MED (12/12) VA tinha 355 contagens RMS com o relé lendo 126,6 V secundários
+  (0,357 V/contagem); 1/128 daria 2,8 V. Cada canal leva `escala`, `fator` e `contagens` (as contagens não
+  saem em `/dados`).
 - **Relógio:** carimbos plausíveis e crescentes; hora de parede de Brasília (`relogio_utc: true` se o relé
   estiver em UTC). Sem relógio válido, `inicio` = disparo − início da falta.
 - **Bytes trocados:** `bytes_invertidos: true` (URP6000, SQL `2026-12-14d_urp6000_osc_bytes_invertidos.sql`)

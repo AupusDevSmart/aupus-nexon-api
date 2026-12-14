@@ -4,13 +4,21 @@ import type { OscilografiaNormalizada } from './oscilografia.types';
  * Escritor COMTRADE IEEE C37.111-1999, formato ASCII (NEXON-219). Puro: recebe o formato
  * normalizado e devolve o texto do .cfg e do .dat (CRLF, só ASCII).
  *
- * - Analógicos: valores primários (kV, A). No .dat vão inteiros de -99998 a 99998; por canal,
+ * Único escritor do NexON: /oscilografias/:id/comtrade e /rele-oscilografia/:id/comtrade saem daqui.
+ *
+ * - Analógicos VA VB VC IA IB IC IN (+ IG, VS), fase na 3ª coluna; IN calculado leva `IA+IB+IC`
+ *   em ccbm. Valores primários (kV, A): no .dat vão inteiros de -99998 a 99998; por canal,
  *   `a = max|x| / 99998` e `b = 0`, então o leitor reconstrói `x = a * inteiro`. 99999 = amostra
  *   faltando (regra do 1999). Razão primário/secundário 1/1, `P` (os valores já são primários).
- * - Digitais: 0/1; estado normal `y` = valor da primeira amostra.
+ * - Canal com escala `manual` (1/128 × RTC/RTP, não conferida em bancada): vai em CONTAGENS do relé,
+ *   unidade `cnt`, `a = 1` — sem número inventado. Vira primário quando o catálogo trouxer o fator
+ *   ou o driver for validado em bancada.
+ * - Digitais: `<código> <nome>` do driver (52, trips, partidas); estado normal `y` = 1ª amostra.
  * - Datas no horário de Brasília (UTC−3, sem horário de verão desde 2019): o formato não tem fuso e
- *   os relés gravam na hora local. 1ª data = primeiro ponto; 2ª = disparo (inicio + inicio_falta_ms).
- * - Uma taxa só (`nrates = 1`), `timemult = 1`, coluna de tempo do .dat em µs.
+ *   os relés gravam na hora local. 1ª data = primeiro ponto; 2ª = disparo (inicio + inicio_falta_ms),
+ *   como manda a C37.111 (não é a hora do fim: o fim é a 1ª + (n−1)/taxa).
+ * - Uma taxa só (`nrates = 1`), `timemult = 1`, tempo do .dat em µs = round(i × 10⁶ / taxa)
+ *   (nunca o carimbo do relé, que é truncado no ms).
  */
 
 export const COMTRADE_MAX = 99998;
@@ -106,7 +114,16 @@ export function gerarComtrade(dados: OscilografiaNormalizada, opcoes: OpcoesComt
   const n = Math.max(0, ...analogicos.map((c) => c.amostras?.length ?? 0), ...digitais.map((c) => c.amostras?.length ?? 0));
   if (!n) throw new Error('oscilografia sem amostras');
 
-  const escalas = analogicos.map((c) => {
+  const validado = dados.validado_em_bancada === true;
+  const emContagens = analogicos.map((c) => c.escala === 'manual' && !validado && Array.isArray(c.contagens) && c.contagens.length > 0);
+  const escalas = analogicos.map((c, k) => {
+    if (emContagens[k]) {
+      const inteiros = Array.from({ length: n }, (_, i) => {
+        const v = Number(c.contagens![i]);
+        return Number.isFinite(v) ? Math.max(-COMTRADE_MAX, Math.min(COMTRADE_MAX, Math.round(v))) : COMTRADE_FALTANDO;
+      });
+      return { a: 1, aTexto: '1', inteiros };
+    }
     const am = Array.from({ length: n }, (_, i) => Number(c.amostras?.[i] ?? NaN));
     return escalaCanal(am);
   });
@@ -124,9 +141,10 @@ export function gerarComtrade(dados: OscilografiaNormalizada, opcoes: OpcoesComt
   cfg.push(`${analogicos.length + digitais.length},${analogicos.length}A,${digitais.length}D`);
   analogicos.forEach((c, k) => {
     const fase = textoComtrade(c.fase, 2);
-    const id = textoComtrade(c.calculado ? `${c.id} calculado` : c.id, 64, `A${k + 1}`);
-    const unidade = textoComtrade(c.unidade, 32);
-    cfg.push(`${k + 1},${id},${fase},,${unidade},${escalas[k].aTexto},0,0,-${COMTRADE_MAX},${COMTRADE_MAX},1,1,P`);
+    const id = textoComtrade(c.id, 64, `A${k + 1}`);
+    const ccbm = c.calculado && c.id === 'IN' ? 'IA+IB+IC' : c.calculado ? 'calculado' : '';
+    const unidade = emContagens[k] ? 'cnt' : textoComtrade(c.unidade, 32);
+    cfg.push(`${k + 1},${id},${fase},${ccbm},${unidade},${escalas[k].aTexto},0,0,-${COMTRADE_MAX},${COMTRADE_MAX},1,1,P`);
   });
   digitais.forEach((c, k) => {
     const nome = c.nome ? `${c.id} ${c.nome}` : c.id;

@@ -1,7 +1,7 @@
-import { Body, Controller, Get, HttpCode, HttpStatus, Param, Patch, Post, Query, Res } from '@nestjs/common';
+import { Body, Controller, Get, HttpCode, HttpStatus, Param, Patch, Post, Query, Res, UseGuards } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import type { Response } from 'express';
-import { CurrentUser, Permissions } from '@/core';
+import { CurrentUser, JwtAuthGuard, Permissions } from '@/core';
 import { Cliente, type ClienteInfo } from '@/core/common/cliente-info';
 import { OscilografiaAquisicaoService } from './aquisicao/aquisicao.service';
 import { AtualizarOscilografiaDto, BaixarOscilografiaDto, ListarOscilografiasDto } from './dto/oscilografias.dto';
@@ -67,13 +67,40 @@ export class OscilografiasController {
     @CurrentUser() user?: UsuarioOscilografia,
     @Cliente() cliente?: ClienteInfo,
   ): Promise<void> {
-    const { nome, zip } = await this.oscilografias.comtrade(id, user, cliente);
-    res.status(200);
-    res.setHeader('Content-Type', 'application/zip');
-    res.setHeader('Content-Length', String(zip.length));
-    res.setHeader('Cache-Control', 'private, no-store');
-    res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader('Content-Disposition', `attachment; filename="${nome.replace(/[^\w.-]/g, '_')}"; filename*=UTF-8''${encodeURIComponent(nome)}`);
-    res.end(zip);
+    enviarZip(res, await this.oscilografias.comtrade(id, user, cliente));
+  }
+}
+
+function enviarZip(res: Response, { nome, zip }: { nome: string; zip: Buffer }): void {
+  res.status(200);
+  res.setHeader('Content-Type', 'application/zip');
+  res.setHeader('Content-Length', String(zip.length));
+  res.setHeader('Cache-Control', 'private, no-store');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Content-Disposition', `attachment; filename="${nome.replace(/[^\w.-]/g, '_')}"; filename*=UTF-8''${encodeURIComponent(nome)}`);
+  res.end(zip);
+}
+
+/**
+ * GET /rele-oscilografia/:id/comtrade — rota antiga (tela do relé), mesma guarda e escopo de antes
+ * (JWT + escopo do relé), agora com o arquivo de /oscilografias/:id/comtrade: um escritor só.
+ * As demais rotas /rele-oscilografia ficam no ReleOscilografiaController.
+ */
+@ApiTags('Relé — Oscilografia')
+@ApiBearerAuth()
+@UseGuards(JwtAuthGuard)
+@Controller('rele-oscilografia')
+export class ReleOscilografiaComtradeController {
+  constructor(private readonly oscilografias: OscilografiasService) {}
+
+  @Get(':id/comtrade')
+  @ApiOperation({ summary: 'Arquivo COMTRADE (.cfg + .dat em .zip) — o mesmo de /oscilografias/:id/comtrade' })
+  async comtrade(
+    @Param('id') id: string,
+    @Res() res: Response,
+    @CurrentUser() user?: UsuarioOscilografia,
+    @Cliente() cliente?: ClienteInfo,
+  ): Promise<void> {
+    enviarZip(res, await this.oscilografias.comtradeDoRele(id, user, cliente));
   }
 }

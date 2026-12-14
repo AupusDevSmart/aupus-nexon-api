@@ -44,6 +44,27 @@ describe('OscilografiasService', () => {
     expect(queryRaw).not.toHaveBeenCalled();
   });
 
+  it('/rele-oscilografia/:id/comtrade: mesmo arquivo de /oscilografias/:id/comtrade, escopo no relé', async () => {
+    jest.useFakeTimers().setSystemTime(new Date('2026-12-14T19:00:00Z'));
+    try {
+      const { svc } = montar();
+      const scope = (svc as any).scope.assertEntityInScope as jest.Mock;
+      (svc as any).normalizar.mockResolvedValue({
+        taxa_hz: 960, freq_nominal: 60, inicio: '2026-12-12T19:09:48.634Z', inicio_falta_ms: 1, abertura_ms: null, duracao_ms: 2,
+        analogicos: [{ id: 'VA', fase: 'A', unidade: 'kV', amostras: [1, -1] }], digitais: [], validado_em_bancada: false,
+      });
+      const user = { id: 'U1', role: 'admin' } as any;
+      const novo = await svc.comtrade('OSC1', user);
+      expect(scope).toHaveBeenLastCalledWith('equipamento', 'DJ1', user);
+      const antigo = await svc.comtradeDoRele('OSC1', user);
+      expect(scope).toHaveBeenLastCalledWith('equipamento', 'RELE1', user);
+      expect(antigo.nome).toBe('DJ_20261212_160948.zip');
+      expect(antigo.zip.equals(novo.zip)).toBe(true);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
   it('pendente do relé fora da fila aparece como erro «Não baixou…»', async () => {
     const { svc, queryRaw } = montar();
     queryRaw.mockImplementation(async (s: TemplateStringsArray): Promise<unknown[]> => {
