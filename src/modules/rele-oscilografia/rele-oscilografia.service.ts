@@ -70,6 +70,8 @@ interface Fila {
   iniciando: string | null;
   /** `osc lista` já enviado e esperando a resposta: quem pedir agora espera a mesma. */
   listando: { espera: Promise<ListaItem[] | null>; falhou: boolean } | null;
+  /** Acerto do relógio pedido com download em curso: sai quando a fila esvaziar (TON responde osc_ocupada antes). */
+  relogioPendente?: { user?: ScopedUser } | null;
 }
 
 const ESPERA_LISTA_MS = 90_000;
@@ -412,6 +414,43 @@ export class ReleOscilografiaService implements OnModuleInit, OnModuleDestroy {
       await this.pedirLer(f, f.atual, 0, regs);
       return;
     }
+    // Fila vazia: se havia acerto de relógio esperando, sai agora.
+    if (f.relogioPendente) {
+      const p = f.relogioPendente;
+      f.relogioPendente = null;
+      await this.enviarRelogio(f, p.user).catch((e) => this.logger.warn(`[osc] ${f.rele.nome}: acerto do relógio falhou — ${(e as any)?.response?.message ?? (e as Error).message}`));
+    }
+  }
+
+  /** Hora de Brasília (UTC−3, sem horário de verão) nos campos que o relé espera. */
+  private horaBrasilia(agora = new Date()) {
+    const t = new Date(agora.getTime() - 3 * 3600_000);
+    return { aa: t.getUTCFullYear() % 100, mm: t.getUTCMonth() + 1, dd: t.getUTCDate(), hh: t.getUTCHours(), mi: t.getUTCMinutes(), ss: t.getUTCSeconds() };
+  }
+
+  private async enviarRelogio(f: Fila, user?: ScopedUser) {
+    const h = this.horaBrasilia();
+    const cmd = `osc relogio ${f.rele.addr} ${h.aa} ${h.mm} ${h.dd} ${h.hh} ${h.mi} ${h.ss}`;
+    const r = await this.cmd.comandoTon({ equipamentoId: f.rele.releId, tonId: f.rele.tonId, cmd, rotulo: 'Oscilografia: acertar o relógio do relé (hora de Brasília)', ackOk: /^osc_relogio_ok/ }, user as any);
+    this.logger.log(`[osc] ${f.rele.nome}: relógio acertado (${cmd})`);
+    return r;
+  }
+
+  /**
+   * Acerta o relógio do relé com a hora de Brasília (osc relogio: só os registradores 0790..0795,
+   * não mexe em proteção nem saída). Com download em curso a TON recusaria: agenda para quando a
+   * fila esvaziar. Só equipe Aupus.
+   */
+  async acertarRelogio(equipamentoId: string, user?: ScopedUser) {
+    if (!isGlobal(papelCanonico(user?.role))) throw new ForbiddenException('Só a equipe Aupus acerta o relógio do relé.');
+    const rele = await this.releDoUsuario(equipamentoId, user);
+    const f = this.fila(rele);
+    if (f.atual || f.iniciando || f.pendentes.length) {
+      f.relogioPendente = { user };
+      this.logger.log(`[osc] ${rele.nome}: acerto do relógio agendado para o fim do download`);
+      return { agendado: true, motivo: 'Download em curso: o relógio é acertado assim que a fila esvaziar.' };
+    }
+    return { agendado: false, resultado: await this.enviarRelogio(f, user) };
   }
 
   private async pedirLer(f: Fila, a: Download, off: number, n: number) {

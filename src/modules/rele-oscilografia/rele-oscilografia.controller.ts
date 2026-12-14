@@ -34,6 +34,12 @@ export class ReleOscilografiaController {
     return { data: await this.service.dispararNoRele(equipamentoId, user) };
   }
 
+  @Post('equipamento/:equipamentoId/relogio')
+  @ApiOperation({ summary: 'Acerta o relógio do relé com a hora de Brasília (só equipe Aupus; com download em curso, agenda para o fim)' })
+  async relogio(@Param('equipamentoId') equipamentoId: string, @CurrentUser() user?: ScopedUser) {
+    return { data: await this.service.acertarRelogio(equipamentoId, user) };
+  }
+
   @Get(':id')
   @ApiOperation({ summary: 'Oscilografia decodificada: formas de onda, sinais digitais, fasores' })
   async detalhe(@Param('id') id: string, @CurrentUser() user?: ScopedUser) {
