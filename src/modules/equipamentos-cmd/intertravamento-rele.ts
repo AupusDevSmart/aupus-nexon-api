@@ -40,9 +40,9 @@ export function ehReset(txt: unknown): boolean {
   return /reset|rearm/.test(sem(txt));
 }
 
-/** Ponto que fecha o disjuntor ("Fechar", "close", "fechar_rl3_direto"). */
+/** Ponto que fecha o disjuntor ("Fechar", "close", "fechar_rl3_direto", "Ligar DJ" — "Desligar" não). */
 export function ehFechar(txt: unknown): boolean {
-  return /fechar|close/.test(sem(txt));
+  return /fechar|close|\bligar/.test(sem(txt));
 }
 
 /** Bandeirolas de proteção que o relé publica (URP6000: f27a, f51n, f86, fba…). Igual à web e ao alarme. */

@@ -64,6 +64,11 @@ describe('avaliarIntertravamento (NEXON-217)', () => {
     expect(avaliarIntertravamento({ ...base, nomePonto: 'Abrir', boId: 'fechar', coil: 51 })?.code).toBe('RELE_MAPEAMENTO_SUSPEITO');
   });
 
+  it('"Ligar" fecha e passa pela trava; "Desligar" é abrir', () => {
+    expect(avaliarIntertravamento({ ...base, nomePonto: 'Ligar DJ', boId: null, leitura: leitura13dez })?.code).toBe('FECHAR_PROTECAO_ATUADA');
+    expect(avaliarIntertravamento({ ...base, nomePonto: 'Desligar', boId: 'desligar', leitura: leitura13dez })).toBeNull();
+  });
+
   it('Abrir nunca é travado aqui, mesmo com proteção atuada ou sem leitura', () => {
     const abrir = { ...base, nomePonto: 'Abrir', boId: 'abrir', coil: 52, coilsFechar: [42] };
     expect(avaliarIntertravamento({ ...abrir, leitura: leitura13dez })).toBeNull();
