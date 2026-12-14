@@ -1,4 +1,4 @@
-import { avaliarIntertravamento, ContextoIntertravamento, idsLiberados, protecoesAtuadas } from './intertravamento-rele';
+import { avaliarIntertravamento, ContextoIntertravamento, idsLiberados, protecoesAtuadas, resetRemotoLiberado } from './intertravamento-rele';
 
 const agora = new Date('2026-12-13T11:35:26Z');
 // Leitura real do DJ-MED às 11:35:15 de 13/12 (59 atuada, 86 liberado, seletora em Remoto, DJ aberto).
@@ -54,6 +54,19 @@ describe('avaliarIntertravamento (NEXON-217)', () => {
     expect(avaliarIntertravamento(reset)?.code).toBe('RESET_REMOTO_BLOQUEADO');
     expect(avaliarIntertravamento({ ...reset, nomePonto: 'Rearme do relé', boId: null })?.code).toBe('RESET_REMOTO_BLOQUEADO');
     expect(avaliarIntertravamento({ ...reset, resetLiberado: true })).toBeNull();
+  });
+
+  it('Reset remoto liberado por padrão (14/12); só o DJ/relé em RELE_RESET_REMOTO_BLOQUEADO fica travado', () => {
+    const antes = process.env.RELE_RESET_REMOTO_BLOQUEADO;
+    try {
+      delete process.env.RELE_RESET_REMOTO_BLOQUEADO;
+      expect(resetRemotoLiberado('dj-1', ['rele-1'])).toBe(true);
+      process.env.RELE_RESET_REMOTO_BLOQUEADO = 'outro, rele-1';
+      expect(resetRemotoLiberado('dj-1', ['rele-1'])).toBe(false);
+      expect(resetRemotoLiberado('dj-2', ['rele-2'])).toBe(true);
+    } finally {
+      if (antes === undefined) delete process.env.RELE_RESET_REMOTO_BLOQUEADO; else process.env.RELE_RESET_REMOTO_BLOQUEADO = antes;
+    }
   });
 
   it('Reset nunca vira fechamento: coil de fechar ou bo_id de fechar → RELE_MAPEAMENTO_SUSPEITO, mesmo liberado', () => {

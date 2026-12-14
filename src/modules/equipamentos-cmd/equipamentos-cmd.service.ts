@@ -867,7 +867,7 @@ export class EquipamentosCmdService {
   /**
    * Intertravamento do disjuntor/relé (NEXON-217, regra em intertravamento-rele.ts): carrega o
    * mapeamento dos pontos do equipamento (modbus_bo/ton_bo), a última leitura do relé e a liberação
-   * do reset remoto (env RELE_RESET_REMOTO_LIBERADO). Falha ao ler = trava (o lado seguro).
+   * do reset remoto (env RELE_RESET_REMOTO_BLOQUEADO). Falha ao ler = trava (o lado seguro).
    */
   private async verificarIntertravamento(
     eqId: string,

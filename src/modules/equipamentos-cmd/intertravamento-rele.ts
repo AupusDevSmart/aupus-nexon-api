@@ -6,8 +6,9 @@
  * foi aceito e fechou o disjuntor com a proteção atuada. Regras daqui em diante, na API (vale para
  * web, apps já instalados e qualquer cliente):
  *
- *  - Reset remoto do relé: BLOQUEADO em todas as instalações até a validação em bancada/campo.
- *    Liberação por equipamento (DJ ou relé) em RELE_RESET_REMOTO_LIBERADO (ids separados por vírgula).
+ *  - Reset remoto do relé: LIBERADO (14/12/2026, pedido do usuário — o reset só limpa bandeirola; o que
+ *    fechou o DJ em 13/12 foi o Fechar, que segue travado abaixo). Bloqueio por equipamento (DJ ou relé),
+ *    se precisar, em RELE_RESET_REMOTO_BLOQUEADO (ids separados por vírgula).
  *  - Ponto cujo nome e mapeamento discordam (nome "Reset" num coil de fechar, ou o mesmo coil do
  *    Fechar) é recusado: o reset nunca pode virar fechamento.
  *  - Fechar: só com leitura do relé com menos de 5 min, nenhuma proteção atuada, 86 liberado e
@@ -64,15 +65,18 @@ export function protecoesAtuadas(d: Record<string, unknown> | null | undefined):
   return PROTECOES.map(([, n]) => n).filter((n) => on.has(n));
 }
 
-/** Lista RELE_RESET_REMOTO_LIBERADO ("id1, id2") → Set de ids. Vazio = reset remoto bloqueado em todos. */
+/** Lista de ids de env ("id1, id2") → Set. Usada por RELE_RESET_REMOTO_BLOQUEADO. */
 export function idsLiberados(env: string | undefined): Set<string> {
   return new Set(String(env ?? '').split(/[,\s;]+/).map((s) => s.trim()).filter(Boolean));
 }
 
-/** Reset remoto liberado para o DJ ou para algum relé dele (env RELE_RESET_REMOTO_LIBERADO). */
+/**
+ * Reset remoto do relé: liberado, salvo o DJ ou relé listado em RELE_RESET_REMOTO_BLOQUEADO (14/12/2026).
+ * O reset nunca vira fechamento: isso continua garantido por RELE_MAPEAMENTO_SUSPEITO.
+ */
 export function resetRemotoLiberado(djId: string, releIds: Array<string | null | undefined> = []): boolean {
-  const ok = idsLiberados(process.env.RELE_RESET_REMOTO_LIBERADO);
-  return [djId, ...releIds].some((x) => !!x && ok.has(String(x).trim()));
+  const bloqueados = idsLiberados(process.env.RELE_RESET_REMOTO_BLOQUEADO);
+  return ![djId, ...releIds].some((x) => !!x && bloqueados.has(String(x).trim()));
 }
 
 export interface ContextoIntertravamento {
