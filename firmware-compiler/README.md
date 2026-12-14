@@ -32,8 +32,13 @@ Portado de `/var/www/iot_nexon/firmware-compiler/` (servidor de producao,
 | `PORT` | `3211` | Porta HTTP. Em DEV/standalone use `3211` para nao conflitar com o compiler legado em `:3210` |
 | `ARTIFACTS_PUBLIC_PATH` | `/iot-compile/artifacts` | Path publico (sem dominio) que aparece nas URLs retornadas. Tem que bater com o `location` do nginx que serve `artifacts/` via alias |
 
-`HOME` precisa apontar para a home onde `/root/.platformio/` (toolchain ESP)
-foi instalada. Em prod o PM2 roda como root, default.
+Em prod o compilador e o `pio` rodam como `fwbuild` (usuário sem privilégio, NEXON-209):
+`firmware-compiler/sandbox.sh` (chamado pelo `deploy.sh`) cria o usuário, copia a toolchain
+para `/home/fwbuild/.platformio`, deixa `artifacts/` com dono dele, `.env*` da API em 600 e
+bloqueia (ACL) o resto de `/var/www`. Como root o compilador recusa compilar (dev: `FW_ALLOW_ROOT=1`).
+
+`HOME` precisa apontar para a home onde `.platformio/` (toolchain ESP)
+foi instalada (o ecosystem aponta para `/home/fwbuild`).
 
 ## Layout em runtime
 

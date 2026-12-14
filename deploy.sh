@@ -74,11 +74,8 @@ if [ -d firmware-compiler ]; then
   step "firmware-compiler: pnpm install"
   (cd firmware-compiler && pnpm install --prod --frozen-lockfile 2>/dev/null || pnpm install --prod)
 
-  step "firmware-compiler: garantindo artifacts/"
-  mkdir -p firmware-compiler/artifacts
-
-  step "firmware-compiler: startOrReload PM2"
-  pm2 startOrReload firmware-compiler/ecosystem.config.cjs --update-env
+  step "firmware-compiler: usuário fwbuild + startOrReload PM2 (sem root, NEXON-209)"
+  bash firmware-compiler/sandbox.sh
 fi
 
 step "Estado final"
