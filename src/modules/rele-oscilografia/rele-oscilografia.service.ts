@@ -108,7 +108,8 @@ export class ReleOscilografiaService implements OnModuleInit, OnModuleDestroy {
     const f = this.fila(rele);
     if (f.atual) return;                                 // já baixando: a fila segue sozinha
     this.logger.log(`[osc] ${rele.nome}: proteção atuou — lendo a memória do relé`);
-    await this.listar(f, undefined, true);
+    const itens = await this.listar(f, undefined, true);
+    if (itens === null) this.logger.warn(`[osc] ${rele.nome}: a TON não devolveu a lista em 90 s`);
   }
 
   // ------------------------------------------------------------------ resolução
@@ -386,7 +387,9 @@ export class ReleOscilografiaService implements OnModuleInit, OnModuleDestroy {
       if (!rele) continue;
       const f = this.fila(rele);
       if (f.atual || f.pendentes.length || Date.now() < f.semSuporteAte) continue;
-      await this.listar(f, undefined, true).catch(() => undefined);
+      this.logger.log(`[osc] ${rele.nome}: varredura — lendo a memória do relé`);
+      const itens = await this.listar(f, undefined, true).catch((e) => { this.logger.warn(`[osc] ${rele.nome}: lista falhou — ${(e as any)?.response?.message ?? (e as Error).message}`); return undefined; });
+      if (itens === null) this.logger.warn(`[osc] ${rele.nome}: a TON não devolveu a lista em 90 s`);
     }
   }
 

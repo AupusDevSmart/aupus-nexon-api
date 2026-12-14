@@ -78,13 +78,12 @@ export class ProtecaoReleAlarmeService {
     if (this.rodando || process.env.PROTECAO_RELE_ALARME === 'off') return;
     this.rodando = true;
     try {
-      const lock = await this.prisma.$queryRaw<Array<{ ok: boolean }>>`SELECT pg_try_advisory_lock(${LOCK_KEY}) AS ok`;
-      if (!lock[0]?.ok) return;
-      try {
-        await this.avaliarTodos();
-      } finally {
-        await this.prisma.$queryRaw`SELECT pg_advisory_unlock(${LOCK_KEY})`;
-      }
+      // Lock de TRANSAÇÃO: lock de sessão pegava numa conexão do pool e o unlock ia em outra →
+      // ficava preso para sempre e o tick só rodava quando caía na mesma conexão (86 de 14/12 não alarmou).
+      await this.prisma.$transaction(async (tx) => {
+        const lock = await tx.$queryRaw<Array<{ ok: boolean }>>`SELECT pg_try_advisory_xact_lock(${LOCK_KEY}) AS ok`;
+        if (lock[0]?.ok) await this.avaliarTodos();
+      }, { timeout: 60_000, maxWait: 10_000 });
     } catch (e: any) {
       this.logger.warn(`[protecao-rele] tick: ${e?.message ?? e}`);
     } finally {
