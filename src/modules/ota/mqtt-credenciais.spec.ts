@@ -20,14 +20,26 @@ const SEGREDO = 'x'.repeat(40);
 function montar(opts: { topico?: string | null; linha?: any; env?: Record<string, string> } = {}) {
   const env: Record<string, string> = { MQTT_CRED_SECRET: SEGREDO, MQTT_BROKER_SYNC_TOKEN: 't'.repeat(40), ...opts.env };
   const config: any = { get: (k: string) => env[k] };
-  const executeRaw = jest.fn().mockResolvedValue(1);
-  const queryRaw = jest.fn().mockResolvedValue(opts.linha ? [opts.linha] : []);
+  // Banco de mentira com uma linha só: o serviço relê depois de gravar.
+  let linha: any = opts.linha ? { revogada: false, ...opts.linha } : null;
+  const executeRaw = jest.fn().mockImplementation((sql: TemplateStringsArray, ...v: any[]) => {
+    const q = sql.join('?');
+    if (q.includes('INSERT')) {
+      if (!linha) linha = { usuario: v[1], senha_cifrada: v[2], topico_base: v[4], topico_anterior: null, revogada: false };
+    } else if (q.includes('senha_cifrada =')) {
+      if (linha && linha.senha_cifrada === v[v.length - 1]) linha = { ...linha, senha_cifrada: v[1], topico_base: v[5], revogada: false };
+    } else if (q.includes('topico_anterior = topico_base')) {
+      linha = { ...linha, topico_anterior: linha.topico_base, topico_base: v[0] };
+    }
+    return Promise.resolve(1);
+  });
+  const queryRaw = jest.fn().mockImplementation(() => Promise.resolve(linha ? [linha] : []));
   const prisma: any = {
     equipamentos: { findUnique: jest.fn().mockResolvedValue(opts.topico === null ? null : { topico_mqtt: opts.topico ?? 'AUPUS/GO/SEDE/RELE' }) },
     $queryRaw: queryRaw,
     $executeRaw: executeRaw,
   };
-  return { svc: new MqttCredenciaisService(prisma, config), executeRaw, queryRaw };
+  return { svc: new MqttCredenciaisService(prisma, config), executeRaw, queryRaw, linhaAtual: () => linha };
 }
 
 /** Valores interpolados no tagged template do Prisma ($executeRaw`...${v}...`). */
@@ -103,6 +115,39 @@ describe('MqttCredenciaisService.injetar', () => {
     const { svc } = montar({ linha: { usuario: 'ton-t1aaaaaa', senha_cifrada: 'v1.a.b.c', topico_base: 'AUPUS/GO/SEDE/RELE', topico_anterior: null } });
     const r = await svc.injetar('T1aaaaaa', files);
     expect(r.credencial.mudanca).toBe('regerada');
+  });
+
+  it('duas compilações ao mesmo tempo: a segunda usa a senha que ficou no banco', async () => {
+    const { svc, executeRaw } = montar();
+    // Outra compilação grava entre a leitura e o INSERT deste: o INSERT vira DO NOTHING.
+    const outra = montar();
+    const rOutra = await outra.svc.injetar('T1aaaaaa', files);
+    const linhaOutra = outra.linhaAtual();
+    let primeiraLeitura = true;
+    (svc as any).prisma.$queryRaw = jest.fn().mockImplementation(() => {
+      if (primeiraLeitura) { primeiraLeitura = false; return Promise.resolve([]); }
+      return Promise.resolve([linhaOutra]);
+    });
+    const r = await svc.injetar('T1aaaaaa', files);
+    expect(executeRaw).toHaveBeenCalledTimes(1);
+    expect(r.credencial.senha).toBe(rOutra.credencial.senha);
+    expect(r.credencial.mudanca).toBeUndefined();
+  });
+
+  it('credencial revogada ganha senha nova', async () => {
+    const primeiro = montar();
+    await primeiro.svc.injetar('T1aaaaaa', files);
+    const { svc } = montar({ linha: { ...primeiro.linhaAtual(), revogada: true } });
+    const r = await svc.injetar('T1aaaaaa', files);
+    expect(r.credencial).toMatchObject({ status: 'ok', mudanca: 'regerada' });
+  });
+
+  it('erro no banco: firmware segue anônimo e a compilação continua', async () => {
+    const { svc } = montar();
+    (svc as any).prisma.$queryRaw = jest.fn().mockRejectedValue(new Error('relation "mqtt_credenciais" does not exist'));
+    const r = await svc.injetar('T1aaaaaa', files);
+    expect(r.credencial.status).toBe('erro');
+    expect(r.files).toBe(files);
   });
 
   it('aceita o modo Simular (TESTE/<base>)', async () => {

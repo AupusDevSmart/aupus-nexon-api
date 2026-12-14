@@ -30,7 +30,8 @@ export type StatusCredencial =
   | 'desligado' // MQTT_CRED_SECRET ausente: firmware segue anônimo
   | 'sem_config' // projeto sem os #define do gerador (firmware antigo/outro)
   | 'topico_divergente' // MQTT_TOPIC_BASE do firmware ≠ tópico do equipamento
-  | 'topico_invalido'; // tópico com caractere que a ACL não aceita
+  | 'topico_invalido' // tópico com caractere que a ACL não aceita
+  | 'erro'; // falha ao gravar a credencial (ex.: SQL não aplicado): segue anônimo
 
 export interface ResultadoCredencial {
   status: StatusCredencial;
@@ -48,6 +49,7 @@ interface LinhaCredencial {
   senha_cifrada: string;
   topico_base: string;
   topico_anterior: string | null;
+  revogada: boolean;
 }
 
 export function usuarioMqttDaTon(equipamentoId: string): string {
@@ -135,42 +137,63 @@ export class MqttCredenciaisService {
       return { files, credencial: { status: 'topico_invalido', topicoBase: cfg.base } };
     }
 
-    const cred = await this.garantir(id, cfg.base);
+    let cred: Awaited<ReturnType<MqttCredenciaisService['garantir']>>;
+    try {
+      cred = await this.garantir(id, cfg.base);
+    } catch (e) {
+      this.logger.error(`[mqtt-cred] ${id}: credencial não gravada, firmware segue anônimo: ${(e as Error).message}`);
+      return { files, credencial: { status: 'erro', topicoBase: cfg.base } };
+    }
     const conteudo = files[cfg.arquivo]
       .replace(DEF_USER_RE, `#define MQTT_USER           "${cred.usuario}"`)
       .replace(DEF_PASS_RE, `#define MQTT_PASS           "${cred.senha}"`);
     return { files: { ...files, [cfg.arquivo]: conteudo }, credencial: { status: 'ok', topicoBase: cfg.base, ...cred } };
   }
 
-  /** Cria (ou reaproveita) a credencial da TON e acompanha a troca de tópico base. */
+  /**
+   * Cria (ou reaproveita) a credencial da TON e acompanha a troca de tópico base.
+   * Duas compilações ao mesmo tempo: só uma grava (INSERT ... DO NOTHING / UPDATE condicional) e
+   * as duas usam o que ficou no banco, para o firmware nunca levar uma senha que o broker não terá.
+   */
   private async garantir(
     equipamentoId: string,
     base: string,
-  ): Promise<Pick<ResultadoCredencial, 'usuario' | 'senha' | 'mudanca' | 'topicoAnterior'> & { usuario: string; senha: string }> {
+  ): Promise<Pick<ResultadoCredencial, 'mudanca' | 'topicoAnterior'> & { usuario: string; senha: string }> {
     const usuario = usuarioMqttDaTon(equipamentoId);
-    const [atual] = await this.prisma.$queryRaw<LinhaCredencial[]>`
-      SELECT usuario, senha_cifrada, topico_base, topico_anterior
-      FROM mqtt_credenciais WHERE equipamento_id = ${equipamentoId}::bpchar AND revogado_em IS NULL`;
-    const senhaAtual = atual ? this.decifrar(atual.senha_cifrada) : '';
+    const ler = async () => (await this.prisma.$queryRaw<LinhaCredencial[]>`
+      SELECT usuario, senha_cifrada, topico_base, topico_anterior, revogado_em IS NOT NULL AS revogada
+      FROM mqtt_credenciais WHERE equipamento_id = ${equipamentoId}::bpchar`)[0];
+    const atual = await ler();
+    const senhaAtual = atual && !atual.revogada ? this.decifrar(atual.senha_cifrada) : '';
 
     if (atual && senhaAtual) {
       if (atual.topico_base === base) return { usuario, senha: senhaAtual };
-      // Tópico mudou: a ACL mantém o anterior até a próxima troca (a TON ainda roda o firmware velho até o OTA terminar).
+      // Tópico mudou: a ACL mantém o anterior até a próxima troca (a TON roda o firmware velho até o OTA terminar).
       await this.prisma.$executeRaw`
         UPDATE mqtt_credenciais SET topico_anterior = topico_base, topico_base = ${base}, atualizado_em = now()
-        WHERE equipamento_id = ${equipamentoId}::bpchar`;
+        WHERE equipamento_id = ${equipamentoId}::bpchar AND topico_base <> ${base}`;
       return { usuario, senha: senhaAtual, mudanca: 'topico_alterado', topicoAnterior: atual.topico_base };
     }
 
     // 18 bytes → 24 caracteres base64url (A-Z a-z 0-9 - _): cabe no #define sem escape.
     const senha = randomBytes(18).toString('base64url');
-    await this.prisma.$executeRaw`
-      INSERT INTO mqtt_credenciais (equipamento_id, usuario, senha_cifrada, senha_hash, topico_base)
-      VALUES (${equipamentoId}::bpchar, ${usuario}, ${this.cifrar(senha)}, ${hashMosquitto(senha)}, ${base})
-      ON CONFLICT (equipamento_id) DO UPDATE SET
-        usuario = EXCLUDED.usuario, senha_cifrada = EXCLUDED.senha_cifrada, senha_hash = EXCLUDED.senha_hash,
-        topico_anterior = NULLIF(mqtt_credenciais.topico_base, EXCLUDED.topico_base),
-        topico_base = EXCLUDED.topico_base, revogado_em = NULL, atualizado_em = now()`;
+    if (!atual) {
+      await this.prisma.$executeRaw`
+        INSERT INTO mqtt_credenciais (equipamento_id, usuario, senha_cifrada, senha_hash, topico_base)
+        VALUES (${equipamentoId}::bpchar, ${usuario}, ${this.cifrar(senha)}, ${hashMosquitto(senha)}, ${base})
+        ON CONFLICT (equipamento_id) DO NOTHING`;
+    } else {
+      // Revogada ou não decifra (chave trocada): senha nova, só se ninguém trocou antes.
+      await this.prisma.$executeRaw`
+        UPDATE mqtt_credenciais SET usuario = ${usuario}, senha_cifrada = ${this.cifrar(senha)},
+          senha_hash = ${hashMosquitto(senha)}, topico_anterior = NULLIF(topico_base, ${base}),
+          topico_base = ${base}, revogado_em = NULL, atualizado_em = now()
+        WHERE equipamento_id = ${equipamentoId}::bpchar AND senha_cifrada = ${atual.senha_cifrada}`;
+    }
+    const final = await ler();
+    const senhaFinal = final && !final.revogada ? this.decifrar(final.senha_cifrada) : '';
+    if (!senhaFinal) throw new Error(`credencial MQTT de ${equipamentoId} não gravou`);
+    if (senhaFinal !== senha) return { usuario, senha: senhaFinal }; // outra compilação gravou primeiro
     return { usuario, senha, mudanca: atual ? 'regerada' : 'criada', topicoAnterior: atual?.topico_base ?? null };
   }
 
