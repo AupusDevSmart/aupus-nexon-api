@@ -223,7 +223,9 @@ async function handlePublishArtifact(req, res) {
 
         const b = runBuild(files, name);
 
-        const filename = `${safeName}-${safeVersion}-${Date.now()}.bin`;
+        // Sufixo aleatório: o .bin leva usuário/senha MQTT da TON (NEXON-208) e a pasta é servida
+        // sem login para a TON baixar; o nome não pode ser adivinhado nem listado.
+        const filename = `${safeName}-${safeVersion}-${Date.now()}-${crypto.randomBytes(12).toString('hex')}.bin`;
         const artifactPath = path.join(ARTIFACTS_DIR, filename);
         fs.writeFileSync(artifactPath, b.binBuffer);
 
@@ -298,8 +300,10 @@ const server = http.createServer((req, res) => {
         return handlePublishArtifact(req, res);
     }
 
-    // Lista artefatos disponiveis
+    // Lista artefatos: só com o token (NEXON-208). O .bin carrega a senha MQTT da TON e o
+    // /iot-compile/ do nginx é público para GET.
     if (req.method === 'GET' && req.url === '/artifacts') {
+        if (!tokenValido(req.headers['x-compiler-token'])) return sendJSON(res, 401, { error: 'Não autorizado' });
         return handleListArtifacts(res);
     }
 

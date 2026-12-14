@@ -1,0 +1,7 @@
+[Unit]
+Description=NexON: sincroniza usuarios e ACL do Mosquitto com a API (NEXON-208)
+After=network-online.target mosquitto.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /etc/mosquitto/nexon/sync.py

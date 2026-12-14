@@ -49,6 +49,7 @@ async function comAuditoria<T>(
 const resumoOta = (r: any) => ({
   versao: r?.versao_firmware ?? r?.version ?? null, md5: r?.md5 ?? null, tamanho: r?.size ?? null,
   execucao_id: r?.execucao_id ?? null, url: r?.url ?? null,
+  mqtt_credencial: r?.mqtt_credencial ?? null, mqtt_usuario: r?.mqtt_usuario ?? null,
 });
 import { JwtAuthGuard, Permissions, CurrentUser, Cliente, ClienteInfo } from '@/core';
 import { PlantaScopeGuard } from '@/core/modules/auth/guards/planta-scope.guard';
@@ -162,7 +163,7 @@ export class OtaController {
       acao: 'ton_ota', equipamentoId: id, operacao: `Firmware ${dto.version} compilado e enviado por OTA`,
       rota: `/equipamentos/${id}/ota/compilar-e-publicar`, user, cliente,
       detalhes: { versao: dto.version, projeto: dto.name, target_mac: dto.target_mac ?? null, arquivos: Object.keys(dto.files ?? {}).length },
-    }, () => this.otaService.compileAndPublish(id, dto), resumoOta);
+    }, () => this.otaService.compileAndPublish(id, dto, { user, cliente }), resumoOta);
   }
 }
 
@@ -187,6 +188,8 @@ export class FirmwareController {
       acao: 'firmware_compilado', equipamentoId: dto.equipamento_id ?? null,
       operacao: `Firmware compilado para gravação pela USB (${dto.name})`, rota: '/firmware/compilar', user, cliente,
       detalhes: { projeto: dto.name, arquivos: Object.keys(dto.files ?? {}).length },
-    }, () => this.otaService.compilar(dto), (r) => ({ tamanho: r?.firmware_size ?? null }));
+    }, () => this.otaService.compilar(dto, { user, cliente }), (r) => ({
+      tamanho: r?.firmware_size ?? null, mqtt_credencial: r?.mqtt_credencial ?? null, mqtt_usuario: r?.mqtt_usuario ?? null,
+    }));
   }
 }

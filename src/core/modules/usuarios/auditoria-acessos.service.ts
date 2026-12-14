@@ -107,7 +107,9 @@ export type AcaoAuditoria =
   | 'driver_alterado'
   // NEXON-204: firmware da TON — OTA disparado (publicar, compilar-e-publicar, teste de bancada) e compilação para USB
   | 'ton_ota'
-  | 'firmware_compilado';
+  | 'firmware_compilado'
+  // NEXON-208: usuário MQTT próprio da TON criado, regerado ou com tópico trocado (nunca a senha)
+  | 'mqtt_credencial';
 
 export interface RegistroAcesso {
   autorId: string | null;

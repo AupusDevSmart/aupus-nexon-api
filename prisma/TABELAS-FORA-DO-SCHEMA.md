@@ -29,6 +29,7 @@ monorepo mas nunca modeladas.
 | `pivo_config`, `pivo_programacoes` | idem, pivô | `.../2026-09-28_5-pivos.sql` |
 | `equipamentos_dados_dia`, `equipamentos_dados_dia_marca` | AupusNexOn — resumo diário dos gráficos de mês/ano (NEXON-28) | `.../2026-10-20d_equipamentos_dados_dia.sql` |
 | `contas`, `conta_usuarios`, `conta_admin_plantas` | AupusNexOn — conta do cliente, membros e plantas do Administrador da conta (NEXON-152, ADR 0008) | `.../2026-11-30a_contas_usuarios.sql` |
+| `mqtt_credenciais` | AupusNexOn — usuário MQTT por TON (NEXON-208) | `.../2026-12-14_mqtt_credenciais.sql` |
 | `iot_*` (7 tabelas) | `/var/www/iot_nexon/` — outro sistema | fora deste monorepo |
 
 Total: **28 tabelas** que o diff nao reconhece (15 levantadas em 2026-08-26 + 8 do AUPU-70 + 2 do NEXON-28 + 3 do NEXON-152).
