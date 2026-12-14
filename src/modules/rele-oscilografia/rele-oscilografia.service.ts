@@ -289,7 +289,9 @@ export class ReleOscilografiaService implements OnModuleInit, OnModuleDestroy {
         WHERE rele_equipamento_id = ${f.rele.releId}::bpchar AND status = 'pendente' AND NOT (carimbo = ANY(${vivos}::bigint[]))`;
     }
     // Mais nova primeiro (maior carimbo), na frente do que já estava na fila: o trip de agora chega antes.
-    novas.sort((a, b) => b.carimbo - a.carimbo);
+    // Ordena pela HORA decodificada: com bytes_invertidos o carimbo cru não segue a ordem do tempo.
+    const inv = !!f.rele.cfg?.bytes_invertidos;
+    novas.sort((a, b) => msDoCarimbo(b.carimbo, inv) - msDoCarimbo(a.carimbo, inv));
     f.pendentes.unshift(...novas.map((x) => x.id));
     f.esperaLista.splice(0).forEach((res) => res(itens));
     await this.proximo(f);
