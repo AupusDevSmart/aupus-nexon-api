@@ -6,6 +6,7 @@ import { PivoConfigDto, ProgramacaoPivoDto } from './dto/pivos.dto';
 import { brutoDoEncoder, tonDoEncoder } from './pivo-posicao.util';
 import { calibracaoVigente, desativarCalibracao } from './pivo-calibracao.repo';
 import { agoraEmSaoPaulo, lerData, validarAgenda, type Ocupado } from './pivo-agenda.util';
+import { proximosFeriadosSemPonta } from '../../shared/util/feriados-ponta';
 import { capacidades, isGlobal, MSG_SOMENTE_LEITURA, papelCanonico, isGestorConta } from '../../core/modules/auth/papeis';
 import {
   agruparConjugados,
@@ -86,6 +87,9 @@ export class PivosService {
     return {
       equipamento_id: eq.id,
       bloqueio_ponta: janelaOuPadrao(row?.bloqueio_ponta, PONTA_PADRAO),
+      // NEXON-215: a ponta só vale em dia útil; telas usam a lista para avisar "vai irrigar na ponta".
+      ponta_dias_uteis: true,
+      feriados_ponta: proximosFeriadosSemPonta(agoraEmSaoPaulo().data),
       reservado: janelaOuPadrao(row?.reservado, RESERVADO_PADRAO),
       origem_ponta: eq.numero_uc || eq.concessionaria ? { numero_uc: eq.numero_uc, concessionaria: eq.concessionaria } : null,
       motobomba_equipamento_id: row?.motobomba_equipamento_id ?? null,

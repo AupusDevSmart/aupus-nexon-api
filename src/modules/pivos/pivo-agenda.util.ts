@@ -156,7 +156,7 @@ export function validarAgenda(
     if (canhao && !agua) return erro('Canhão não liga no seco: deixe o Canhão em branco ou ponha Água = Sim.');
     // Mesma regra do disparo (dentroDaPonta): início dentro do bloqueio de ponta não liga.
     const dSem = ((new Date(`${data}T00:00:00Z`).getUTCDay() + 6) % 7) + 1;   // 1 = segunda … 7 = domingo
-    if (ponta && dentroDaPonta(ponta as JanelaComAtivo, { minutos: ini, diaSemana: dSem })) {
+    if (ponta && dentroDaPonta(ponta as JanelaComAtivo, { minutos: ini, diaSemana: dSem, data })) {
       return erro(`Começa no horário de ponta (${ponta.inicio}–${ponta.fim}), que está bloqueado neste pivô.`);
     }
     ok.push({

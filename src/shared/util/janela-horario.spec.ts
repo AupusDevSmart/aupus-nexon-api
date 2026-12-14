@@ -31,9 +31,9 @@ describe('janela-horario', () => {
   describe('momentoEmSaoPaulo', () => {
     it('converte UTC para America/Sao_Paulo (UTC-3), com dia ISO', () => {
       // 2026-09-28 (segunda) 02:30 UTC = domingo 27/09 23:30 em SP
-      expect(momentoEmSaoPaulo(new Date('2026-09-28T02:30:00Z'))).toEqual({ minutos: 23 * 60 + 30, diaSemana: 7 });
+      expect(momentoEmSaoPaulo(new Date('2026-09-28T02:30:00Z'))).toEqual({ minutos: 23 * 60 + 30, diaSemana: 7, data: '2026-09-27' });
       // 2026-09-28 21:00 UTC = segunda 18:00 em SP
-      expect(momentoEmSaoPaulo(new Date('2026-09-28T21:00:00Z'))).toEqual({ minutos: 18 * 60, diaSemana: 1 });
+      expect(momentoEmSaoPaulo(new Date('2026-09-28T21:00:00Z'))).toEqual({ minutos: 18 * 60, diaSemana: 1, data: '2026-09-28' });
     });
   });
 
