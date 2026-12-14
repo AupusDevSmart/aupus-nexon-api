@@ -1,4 +1,4 @@
-import { Body, Controller, Delete, Get, Param, Patch, Post, Put } from '@nestjs/common';
+import { Body, Controller, Delete, Get, Param, Patch, Post, Put, Query } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { CurrentUser } from '../auth/decorators/current-user.decorator';
 import { Permissions } from '../auth/decorators/permissions.decorator';
@@ -34,6 +34,13 @@ export class ContasController {
   @ApiOperation({ summary: 'Nome e documento da conta (super usuário ou equipe Aupus)' })
   atualizar(@Param('id') id: string, @Body() body: { nome?: string; documento?: string | null }, @CurrentUser() user: any) {
     return this.contas.atualizar(id, body ?? {}, user);
+  }
+
+  @Get(':id/usuarios/por-email')
+  @Permissions('usuarios.create_operador', 'usuarios.manage')
+  @ApiOperation({ summary: 'Usuário já cadastrado com este e-mail (para adicionar neste proprietário)' })
+  porEmail(@Param('id') id: string, @Query('email') email: string, @CurrentUser() user: any) {
+    return this.contas.buscarPorEmail(id, email, user);
   }
 
   @Post(':id/usuarios')
