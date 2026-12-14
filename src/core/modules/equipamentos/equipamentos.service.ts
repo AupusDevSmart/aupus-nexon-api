@@ -2101,6 +2101,8 @@ export class EquipamentosService {
    * Tópico de outra planta não pode ser reaproveitado (NEXON-204): quem gere a planta A
    * apontava um equipamento para o tópico da TON da planta B e passava a ler e comandar
    * a TON do outro cliente. Mesma planta continua podendo dividir (medidor + pivô).
+   * NEXON-208: também não pode ficar dentro nem por cima do tópico de outra planta — a ACL do
+   * broker dá `<tópico da TON>/#` a cada TON.
    * A planta do alvo vem de unidade/pai informados (cadastro ou troca) ou do próprio equipamento.
    */
   private async assertTopicoSemOutraPlanta(
@@ -2126,9 +2128,11 @@ export class EquipamentosService {
       LEFT JOIN unidades un ON un.id = COALESCE(o.unidade_id, pai.unidade_id)
       WHERE o.deleted_at IS NULL
         AND (${alvo.id ?? null}::text IS NULL OR o.id <> ${alvo.id ?? null}::bpchar)
-        AND lower(trim(o.topico_mqtt)) = lower(${t})`;
+        AND (lower(trim(o.topico_mqtt)) = lower(${t})
+             OR starts_with(lower(trim(o.topico_mqtt)), lower(${t}) || '/')
+             OR starts_with(lower(${t}), lower(trim(o.topico_mqtt)) || '/'))`;
     if (outros.some((o) => (o.planta_id ?? null) !== plantaAlvo)) {
-      throw new ConflictException('Este tópico MQTT já é de um equipamento de outra planta.');
+      throw new ConflictException('Este tópico MQTT já é de um equipamento de outra planta (ou fica dentro ou por cima do tópico dele).');
     }
   }
 

@@ -212,6 +212,17 @@ describe('conflitoDeTopico', () => {
   ])('%s', (_n, o, esperado) => {
     expect(conflitoDeTopico('A/B', dono, [o])).toBe(esperado);
   });
+  it('satélite só é exceção se for da mesma planta e não for credencial de outra TON', () => {
+    const sat = { equipamentoId: 'S1', topico: 'A/B/satellite/X', ton: true };
+    expect(conflitoDeTopico('A/B', dono, [{ ...sat, planta: 'P2' }])).toBe('A/B/satellite/X');
+    expect(conflitoDeTopico('A/B', dono, [{ ...sat, planta: 'P1', credencial: true }])).toBe('A/B/satellite/X');
+  });
+  it('quem chegou depois não tira o tópico de quem já estava', () => {
+    const antigo = { ...dono, desde: new Date('2026-12-01') };
+    const novo = { equipamentoId: 'M9', topico: 'A/B/x', ton: false, planta: 'P2', desde: new Date('2026-12-10') };
+    expect(conflitoDeTopico('A/B', antigo, [novo])).toBeNull();
+    expect(conflitoDeTopico('A/B', antigo, [{ ...novo, desde: new Date('2026-11-01') }])).toBe('A/B/x');
+  });
   it('modo Simular compara também sem o TESTE/', () => {
     expect(conflitoDeTopico('TESTE/A/B', dono, [{ equipamentoId: 'T2', topico: 'A/B/C', ton: true, planta: 'P1' }])).toBe('A/B/C');
   });
