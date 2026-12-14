@@ -21,16 +21,21 @@ if ! id "$USUARIO" >/dev/null 2>&1; then
   useradd --system --create-home --home-dir "$HOME_FW" --shell /usr/sbin/nologin "$USUARIO"
 fi
 chmod 700 "$HOME_FW"
-install -d -o "$USUARIO" -g "$USUARIO" -m 700 "$HOME_FW/tmp"
+# Nada de chown/chmod recursivo em caminho que o fwbuild controla (ele poderia trocar
+# por symlink para /etc e o root mudaria o dono do alvo): só cria o que não existe.
+[ -e "$HOME_FW/tmp" ] || [ -L "$HOME_FW/tmp" ] || install -d -o "$USUARIO" -g "$USUARIO" -m 700 "$HOME_FW/tmp"
 
-if [ ! -d "$HOME_FW/.platformio/packages" ] && [ -d /root/.platformio ]; then
+if [ ! -e "$HOME_FW/.platformio" ] && [ ! -L "$HOME_FW/.platformio" ] && [ -d /root/.platformio ]; then
   echo "copiando /root/.platformio para $HOME_FW/.platformio"
-  cp -a /root/.platformio "$HOME_FW/.platformio"
+  cp -a /root/.platformio "$HOME_FW/.platformio.novo"
+  chown -R -P "$USUARIO:$USUARIO" "$HOME_FW/.platformio.novo"
+  mv -T "$HOME_FW/.platformio.novo" "$HOME_FW/.platformio"
 fi
-[ -d "$HOME_FW/.platformio" ] && chown -R "$USUARIO:$USUARIO" "$HOME_FW/.platformio"
 
-install -d -o "$USUARIO" -g "$USUARIO" -m 755 "$DIR/artifacts"
-chown -R "$USUARIO:$USUARIO" "$DIR/artifacts"
+# artifacts/ fica dentro de pasta do root (o fwbuild não troca a pasta): só a pasta muda de
+# dono; .bin antigos do root ele apaga pelo GC porque tem escrita na pasta.
+install -d -m 755 "$DIR/artifacts"
+chown -h "$USUARIO:$USUARIO" "$DIR/artifacts"
 
 # Segredos da API: só root lê.
 for f in "$API_DIR"/.env "$API_DIR"/.env.*; do
