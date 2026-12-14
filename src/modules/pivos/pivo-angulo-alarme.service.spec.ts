@@ -15,6 +15,7 @@ interface Cena {
   dir?: 'D' | 'E' | null;
   percentual?: number | null;
   tonIdadeMs?: number | null;
+  remoto?: 0 | 1 | null;
 }
 
 function montar(parametros: Record<string, unknown> = { encoder_equipamento_id: 'enc-1', encoder_resolucao: 4096, tempo_volta_100: 21 }) {
@@ -51,6 +52,7 @@ function montar(parametros: Record<string, unknown> = { encoder_equipamento_id: 
     giroAtual: jest.fn(async () => ({
       dir: cena.dir ?? null, lido: true, percentual: cena.percentual === undefined ? 100 : cena.percentual,
       ton: cena.tonIdadeMs === null ? null : { em: new Date(agora - (cena.tonIdadeMs ?? 20_000)), e: cena.dir ? 2 : 0 },
+      remoto: cena.remoto === undefined ? 1 : cena.remoto,
     })),
   };
   let svc = new PivoAnguloAlarmeService(prisma, seq);
@@ -83,6 +85,23 @@ describe('alarmes do ângulo do pivô', () => {
       await m.passo(0, { idadeLeituraMs: 30 * MIN, tonIdadeMs: 10 * MIN });
       await m.passo(1, { idadeLeituraMs: null, tonIdadeMs: null });
       expect(m.abertos).toHaveLength(0);
+    });
+
+    it('chave em Local (BI07 = 0): encoder mudo não alarma; aberto fecha ao ir para Local', async () => {
+      const m = montar();
+      await m.passo(0, { idadeLeituraMs: 30 * MIN, remoto: 0 });
+      expect(m.abertos).toHaveLength(0);
+      await m.passo(1, { idadeLeituraMs: 31 * MIN, remoto: 1 });
+      expect(m.vivos()).toEqual(['encoder_sem_resposta']);
+      await m.passo(2, { idadeLeituraMs: 32 * MIN, remoto: 0 });
+      expect(m.vivos()).toEqual([]);
+      expect(m.abertos[0].dados_snapshot.normalizado_por).toBe('Chave em Local: o encoder não lê nesse modo');
+    });
+
+    it('sem leitura da chave (null): segue alarmando como antes', async () => {
+      const m = montar();
+      await m.passo(0, { idadeLeituraMs: 13 * MIN, remoto: null });
+      expect(m.vivos()).toEqual(['encoder_sem_resposta']);
     });
 
     it('tiraram o encoder da Configuração: o alarme aberto fecha', async () => {

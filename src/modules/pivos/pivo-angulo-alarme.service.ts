@@ -108,7 +108,11 @@ export class PivoAnguloAlarmeService {
     const idadeMs = pos.lido_em ? agora - new Date(pos.lido_em).getTime() : null;
     const mudo = idadeMs === null || idadeMs > ENCODER_MUDO_MS;
     const abertoEnc = abertos.get(chave('encoder_sem_resposta'));
-    if (enc.resolucao && tonViva && mudo && !abertoEnc) {
+    // Chave em LOCAL (BI07 = 0): o encoder só lê em REMOTO — ficar mudo é o esperado, não alarme (14/12/2026).
+    const emLocal = giro.remoto === 0;
+    if (emLocal && abertoEnc) {
+      await this.resolver(abertoEnc, { normalizado_por: 'Chave em Local: o encoder não lê nesse modo' });
+    } else if (enc.resolucao && tonViva && mudo && !abertoEnc && !emLocal) {
       await this.abrir(p.id, 'encoder_sem_resposta', `${nome}: encoder sem resposta`, 'ALTA', {
         ultima_leitura: pos.lido_em ?? null,
         detalhe: idadeMs === null ? 'A TON nunca publicou leitura deste encoder' : `Sem leitura nova há ${Math.round(idadeMs / 60_000)} min, com a TON online`,

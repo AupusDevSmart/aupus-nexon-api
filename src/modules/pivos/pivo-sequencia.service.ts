@@ -1221,7 +1221,7 @@ export class PivoSequenciaService implements OnModuleInit {
    * O que os alarmes do ângulo (NEXON-103) precisam saber do giro agora: o lado comandado
    * lido das entradas, o percentímetro em curso e a TON que executa (viva ou não).
    */
-  async giroAtual(id: string): Promise<{ dir: 'D' | 'E' | null; lido: boolean; percentual: number | null; ton: { em: Date; e: number } | null }> {
+  async giroAtual(id: string): Promise<{ dir: 'D' | 'E' | null; lido: boolean; percentual: number | null; ton: { em: Date; e: number } | null; remoto: 0 | 1 | null }> {
     const pts = await this.pontos(id);
     const st = await this.statusPivo(pts);
     const ton = await this.tonLocal(pts).catch(() => null);
@@ -1235,6 +1235,8 @@ export class PivoSequenciaService implements OnModuleInit {
       lido: st.direita !== null && st.esquerda !== null,
       percentual: Number.isFinite(pct) && pct >= 0 ? pct : null,
       ton: ton ? { em: ton.em, e: ton.e } : null,
+      // Chave Local/Remoto (BI07): em LOCAL (0) o encoder não lê (14/12/2026) — null = sem o ponto ou sem leitura
+      remoto: await this.lerStatus(pts.st.remoto).catch(() => null),
     };
   }
 
