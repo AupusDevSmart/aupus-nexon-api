@@ -388,7 +388,13 @@ export class ReleOscilografiaService implements OnModuleInit, OnModuleDestroy {
       const f = this.fila(rele);
       if (f.atual || f.pendentes.length || Date.now() < f.semSuporteAte) continue;
       this.logger.log(`[osc] ${rele.nome}: varredura — lendo a memória do relé`);
-      const itens = await this.listar(f, undefined, true).catch((e) => { this.logger.warn(`[osc] ${rele.nome}: lista falhou — ${(e as any)?.response?.message ?? (e as Error).message}`); return undefined; });
+      const itens = await this.listar(f, undefined, true).catch((e) => {
+        const m = String((e as any)?.response?.message ?? (e as Error).message);
+        this.logger.warn(`[osc] ${rele.nome}: lista falhou — ${m}`);
+        // TON ainda terminando um download (ex.: API reiniciou no meio): tenta de novo em ~3 min, não em 6 h.
+        if (/osc_ocupada/.test(m)) this.ultimoAuto = Date.now() - AUTO_MS + 3 * 60_000;
+        return undefined;
+      });
       if (itens === null) this.logger.warn(`[osc] ${rele.nome}: a TON não devolveu a lista em 90 s`);
     }
   }
