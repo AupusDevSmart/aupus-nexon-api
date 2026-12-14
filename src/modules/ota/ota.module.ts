@@ -4,6 +4,8 @@ import { PrismaModule } from '@/core';
 import { MqttModule } from '../../shared/mqtt/mqtt.module';
 import { FirmwareController, OtaController } from './ota.controller';
 import { OtaService } from './ota.service';
+import { MqttCredenciaisService } from './mqtt-credenciais.service';
+import { MqttBrokerController } from './mqtt-broker.controller';
 
 /**
  * Modulo OTA — disparo de atualizacao de firmware via MQTT.
@@ -12,8 +14,8 @@ import { OtaService } from './ota.service';
  */
 @Module({
   imports: [PrismaModule, MqttModule],
-  controllers: [OtaController, FirmwareController],
-  providers: [OtaService],
-  exports: [OtaService],
+  controllers: [OtaController, FirmwareController, MqttBrokerController],
+  providers: [OtaService, MqttCredenciaisService],
+  exports: [OtaService, MqttCredenciaisService],
 })
 export class OtaModule {}

@@ -17,6 +17,7 @@ import type { ClienteInfo } from '@/core';
 import { AuditoriaAcessosService } from '@/core/modules/usuarios/auditoria-acessos.service';
 import { papelCanonico } from '@/core/modules/auth/papeis';
 import { MqttService } from '../../shared/mqtt/mqtt.service';
+import { MqttCredenciaisService, ResultadoCredencial } from './mqtt-credenciais.service';
 import {
   CompilarFirmwareDto,
   TriggerOtaDto,
@@ -63,6 +64,12 @@ export function versaoDoFirmware(files: Record<string, string> | undefined): str
   return null;
 }
 
+/** Nome dado pelo compilador desde o NEXON-208: <nome>-<versão>-<ms>-<24 hex>.bin. */
+const ARTEFATO_COM_SENHA_RE = /-\d{13}-[0-9a-f]{24}\.bin$/;
+const ARTEFATO_TTL_MS = 6 * 3_600_000;
+
+export type QuemCompila = { user?: { id?: string; nome?: string; role?: string } | null; cliente?: ClienteInfo };
+
 @Injectable()
 export class OtaService implements OnModuleInit {
   private readonly logger = new Logger(OtaService.name);
@@ -72,6 +79,7 @@ export class OtaService implements OnModuleInit {
     private readonly mqtt: MqttService,
     private readonly config: ConfigService,
     private readonly auditoria: AuditoriaAcessosService,
+    private readonly credenciais: MqttCredenciaisService,
   ) {}
 
   /**
@@ -79,7 +87,7 @@ export class OtaService implements OnModuleInit {
    * planta/unidade, versão, md5 e resultado. Nunca lança — a trilha não desfaz a ação.
    */
   async auditar(r: {
-    acao: 'ton_ota' | 'firmware_compilado';
+    acao: 'ton_ota' | 'firmware_compilado' | 'mqtt_credencial';
     equipamentoId: string | null;
     operacao: string;
     user?: { id?: string; nome?: string; role?: string } | null;
@@ -136,6 +144,29 @@ export class OtaService implements OnModuleInit {
       otaStatus: (topic, dados) => void this.aoStatusOta(topic, dados).catch((e) => this.logger.warn(`ota/status: ${(e as Error).message}`)),
       tonStatus: (eqId, dados) => void this.aoAnuncioTon(eqId, dados).catch((e) => this.logger.warn(`status TON: ${(e as Error).message}`)),
     });
+    // O .bin compilado carrega a senha MQTT da TON e a pasta é pública (a TON baixa sem login):
+    // some depois de ARTEFATO_TTL_MS. Reenviar firmware antigo = compilar de novo.
+    const limpar = () => void this.limparArtefatosAntigos().catch((e) => this.logger.warn(`limpeza de artefatos: ${(e as Error).message}`));
+    limpar();
+    setInterval(limpar, 30 * 60_000).unref();
+  }
+
+  /** Apaga .bin compilados (nome com sufixo aleatório, NEXON-208) mais velhos que o prazo. Não toca nos de teste de bancada. */
+  async limparArtefatosAntigos(agora = Date.now()): Promise<number> {
+    const dir = path.resolve(process.cwd(), 'firmware-compiler', 'artifacts');
+    const nomes = await fs.readdir(dir).catch(() => [] as string[]);
+    let apagados = 0;
+    for (const nome of nomes) {
+      if (!ARTEFATO_COM_SENHA_RE.test(nome)) continue;
+      const arq = path.join(dir, nome);
+      const st = await fs.stat(arq).catch(() => null);
+      if (st && agora - st.mtimeMs > ARTEFATO_TTL_MS) {
+        await fs.unlink(arq).catch(() => undefined);
+        apagados++;
+      }
+    }
+    if (apagados) this.logger.log(`[ota] ${apagados} artefato(s) de firmware apagado(s) (passaram de ${ARTEFATO_TTL_MS / 3_600_000} h)`);
+    return apagados;
   }
 
   private novoId(): string {
@@ -498,6 +529,7 @@ export class OtaService implements OnModuleInit {
   async compileAndPublish(
     equipamentoId: string,
     dto: CompilePublishOtaDto,
+    quem?: QuemCompila,
   ): Promise<OtaStatusResponseDto> {
     const equipamento = await this.prisma.equipamentos.findUnique({
       where: { id: equipamentoId },
@@ -515,7 +547,18 @@ export class OtaService implements OnModuleInit {
 
     // Antes do triggerOta (que registra a execução nova): o último OTA foi o teste de bancada?
     const noTeste = await this.estaNoTeste(equipamentoId);
-    const artifact = await this.compileArtifact(dto);
+    // NEXON-208: usuário/senha MQTT próprios da TON no config.h.
+    const { files, credencial } = await this.credenciais.injetar(equipamentoId, dto.files as Record<string, string>);
+    await this.auditarCredencial(equipamentoId, credencial, quem, `/equipamentos/${equipamentoId}/ota/compilar-e-publicar`);
+    this.exigirCredencial(credencial);
+    const artifact = await this.compileArtifact({ ...dto, files });
+    // Firmware com senha só sai depois que o broker aceita essa senha (ele sincroniza a cada minuto):
+    // TON que reinicia com senha que o broker não conhece ficaria fora do ar.
+    if (credencial.status === 'ok' && !(await this.credenciais.aguardarNoBroker(credencial.usuario!, credencial.senha!, credencial.topicoBase!))) {
+      throw new ServiceUnavailableException(
+        'O broker MQTT ainda não reconhece o usuário desta TON. O firmware não foi enviado; tente de novo em 2 minutos.',
+      );
+    }
     const publicBase = this.getPublicBaseUrl();
     const url = `${publicBase}${artifact.path}`;
 
@@ -534,7 +577,10 @@ export class OtaService implements OnModuleInit {
       viaTeste = true;
     }
 
-    return { ...result, size: artifact.size, md5: artifact.md5, ...(viaTeste ? { via_teste: true } : {}) };
+    return {
+      ...result, size: artifact.size, md5: artifact.md5, ...(viaTeste ? { via_teste: true } : {}),
+      mqtt_credencial: credencial.status, ...(credencial.usuario ? { mqtt_usuario: credencial.usuario } : {}),
+    } as OtaStatusResponseDto;
   }
 
   /**
@@ -581,14 +627,19 @@ export class OtaService implements OnModuleInit {
   }
 
   /** Só compila (gravação pela USB). Devolve o mesmo JSON do compilador (firmware em base64). */
-  async compilar(dto: CompilarFirmwareDto): Promise<Record<string, unknown>> {
+  async compilar(dto: CompilarFirmwareDto, quem?: QuemCompila): Promise<Record<string, unknown>> {
     const endpoint = this.compilerEndpoint('/compile');
+    // NEXON-208: com a TON informada, o firmware da USB já sai com o usuário/senha MQTT dela.
+    // Sem conferir o broker aqui: se ele ainda não tiver a senha, a TON entra anônima e tenta de novo.
+    const { files, credencial } = await this.credenciais.injetar(dto.equipamento_id, dto.files);
+    await this.auditarCredencial(dto.equipamento_id ?? null, credencial, quem, '/firmware/compilar');
+    this.exigirCredencial(credencial);
     let resp: Response;
     try {
       resp = await fetch(endpoint, {
         method: 'POST',
         headers: this.compilerHeaders(),
-        body: JSON.stringify({ files: dto.files, name: dto.name }),
+        body: JSON.stringify({ files, name: dto.name }),
       });
     } catch (err) {
       this.logger.error(`firmware-compiler inacessível em ${endpoint}: ${(err as Error).message}`);
@@ -598,7 +649,40 @@ export class OtaService implements OnModuleInit {
     if (!resp.ok) {
       throw new BadRequestException({ message: data.error || 'Compilação falhou', details: data.details });
     }
-    return data;
+    return { ...data, mqtt_credencial: credencial.status, ...(credencial.usuario ? { mqtt_usuario: credencial.usuario } : {}) };
+  }
+
+  /**
+   * Com o broker fechado para anônimo (MQTT_EXIGE_CREDENCIAL=true), firmware sem usuário/senha
+   * deixaria a TON fora do ar depois de gravado: recusa a compilação e diz por quê.
+   */
+  private exigirCredencial(c: ResultadoCredencial): void {
+    if (c.status === 'ok' || this.config.get<string>('MQTT_EXIGE_CREDENCIAL') !== 'true') return;
+    const motivo: Record<string, string> = {
+      sem_equipamento: 'informe a TON (equipamento) para gerar o usuário MQTT dela',
+      desligado: 'MQTT_CRED_SECRET não está configurado na API',
+      sem_config: 'o projeto não tem os #define MQTT_USER/MQTT_PASS do gerador',
+      topico_divergente: 'o tópico base do firmware é diferente do tópico cadastrado na TON',
+      topico_invalido: 'o tópico base tem caractere que a ACL do broker não aceita',
+      topico_sobreposto: 'o tópico base cobre (ou fica dentro do) tópico de outro equipamento',
+      revogado: 'o usuário MQTT desta TON foi revogado',
+      chave_trocada: 'a senha guardada não abre com o MQTT_CRED_SECRET atual',
+      erro: 'falha ao gravar o usuário MQTT',
+    };
+    throw new BadRequestException(`Broker fechado para anônimo e o firmware sairia sem usuário MQTT: ${motivo[c.status] ?? c.status}.`);
+  }
+
+  /** Auditoria da credencial MQTT da TON quando ela nasce, é regerada ou muda de tópico. Nunca grava a senha. */
+  private async auditarCredencial(
+    equipamentoId: string | null, c: ResultadoCredencial, quem: QuemCompila | undefined, rota: string,
+  ): Promise<void> {
+    if (!c.mudanca) return;
+    const texto = { criada: 'Usuário MQTT da TON criado', topico_alterado: 'Tópico do usuário MQTT da TON alterado' }[c.mudanca];
+    await this.auditar({
+      acao: 'mqtt_credencial', equipamentoId, operacao: texto, rota, resultado: 'ok',
+      user: quem?.user ?? null, cliente: quem?.cliente,
+      detalhes: { mqtt_usuario: c.usuario, mudanca: c.mudanca, topico_base: c.topicoBase, topico_anterior: c.topicoAnterior ?? null },
+    });
   }
 
   private compilerEndpoint(rota: string): string {
