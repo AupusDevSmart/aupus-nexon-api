@@ -223,6 +223,8 @@ export function montarEventosPivo(seqsDesc: SeqPivo[], logs: LogPivo[], ctx: Ctx
         linha_do_tempo: linha,
         resumo: null,
         chamado: null,
+        marcador: 'neutro',
+        oscilografia_id: null,
       };
       const m: EventoPivoMontado = { evento: ev, giro: null };
       out.push(m);
@@ -297,6 +299,8 @@ export function montarEventosPivo(seqsDesc: SeqPivo[], logs: LogPivo[], ctx: Ctx
           linha_do_tempo: [{ em: iso(fimSeq), texto: normal ? 'Parada programada atingida' : painel ? 'Desligado no painel' : `Parada automática: ${motivo}`, tom: normal ? 'ok' : painel ? null : 'erro' }],
           resumo: null,
           chamado: null,
+          marcador: 'neutro',
+          oscilografia_id: null,
         },
         giro: null,
       });
@@ -350,6 +354,8 @@ export function montarEventosPivo(seqsDesc: SeqPivo[], logs: LogPivo[], ctx: Ctx
         linha_do_tempo: passos,
         resumo: null,
         chamado: null,
+        marcador: 'neutro',
+        oscilografia_id: null,
       },
       giro: null,
     });

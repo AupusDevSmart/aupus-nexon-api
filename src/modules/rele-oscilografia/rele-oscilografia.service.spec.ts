@@ -34,6 +34,10 @@ function montar() {
         else r.idx = v[8];
         return [{ id: r.id, status: r.status, tentativas: r.tentativas }];
       }
+      if (q.includes('SELECT TRIM(id) AS id, status, ts_inicio')) {
+        const r = [...linhas.values()].find((x) => x.carimbo === Number(v[2]));
+        return r ? [{ id: r.id, status: r.status, ts_inicio: null, vista_em: null, analisada_em: null, criada: true }] : [];
+      }
       if (q.includes('SELECT idx, carimbo, regs, status FROM rele_oscilografias')) {
         const r = linhas.get(v[0]);
         return r ? [{ idx: r.idx, carimbo: BigInt(r.carimbo), regs: r.regs, status: r.status }] : [];
@@ -65,7 +69,7 @@ function montar() {
   jest.spyOn(svc as any, 'releDaMensagem').mockResolvedValue(rele);
   const tick = () => new Promise((r) => setImmediate(r));
   const enviar = (d: any) => svc.receber('ton-1', { dev: 'Rele', addr: 1, ...d });
-  return { svc, linhas, comandos, enviar, tick, ultimoJob: () => job };
+  return { svc, linhas, comandos, enviar, tick, ultimoJob: () => job, cmd, rele };
 }
 
 const itemDe = (idx: number, c: number) => [idx, 1, c % 0x10000, Math.floor(c / 0x10000) % 0x10000, Math.floor(c / 0x100000000)];
@@ -173,3 +177,47 @@ describe('oscilografia — fluxo do download', () => {
     } finally { jest.useRealTimers(); }
   });
 });
+
+describe('oscilografia — pedidos juntos no mesmo relé', () => {
+  it('lista em curso: o 2º pedido espera a mesma resposta (um "osc lista" só)', async () => {
+    const m = montar();
+    const a = m.svc.baixarMaisNova(m.rele as any, {});
+    const b = m.svc.baixarDoRele('dj-1');
+    await m.tick(); await m.tick();
+    expect(m.comandos.filter((c) => c.startsWith('osc lista'))).toEqual(['osc lista 1']);
+    await m.enviar({ osc: 'lista', itens: [itemDe(0, CAR_A)] });
+    await expect(a).resolves.toMatchObject({ status: 'baixando', criada: true });
+    await expect(b).resolves.toMatchObject({ iniciado: true });
+  });
+
+  it('a mais nova logo depois da lista: um "osc ler" por idx (sem corrida com a fila)', async () => {
+    const m = montar();
+    const a = m.svc.baixarMaisNova(m.rele as any, {});
+    await m.tick();
+    await m.enviar({ osc: 'lista', itens: [itemDe(0, CAR_B), itemDe(1, CAR_A)] });
+    const r = await a;
+    await m.tick(); await m.tick();
+    const lers = m.comandos.filter((c) => c.startsWith('osc ler'));
+    expect(lers).toEqual(['osc ler 1 1']); // mais nova (CAR_A, idx 1) primeiro, uma vez só
+    expect(r.status).toBe('baixando');
+    expect(m.svc.naFila(r.rowId)).toBe(true);
+  });
+
+  it('envio da lista falhou para quem começou: quem só esperava tenta o próprio envio', async () => {
+    const m = montar();
+    const original = m.cmd.comandoTon.getMockImplementation();
+    let falhou = false;
+    m.cmd.comandoTon.mockImplementation(async (p: any) => {
+      if (!falhou && p.cmd.startsWith('osc lista')) { falhou = true; await m.tick(); throw new Error('TON sem resposta'); }
+      return original(p);
+    });
+    const a = m.svc.baixarMaisNova(m.rele as any, { esperaListaMs: 60_000 });
+    const b = m.svc.baixarMaisNova(m.rele as any, { esperaListaMs: 60_000 });
+    await expect(a).rejects.toThrow(/TON sem resposta/);
+    await m.tick(); await m.tick();
+    expect(m.comandos.filter((c) => c.startsWith('osc lista'))).toEqual(['osc lista 1']);
+    await m.enviar({ osc: 'lista', itens: [itemDe(0, CAR_A)] });
+    await expect(b).resolves.toMatchObject({ criada: true });
+  });
+});
+

@@ -45,9 +45,14 @@ Ambas autenticadas; resposta no envelope padrão `{ success, data }`.
   criticidade: 'alta' | 'media' | null;
   linha_do_tempo: Array<{ em: string, texto: string, quem?: string | null, tom?: 'ok' | 'alerta' | 'erro' | null }>;
   resumo: Array<{ rotulo: string, valor: string }> | null;   // pivô finalizado, falha do inversor
-  chamado: { id, numero: number | null, titulo: string | null, status: string | null } | null;
+  chamado: { id, numero: number | null, titulo: string | null, status: string | null,
+             protocolo: string | null } | null;   // protocolo da concessionária (falta de energia), quando houver
+  marcador: 'erro' | 'ok' | 'alerta' | 'neutro';            // cor da bolinha da linha (NEXON-219)
+  oscilografia_id: string | null;                           // oscilografia do relé ligada ao trip (NEXON-219)
 }
 ```
+
+Campos novos do NEXON-219 só foram **acrescentados**: app antigo ignora e continua funcionando.
 
 ## Como desenhar (igual em web, iOS e Android)
 
@@ -60,6 +65,9 @@ Ambas autenticadas; resposta no envelope padrão `{ success, data }`.
 - Seta abre/recolhe a `linha_do_tempo` (hora + texto + "por {quem}" quando houver; cor pelo `tom`),
   depois o `resumo` (rótulo: valor) e, se houver, "Chamado nº {numero}".
 - Sem filtros e sem rodapé de contagem. "Ver mais" pelo `proximo`.
+- `marcador` = bolinha no começo da linha: `erro` vermelho, `ok` verde, `alerta` amarelo, `neutro` cinza.
+- `oscilografia_id` preenchido → botão "Ver oscilografia" na linha (abre a Análise do trip,
+  `GET /oscilografias/:id`). `chamado.protocolo` → "Protocolo {protocolo}" junto do chamado.
 
 ## Regras que a API já aplica
 
@@ -69,6 +77,16 @@ Ambas autenticadas; resposta no envelope padrão `{ success, data }`.
   eventos dos equipamentos liberados, inclusive comandos de outras pessoas nesses equipamentos.
 - Quem é da Aupus e comandou equipamento de cliente aparece como "Equipe Aupus" para o cliente.
 - Parada automática nunca leva nome de pessoa.
+- `marcador`: trip / proteção atuada / parada automática = `erro`; disjuntor fechado (posição mudou
+  para fechado, comando Fechar confirmado ou fechado no painel) = `ok`; falta de energia = `alerta`;
+  nos demais, selo de erro = `erro`, senão `neutro`. Vale para todos os tipos de equipamento.
+- Trip do relé (proteção no mesmo instante da abertura, ou alarme de TRIP do SOE): título
+  «TRIP · Sobretensão (59)» (mais de uma proteção: a primeira + «+N»; sem proteção traduzida: «TRIP»).
+  O motivo com as fases fica na linha do tempo. O rótulo é o mesmo de `rotuloProtecao`.
+- `oscilografia_id`: oscilografia (`rele_oscilografias`) cujo `log_mqtt_id` é o log do trip; senão a do
+  mesmo disjuntor (ou do relé dele, se a linha ainda não tem DJ) com `disparo_em` (senão `ts_inicio` + 3 h)
+  a ±2 min do trip/abertura sem comando. Banco sem a tabela ou sem o SQL 2026-12-14e → `null`.
+- `chamado.protocolo`: `chamados.protocolo`, senão `falta_energia_eventos.protocolo`.
 - Confirmação do disjuntor = mudou de posição (retorno lido do relé); do pivô = o pivô respondeu
   (mesmo quando respondeu depois do "sem resposta"); do inversor = a TON gravou o valor.
 

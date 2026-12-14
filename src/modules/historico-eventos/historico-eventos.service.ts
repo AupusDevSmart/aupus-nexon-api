@@ -1,3 +1,4 @@
+import { temColunasRevisao } from '../rele-oscilografia/colunas-revisao';
 import { Injectable, Logger } from '@nestjs/common';
 import { PrismaService, PermissionScopeService, ScopedUser, Prisma } from '@/core';
 import { isGlobal, papelCanonico } from '@/core/modules/auth/papeis';
@@ -18,12 +19,14 @@ import {
   montarEventosDisjuntor,
   type CmdDisjuntor,
   type FaltaEnergia,
+  type OscilografiaRef,
   type ProtecaoRele,
   type TransicaoDisjuntor,
+  type TripSoe,
 } from './montar-disjuntor';
 import { montarEventosInversor, type CmdInversor, type FalhaInversor } from './montar-inversor';
 import { montarEventosAlertas, type AlertaLog } from './montar-alertas';
-import { numeroBR, polirLinhaDoTempo, type DicionarioRele } from './traducao';
+import { completarMarcador, numeroBR, polirLinhaDoTempo, type DicionarioRele } from './traducao';
 
 interface EquipVisivel {
   id: string;
@@ -166,7 +169,7 @@ export class HistoricoEventosService {
     ]);
     const [p, d, i, a] = partes as [EventoPivoMontado[], EventoHistorico[], EventoHistorico[], EventoHistorico[]];
     for (const m of p) {
-      eventos.push(polirLinhaDoTempo(m.evento));
+      eventos.push(completarMarcador(polirLinhaDoTempo(m.evento)));
       if (m.giro) giros.set(m.evento.id, { pivoId: m.evento.equipamento.id, ...m.giro });
     }
     // falta de energia aparece em cada disjuntor da instalação; na tela geral, uma vez só
@@ -174,7 +177,7 @@ export class HistoricoEventosService {
     for (const e of [...d, ...i, ...a]) {
       if (vistos.has(e.id)) continue;
       vistos.add(e.id);
-      eventos.push(polirLinhaDoTempo(e));
+      eventos.push(completarMarcador(polirLinhaDoTempo(e)));
     }
     return { eventos, giros, perdas };
   }
@@ -234,9 +237,9 @@ export class HistoricoEventosService {
         FROM logs_mqtt
         WHERE tipo = 'comando' AND equipamento_id = ANY(${ids}::bpchar[]) AND created_at >= ${desde} AND created_at < ${ate}`,
       unidades.length
-        ? this.prisma.$queryRaw<Array<{ id: string; unidade_id: string; inicio_em: Date; fim_em: Date | null; protocolo: string | null; chamado_id: string | null; numero: number | null; titulo: string | null; chamado_status: string | null }>>`
+        ? this.prisma.$queryRaw<Array<{ id: string; unidade_id: string; inicio_em: Date; fim_em: Date | null; protocolo: string | null; chamado_id: string | null; numero: number | null; titulo: string | null; chamado_status: string | null; chamado_protocolo: string | null }>>`
             SELECT TRIM(f.id) AS id, TRIM(f.unidade_id) AS unidade_id, f.inicio_em, f.fim_em, f.protocolo, TRIM(f.chamado_id) AS chamado_id,
-                   c.numero, c.titulo, c.status AS chamado_status
+                   c.numero, c.titulo, c.status AS chamado_status, c.protocolo AS chamado_protocolo
             FROM falta_energia_eventos f
             LEFT JOIN chamados c ON TRIM(c.id) = TRIM(f.chamado_id)
             WHERE TRIM(f.unidade_id) = ANY(${unidades}::text[]) AND f.status <> 'CANCELADO'
@@ -248,13 +251,17 @@ export class HistoricoEventosService {
     const porDj = await emLotes(djs, 8, async (dj) => {
       const fonte = await this.iot.statusFonteDoDisjuntor(dj.id).catch(() => null);
       const releId = fonte?.rele_equipamento_id?.trim() ?? null;
-      const [transicoes, protecoes, dicionario] = releId
-        ? await Promise.all([
-            this.transicoesPosicao(releId, fonte!.campo_fechado, fonte!.campo_aberto, desde, ate),
-            this.protecoesDoRele(releId, desde, ate),
-            this.dicionarioDoRele(releId),
-          ])
-        : [[] as TransicaoDisjuntor[], [] as ProtecaoRele[], null];
+      const [[transicoes, protecoes, dicionario, tripsSoe], oscilografias] = await Promise.all([
+        releId
+          ? Promise.all([
+              this.transicoesPosicao(releId, fonte!.campo_fechado, fonte!.campo_aberto, desde, ate),
+              this.protecoesDoRele(releId, desde, ate),
+              this.dicionarioDoRele(releId),
+              this.tripsSoe([releId, dj.id], desde, ate),
+            ])
+          : this.tripsSoe([dj.id], desde, ate).then((t) => [[] as TransicaoDisjuntor[], [] as ProtecaoRele[], null, t] as const),
+        this.oscilografiasDoDisjuntor(dj.id, releId, desde, ate),
+      ]);
       const temPosicao = !!releId && !!(fonte?.campo_fechado || fonte?.campo_aberto);
       const c: CmdDisjuntor[] = cmds.filter((x) => x.equipamento_id === dj.id).map((x) => ({ ...x, usuario: atores.get(x.usuario_id) }));
       const f: FaltaEnergia[] = faltas
@@ -264,9 +271,18 @@ export class HistoricoEventosService {
           inicio: x.inicio_em,
           fim: x.fim_em,
           protocolo: x.protocolo,
-          chamado: x.chamado_id ? { id: x.chamado_id, numero: x.numero != null ? Number(x.numero) : null, titulo: x.titulo, status: x.chamado_status } : null,
+          chamado: x.chamado_id
+            ? { id: x.chamado_id, numero: x.numero != null ? Number(x.numero) : null, titulo: x.titulo, status: x.chamado_status, protocolo: trimOrNull(x.chamado_protocolo) ?? trimOrNull(x.protocolo) }
+            : null,
         }));
-      const eventos = montarEventosDisjuntor(c, transicoes, protecoes, f, { equipamento: this.refEquip(dj), viewerAupus, temPosicao, dicionario });
+      const eventos = montarEventosDisjuntor(c, transicoes, protecoes, f, {
+        equipamento: this.refEquip(dj),
+        viewerAupus,
+        temPosicao,
+        dicionario,
+        tripsSoe,
+        oscilografias,
+      });
       if (!viewerAupus) for (const e of eventos) e.linha_do_tempo = e.linha_do_tempo.filter((p) => !p.texto.startsWith('Aviso Aupus'));
       return eventos;
     });
@@ -313,6 +329,42 @@ export class HistoricoEventosService {
     }));
   }
 
+  /** Alarmes de TRIP do SOE (soe-trip-alarme: logs_mqtt tipo 'alerta', kind 'trip'). */
+  private async tripsSoe(ids: string[], desde: Date, ate: Date): Promise<TripSoe[]> {
+    const rows = await this.prisma.$queryRaw<Array<{ id: string; created_at: Date; ts: string | null }>>`
+      SELECT TRIM(id) AS id, created_at, dados_snapshot->>'ts_fonte' AS ts
+      FROM logs_mqtt
+      WHERE tipo = 'alerta' AND equipamento_id = ANY(${ids}::bpchar[]) AND dados_snapshot->>'kind' = 'trip'
+        AND created_at >= ${desde} AND created_at < ${ate}`.catch(() => []);
+    return rows.map((r) => {
+      const ts = r.ts ? new Date(r.ts) : null;
+      return { id: r.id, em: ts && !Number.isNaN(ts.getTime()) ? ts : r.created_at };
+    });
+  }
+
+  /**
+   * Oscilografias do disjuntor na janela (NEXON-219): `rele_oscilografias` marcadas com o DJ, ou do
+   * relé dele ainda sem DJ. Instante = trip detectado pela API, senão o carimbo do relé (hora de
+   * Brasília → UTC). Colunas da revisão vêm de SQL manual (2026-12-14e): sem elas → lista vazia.
+   */
+  private async oscilografiasDoDisjuntor(djId: string, releId: string | null, desde: Date, ate: Date): Promise<OscilografiaRef[]> {
+    try {
+      if (!(await temColunasRevisao(this.prisma))) return [];
+      return await this.prisma.$queryRaw<OscilografiaRef[]>`
+        SELECT id, log_mqtt_id, disparo_em FROM (
+          SELECT TRIM(o.id) AS id, TRIM(o.log_mqtt_id) AS log_mqtt_id,
+                 COALESCE(o.disparo_em, o.ts_inicio + interval '3 hours') AS disparo_em
+          FROM rele_oscilografias o
+          WHERE o.equipamento_id = ${djId}::bpchar
+             OR (o.equipamento_id IS NULL AND o.rele_equipamento_id = ${releId}::bpchar)
+        ) x
+        WHERE disparo_em >= ${new Date(desde.getTime() - 5 * 60_000)} AND disparo_em < ${new Date(ate.getTime() + 5 * 60_000)}`;
+    } catch (e) {
+      this.logger.warn(`[historico] oscilografias indisponíveis: ${(e as Error)?.message}`);
+      return [];
+    }
+  }
+
   /** Dicionário de eventos do relé no driver (iot_device_modelos.mapeamento.eventos_rele). */
   private async dicionarioDoRele(releId: string): Promise<DicionarioRele | null> {
     const rows = await this.prisma.$queryRaw<Array<{ dic: any }>>`
@@ -354,8 +406,8 @@ export class HistoricoEventosService {
         WHERE equipamento_id = ANY(${ids}::bpchar[]) AND timestamp_dados >= ${desde} AND timestamp_dados < ${ate}
           AND dados->'status'->>'work_state_text' IN ('Fault', 'Alarm Run')
         ORDER BY equipamento_id, timestamp_dados`.catch(() => []),
-      this.prisma.$queryRaw<Array<{ id: string; equipamento_id: string; numero: number | null; titulo: string | null; status: string | null; created_at: Date }>>`
-        SELECT TRIM(id) AS id, TRIM(equipamento_id) AS equipamento_id, numero, titulo, status, created_at
+      this.prisma.$queryRaw<Array<{ id: string; equipamento_id: string; numero: number | null; titulo: string | null; status: string | null; protocolo: string | null; created_at: Date }>>`
+        SELECT TRIM(id) AS id, TRIM(equipamento_id) AS equipamento_id, numero, titulo, status, protocolo, created_at
         FROM chamados
         WHERE deleted_at IS NULL AND equipamento_id = ANY(${ids}::bpchar[]) AND created_at >= ${new Date(desde.getTime() - DIA_MS)} AND created_at < ${ate}`.catch(() => []),
     ]);
@@ -379,7 +431,7 @@ export class HistoricoEventosService {
           tipo: meus[k].classe === 'falha' ? 'falha' : 'alarme',
           perdaKwh: null,
           perdaReais: null,
-          chamado: ch ? { id: ch.id, numero: ch.numero != null ? Number(ch.numero) : null, titulo: ch.titulo, status: ch.status } : null,
+          chamado: ch ? { id: ch.id, numero: ch.numero != null ? Number(ch.numero) : null, titulo: ch.titulo, status: ch.status, protocolo: trimOrNull(ch.protocolo) } : null,
         });
         k = j + 1;
       }

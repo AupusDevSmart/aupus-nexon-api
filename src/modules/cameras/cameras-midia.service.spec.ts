@@ -3,7 +3,7 @@ import { CamerasMidiaService } from './cameras-midia.service';
 
 function montar(opts: { camera?: any; scopeOk?: boolean; usuario?: any; papelSpatie?: string | null } = {}) {
   const prisma: any = {
-    cameras: { findFirst: jest.fn().mockResolvedValue(opts.camera ?? null) },
+    cameras: { findFirst: jest.fn().mockResolvedValue(opts.camera ?? null), update: jest.fn().mockResolvedValue({}) },
     cameras_agentes: { findFirst: jest.fn().mockResolvedValue(null) },
     // Usuário do token de mídia é recarregado do banco (ativo + papel atual).
     usuarios: { findFirst: jest.fn().mockResolvedValue('usuario' in opts ? opts.usuario : { id: 'u1', role: 'operador' }) },
@@ -140,11 +140,25 @@ describe('CamerasMidiaService · auth do MediaMTX', () => {
     process.env.MIDIA_AUTH_LOCAL_ONLY = 'true';
   });
 
-  it('monta a URL HLS com o token', () => {
+  it('monta a URL HLS e a WHEP (WebRTC) com o mesmo token', () => {
     process.env.MIDIA_PUBLIC_URL = 'https://api.exemplo/midia/';
     const { service } = montar();
     expect(service.hlsUrl('cam-c1', 'a.b')).toBe('https://api.exemplo/midia/hls/cam-c1/index.m3u8?token=a.b');
+    expect(service.webrtcUrl('cam-c1', 'a.b')).toBe('https://api.exemplo/midia/webrtc/cam-c1/whep?token=a.b');
     delete process.env.MIDIA_PUBLIC_URL;
+  });
+
+  it('read por WebRTC (WHEP) com o token de mídia vale e marca a câmera como assistida (NEXON-219)', async () => {
+    const { service, prisma } = montar({ camera: { unidade_id: 'u1' } });
+    const { token } = service.gerarTokenMidia({ id: 'u1', role: 'operador' });
+    expect(await service.autenticarMediaMtx({ action: 'read', protocol: 'webrtc', path: 'cam-c1', query: `token=${token}` }, '127.0.0.1')).toBe(true);
+    expect(prisma.cameras.update).toHaveBeenCalledWith({ where: { id: 'c1' }, data: { stream_pedido_em: expect.any(Date) } });
+    // HLS autentica a cada pedido: não grava no banco
+    prisma.cameras.update.mockClear();
+    expect(await service.autenticarMediaMtx({ action: 'read', protocol: 'hls', path: 'cam-c1', query: `token=${token}` }, '127.0.0.1')).toBe(true);
+    expect(prisma.cameras.update).not.toHaveBeenCalled();
+    // sem token não entra
+    expect(await service.autenticarMediaMtx({ action: 'read', protocol: 'webrtc', path: 'cam-c1', query: '' }, '127.0.0.1')).toBe(false);
   });
 
   it('token de mídia de usuário inativo ou apagado não vale, e o papel vem do banco', async () => {

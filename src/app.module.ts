@@ -49,6 +49,7 @@ import { MonitoramentoFvModule } from './modules/monitoramento-fv/monitoramento-
 import { ReleEventosModule } from './modules/rele-eventos/rele-eventos.module';
 import { ReleOscilografiaModule } from './modules/rele-oscilografia/rele-oscilografia.module';
 import { CamerasModule } from './modules/cameras/cameras.module';
+import { OscilografiasModule } from './modules/oscilografias/oscilografias.module';
 
 // Modulos do nucleo (src/core)
 import {
@@ -132,6 +133,7 @@ import { IotCatalogModule } from './modules/iot-catalog/iot-catalog.module';
     ReleEventosModule,
     ReleOscilografiaModule,
     CamerasModule,
+    OscilografiasModule,
     RelatoriosModule,
     RelatoriosOperacaoModule,
     BombaCombustivelModule,

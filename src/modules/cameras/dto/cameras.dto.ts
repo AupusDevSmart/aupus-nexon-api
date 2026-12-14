@@ -211,6 +211,17 @@ export class CriarCameraDto {
   @MaxLength(26)
   equipamento_id?: string | null;
 
+  /**
+   * NEXON-219: equipamentos que a câmera mostra (ex.: o disjuntor da cabine). Lista completa: substitui a
+   * anterior; [] desvincula todos. Cada um precisa ser da mesma unidade (ou planta) da câmera.
+   */
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(50)
+  @IsString({ each: true })
+  @MaxLength(26, { each: true })
+  equipamentos_vigiados?: string[];
+
   @IsOptional()
   @ValidateNested()
   @Type(() => StreamDto)

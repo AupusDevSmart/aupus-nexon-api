@@ -14,6 +14,8 @@ import { GatewayGraficosService } from './services/gateway-graficos.service';
 import { GatewayDashboardService } from './services/gateway-dashboard.service';
 import { MedidorResumoService } from './services/medidor-resumo.service';
 import { AgregadoDiarioService } from './services/agregado-diario.service';
+import { FluxoEnergiaService } from './services/fluxo-energia.service';
+import type { PeriodoFluxo } from './services/fluxo-energia';
 import { diaLocal, diasEntre, somarDias } from './services/agregado-diario';
 import { EquipamentoDadosQueryDto } from './dto/equipamento-dados-query.dto';
 import { CustosEnergiaQueryDto, PeriodoTipo } from './dto/custos-energia-query.dto';
@@ -33,6 +35,7 @@ export class EquipamentosDadosController {
     private readonly medidorResumoService: MedidorResumoService,
     private readonly scopeService: PermissionScopeService,
     private readonly agregadoDiario: AgregadoDiarioService,
+    private readonly fluxoEnergia: FluxoEnergiaService,
   ) {}
 
   /** Helper: garante que o equipamento (single id) esta no escopo do user. */
@@ -145,6 +148,29 @@ export class EquipamentosDadosController {
       this.agregadoDiario.fluxoDe(eqId),
     ]);
     return { equipamento_id: eqId, inicio: ini, fim: ult, fluxo, dias };
+  }
+
+  /**
+   * GET /equipamentos-dados/:id/fluxo?periodo=dia|semana|mes&data=YYYY-MM-DD (default: hoje em Brasília)
+   * Gráfico do disjuntor (NEXON-219, docs/OSCILOGRAFIAS.md): consumida × injetada. `:id` = medidor do DJ ou o relé.
+   * dia → pontos de 5 min (kW); semana (segunda a domingo) / mês → kWh por dia. Futuro e sem leitura = null.
+   */
+  @Get(':id/fluxo')
+  async getFluxo(
+    @Param('id') id: string,
+    @Query('periodo') periodo?: string,
+    @Query('data') data?: string,
+    @CurrentUser() user?: any,
+  ) {
+    const p = (periodo || 'dia') as PeriodoFluxo;
+    if (!['dia', 'semana', 'mes'].includes(p)) throw new BadRequestException(`Período inválido: ${periodo}`);
+    const hoje = diaLocal(new Date());
+    const dia = data?.slice(0, 10) || hoje;
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(dia) || dia < '2020-01-01' || dia > hoje || Number.isNaN(Date.parse(`${dia}T00:00:00Z`))) {
+      throw new BadRequestException(`Data inválida: ${data}`);
+    }
+    await this.assertEqInScope(id, user);
+    return this.fluxoEnergia.fluxo(id.trim(), p, dia);
   }
 
   /**

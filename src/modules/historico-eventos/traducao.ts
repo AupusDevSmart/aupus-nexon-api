@@ -268,3 +268,16 @@ export function polirLinhaDoTempo<T extends { origem: string; linha_do_tempo: { 
     .map((p) => (p.quem && p.quem === ev.origem && !COMANDO_COM_AUTOR.test(p.texto) ? { ...p, quem: undefined } : p));
   return ev;
 }
+
+/**
+ * Cor da bolinha (NEXON-219) quando o montador não decidiu: parada automática = erro,
+ * falta de energia = alerta, selo de erro = erro; o resto cinza.
+ */
+export function completarMarcador<T extends { categoria: string; marcador: 'erro' | 'ok' | 'alerta' | 'neutro'; etiqueta: { tom: string } | null }>(ev: T): T {
+  if (ev.marcador !== 'neutro') return ev;
+  if (ev.categoria === 'parada_automatica') ev.marcador = 'erro';
+  else if (ev.categoria === 'energia') ev.marcador = 'alerta';
+  // Comando recusado/não executado é "demais" (cinza), não trip.
+  else if (ev.etiqueta?.tom === 'erro' && ev.categoria !== 'comando') ev.marcador = 'erro';
+  return ev;
+}

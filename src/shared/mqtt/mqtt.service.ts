@@ -127,6 +127,13 @@ export class MqttService extends EventEmitter implements OnModuleInit, OnModuleD
   public setOscHook(h: (tonId: string, dados: any) => Promise<void> | void): void {
     this.oscHook = h;
   }
+  // Telemetria crua de equipamento (já no primário), antes da agregação: gatilho da oscilografia no
+  // trip do relé (bandeirola 0→1 / DJ abriu sem comando, NEXON-219). Quem consome é o
+  // OscilografiaAquisicaoService (registra no init, só com RELE_OSC_AUTO ligado). Síncrono e barato.
+  private releTelemetriaHook?: (equipamentoId: string, dados: Record<string, unknown>) => void;
+  public setReleTelemetriaHook(h: (equipamentoId: string, dados: Record<string, unknown>) => void): void {
+    this.releTelemetriaHook = h;
+  }
   // Falta de energia (NEXON-145): <base>/energia {evento:"falta"|"retorno", ts}. Quem consome é o
   // FaltaEnergiaService (registra no init): abre chamado na concessionária pelo WhatsAupus.
   private energiaHook?: (tonId: string, dados: any) => Promise<void> | void;
@@ -1103,6 +1110,11 @@ export class MqttService extends EventEmitter implements OnModuleInit, OnModuleD
       // Fluxo legado: telemetria
       // Relé que publica leitura do secundário + RTC/RTP (URP6000) → primário antes de tudo.
       aplicarRelacoesRele(dados);
+      if (this.releTelemetriaHook && dados && typeof dados === 'object') {
+        for (const equipamentoId of equipamentoIds) {
+          try { this.releTelemetriaHook(String(equipamentoId).trim(), dados); } catch { /* o gatilho nunca derruba a telemetria */ }
+        }
+      }
       for (const equipamentoId of equipamentoIds) {
         await this.processarDadosEquipamento(equipamentoId, dados, topic);
       }

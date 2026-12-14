@@ -223,13 +223,20 @@ export class CamerasMidiaService {
     return `${this.publicUrl()}/hls/${caminho}/index.m3u8?token=${encodeURIComponent(token)}`;
   }
 
+  /** WHEP do MediaMTX (nginx /midia/webrtc/ → :8889), mesmo token de mídia do HLS (NEXON-219). */
+  webrtcUrl(caminho: string, token: string): string {
+    return `${this.publicUrl()}/webrtc/${caminho}/whep?token=${encodeURIComponent(token)}`;
+  }
+
   // ---------------------------------------------------------------------------
   // Autenticação externa do MediaMTX (POST /cameras/midia/auth)
   // ---------------------------------------------------------------------------
 
   /**
    * publish → user 'agente' + password = token do agente OU publicar_token do agente dono da câmera
-   * do path `cam-<id>`. read/playback → `token=` na query com usuário que vê a unidade da câmera.
+   * do path `cam-<id>`. read/playback → `token=` na query com usuário que vê a unidade da câmera
+   * (vale para HLS e WebRTC/WHEP: o MediaMTX repassa a query do WHEP). Leitura por WebRTC também marca a
+   * câmera como assistida (`stream_pedido_em`), como o GET /stream, para o agente publicar.
    * Qualquer outra coisa → false. Só aceita chamada do próprio servidor (loopback), salvo
    * MIDIA_AUTH_LOCAL_ONLY=false.
    */
@@ -275,10 +282,16 @@ export class CamerasMidiaService {
       if (!camera) return recusar('câmera não existe');
       try {
         await this.scope.assertEntityInScope('unidade', camera.unidade_id.trim(), usuario);
-        return true;
       } catch {
         return recusar(`usuário ${usuario.id} não vê a unidade da câmera`);
       }
+      // WebRTC autentica uma vez por sessão (HLS a cada pedido): marca "alguém assistindo" aqui também
+      if (action === 'read' && b.protocol === 'webrtc') {
+        await this.prisma.cameras
+          .update({ where: { id: cameraId }, data: { stream_pedido_em: new Date() } })
+          .catch((e) => this.logger.warn(`[midia] stream_pedido_em não marcado (${cameraId}): ${(e as Error).message}`));
+      }
+      return true;
     }
 
     return recusar('ação não permitida');

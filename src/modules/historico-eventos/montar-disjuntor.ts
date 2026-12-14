@@ -2,8 +2,10 @@
  * Cabine (disjuntor) → eventos do histórico (NEXON-203).
  * - Comando Fechar/Abrir/Rearme: tentativas do mesmo pedido viram um evento; confirmação = o
  *   disjuntor mudou de posição (retorno de posição do relé), não o ack.
- * - Abertura sem comando: proteção no mesmo instante → "Desligamento automático · motivo";
- *   falta de energia → entra no evento da falta; senão "Disjuntor aberto no painel".
+ * - Abertura sem comando: proteção (ou trip do SOE) no mesmo instante → "TRIP · Sobretensão (59)"
+ *   (NEXON-219); falta de energia → entra no evento da falta; senão "Disjuntor aberto no painel".
+ * - `marcador` (cor da bolinha): trip/proteção = erro, disjuntor fechou = ok, falta de energia = alerta.
+ * - Oscilografia do relé ligada ao trip: pelo log do trip, senão a do mesmo DJ a ±2 min.
  * - Registros do relé no mesmo instante = um evento, traduzidos pelo dicionário do driver.
  * Funções puras.
  */
@@ -51,12 +53,27 @@ export interface FaltaEnergia {
   chamado: EventoHistorico['chamado'];
 }
 
+/** Alarme de TRIP do SOE do relé (logs_mqtt, dados_snapshot.kind='trip'). */
+export interface TripSoe {
+  id: string;
+  em: Date;
+}
+
+/** Oscilografia gravada pelo relé (tabela `rele_oscilografias`, NEXON-219). */
+export interface OscilografiaRef {
+  id: string;
+  log_mqtt_id: string | null;
+  disparo_em: Date;
+}
+
 export interface CtxDisjuntor {
   equipamento: EventoHistorico['equipamento'];
   viewerAupus: boolean;
   /** Há leitura de posição deste disjuntor? Sem ela, a confirmação cai no retorno do comando. */
   temPosicao: boolean;
   dicionario: DicionarioRele | null;
+  tripsSoe?: TripSoe[];
+  oscilografias?: OscilografiaRef[];
 }
 
 const iso = (d: Date | string) => new Date(d).toISOString();
@@ -68,6 +85,7 @@ const JANELA_ATRASADA_MS = 10 * 60_000;
 const JANELA_PROTECAO_MS = 90_000;
 const JANELA_FALTA_MS = 5 * 60_000;
 const MESMO_INSTANTE_MS = 5_000;
+const JANELA_OSCILOGRAFIA_MS = 2 * 60_000;
 
 /** Tentativas seguidas do mesmo pedido (mesma ação, mesma pessoa, < 90 s) → um grupo. */
 function agruparComandos(cmds: CmdDisjuntor[]): CmdDisjuntor[][] {
@@ -131,6 +149,28 @@ export function motivoProtecoes(grupo: ProtecaoRele[], dic: DicionarioRele | nul
   return { texto: textos.length ? textos.join(' + ') : null, semTraducao, painel };
 }
 
+/**
+ * Título do trip: «TRIP · Sobretensão (59)»; mais de uma proteção → a primeira + «+N»;
+ * sem proteção traduzida → «TRIP». Sem fases (vão na linha do tempo).
+ */
+export function tituloTrip(grupo: ProtecaoRele[], dic: DicionarioRele | null): string {
+  const rotulos: string[] = [];
+  for (const p of grupo) {
+    const t = traduzirCodigoRele(p.codigo, dic);
+    if (!t || !t.mostrar) continue;
+    const r = rotuloProtecao(p.codigo, t);
+    if (!rotulos.includes(r)) rotulos.push(r);
+  }
+  // bloqueio do painel junto de uma proteção é consequência dela
+  const painelTxt = traduzirCodigoRele('86_painel', dic);
+  if (rotulos.length > 1 && painelTxt) {
+    const i = rotulos.indexOf(rotuloProtecao('86_painel', painelTxt));
+    if (i >= 0) rotulos.splice(i, 1);
+  }
+  if (!rotulos.length) return 'TRIP';
+  return `TRIP · ${rotulos[0]}${rotulos.length > 1 ? ` +${rotulos.length - 1}` : ''}`;
+}
+
 export function montarEventosDisjuntor(
   cmds: CmdDisjuntor[],
   transicoes: TransicaoDisjuntor[],
@@ -163,7 +203,14 @@ export function montarEventosDisjuntor(
     linha_do_tempo: [],
     resumo: null,
     chamado: null,
+    marcador: 'neutro',
+    oscilografia_id: null,
   });
+  // eventos de trip/abertura sem comando → ids dos logs do relé e instante, para achar a oscilografia
+  const paraOscilografia: Array<{ ev: EventoHistorico; logs: string[]; em: number }> = [];
+  const trips = [...(ctx.tripsSoe ?? [])].sort((a, b) => ms(a.em) - ms(b.em));
+  const tripsUsados = new Set<number>();
+  const tripPerto = (t: number): number => trips.findIndex((x, i) => !tripsUsados.has(i) && Math.abs(ms(x.em) - t) <= JANELA_PROTECAO_MS);
 
   // ── comandos ──
   for (const g of agruparComandos(cmds)) {
@@ -210,6 +257,7 @@ export function montarEventosDisjuntor(
         usadas.add(idx);
         const dt = ms(trans[idx].em) - t0;
         conf = dt <= JANELA_CONFIRMA_MS ? 'confirmado' : 'confirmado_atrasado';
+        if (quer) ev.marcador = 'ok';
         ev.linha_do_tempo.push({ em: iso(trans[idx].em), texto: quer ? 'Disjuntor fechado (posição confirmada)' : 'Disjuntor aberto (posição confirmada)', tom: 'ok' });
       } else {
         conf = 'sem_confirmacao';
@@ -220,6 +268,7 @@ export function montarEventosDisjuntor(
       }
     } else {
       conf = respondeu ? 'confirmado' : 'sem_confirmacao';
+      if (respondeu && acao === 'fechar') ev.marcador = 'ok';
       ev.linha_do_tempo.push({ em: iso(ultimo.created_at), texto: respondeu ? 'Relé confirmou o comando' : 'Sem resposta do relé', tom: respondeu ? 'ok' : 'alerta' });
     }
     ev.confirmacao = conf;
@@ -231,7 +280,8 @@ export function montarEventosDisjuntor(
   for (const f of faltas) {
     const ev = base(`falta:${f.id}`, f.inicio, 'Sem energia da concessionária', 'Concessionária', 'energia');
     ev.criticidade = 'alta';
-    ev.chamado = f.chamado;
+    ev.marcador = 'alerta';
+    ev.chamado = f.chamado ? { ...f.chamado, protocolo: f.chamado.protocolo ?? f.protocolo ?? null } : null;
     ev.linha_do_tempo.push({ em: iso(f.inicio), texto: 'Falta de energia detectada', tom: 'erro' });
     if (f.chamado) ev.linha_do_tempo.push({ em: iso(f.inicio), texto: `Chamado aberto${f.chamado.numero ? ` nº ${f.chamado.numero}` : ''}` });
     if (f.protocolo) ev.linha_do_tempo.push({ em: iso(f.inicio), texto: `Protocolo na concessionária: ${f.protocolo}` });
@@ -260,11 +310,32 @@ export function montarEventosDisjuntor(
         const g = gruposProt[gi];
         const m = motivoProtecoes(g, ctx.dicionario);
         const motivo = m.texto ?? 'Proteção do relé';
-        const ev = base(`prot:${g[0].id}`, new Date(Math.min(t, ms(g[0].em))), `Desligamento automático · ${motivo}`, 'Proteção do relé', 'parada_automatica');
+        const ev = base(`prot:${g[0].id}`, new Date(Math.min(t, ms(g[0].em))), tituloTrip(g, ctx.dicionario), 'Proteção do relé', 'parada_automatica');
         ev.criticidade = 'alta';
+        ev.marcador = 'erro';
         ev.linha_do_tempo.push({ em: iso(g[0].em), texto: `Proteção atuou: ${motivo}`, tom: 'erro' });
         ev.linha_do_tempo.push({ em: iso(x.em), texto: 'Disjuntor abriu', tom: 'erro' });
         fecharProtecao(ev, g, ctx.viewerAupus && m.semTraducao);
+        const ti = tripPerto(t);
+        const logs = g.map((p) => p.id);
+        if (ti >= 0) {
+          tripsUsados.add(ti);
+          logs.push(trips[ti].id);
+        }
+        paraOscilografia.push({ ev, logs, em: t });
+        out.push(ev);
+        return;
+      }
+      const ti = tripPerto(t);
+      if (ti >= 0) {
+        tripsUsados.add(ti);
+        const tr = trips[ti];
+        const ev = base(`trip:${tr.id}`, new Date(Math.min(t, ms(tr.em))), 'TRIP', 'Proteção do relé', 'parada_automatica');
+        ev.criticidade = 'alta';
+        ev.marcador = 'erro';
+        ev.linha_do_tempo.push({ em: iso(tr.em), texto: 'Relé deu trip', tom: 'erro' });
+        ev.linha_do_tempo.push({ em: iso(x.em), texto: 'Disjuntor abriu', tom: 'erro' });
+        paraOscilografia.push({ ev, logs: [tr.id], em: t });
         out.push(ev);
         return;
       }
@@ -276,10 +347,12 @@ export function montarEventosDisjuntor(
       }
       const ev = base(`pos:${ctx.equipamento.id}:${t}`, x.em, 'Disjuntor aberto no painel', 'Painel local', 'painel');
       ev.linha_do_tempo.push({ em: iso(x.em), texto: 'Disjuntor aberto sem comando do NexON' });
+      paraOscilografia.push({ ev, logs: [], em: t });
       out.push(ev);
       return;
     }
     const ev = base(`pos:${ctx.equipamento.id}:${t}`, x.em, 'Disjuntor fechado no painel', 'Painel local', 'painel');
+    ev.marcador = 'ok';
     ev.linha_do_tempo.push({ em: iso(x.em), texto: 'Disjuntor fechado sem comando do NexON' });
     out.push(ev);
   });
@@ -290,21 +363,69 @@ export function montarEventosDisjuntor(
     const m = motivoProtecoes(g, ctx.dicionario);
     if (!m.texto) return; // só códigos internos/ocultos
     const painel = m.painel && g.every((p) => p.codigo === '86_painel' || traduzirCodigoRele(p.codigo, ctx.dicionario)?.mostrar === false);
+    // trip do SOE no mesmo instante (sem leitura de posição, ou a abertura não chegou): é trip
+    const ti = painel ? -1 : tripPerto(ms(g[0].em));
+    if (ti >= 0) tripsUsados.add(ti);
+    const trip = ti >= 0;
     const ev = base(
       `prot:${g[0].id}`,
       g[0].em,
-      painel ? 'Bloqueio acionado no painel' : `Proteção do relé atuou · ${m.texto}`,
+      painel ? 'Bloqueio acionado no painel' : trip ? tituloTrip(g, ctx.dicionario) : `Proteção do relé atuou · ${m.texto}`,
       painel ? 'Painel local' : 'Proteção do relé',
-      painel ? 'painel' : 'alarme',
+      painel ? 'painel' : trip ? 'parada_automatica' : 'alarme',
     );
     ev.criticidade = painel ? 'media' : 'alta';
+    if (!painel) ev.marcador = 'erro';
     ev.linha_do_tempo.push({ em: iso(g[0].em), texto: painel ? 'Bloqueio acionado no painel' : `Proteção atuou: ${m.texto}`, tom: painel ? 'alerta' : 'erro' });
+    if (trip) ev.linha_do_tempo.push({ em: iso(trips[ti].em), texto: 'Relé deu trip', tom: 'erro' });
     fecharProtecao(ev, g, ctx.viewerAupus && m.semTraducao);
+    if (!painel) paraOscilografia.push({ ev, logs: [...g.map((p) => p.id), ...(trip ? [trips[ti].id] : [])], em: ms(g[0].em) });
     out.push(ev);
   });
 
+  // ── trip do SOE sem abertura nem proteção no mesmo instante ──
+  trips.forEach((tr, i) => {
+    if (tripsUsados.has(i)) return;
+    const ev = base(`trip:${tr.id}`, tr.em, 'TRIP', 'Proteção do relé', 'parada_automatica');
+    ev.criticidade = 'alta';
+    ev.marcador = 'erro';
+    ev.linha_do_tempo.push({ em: iso(tr.em), texto: 'Relé deu trip', tom: 'erro' });
+    paraOscilografia.push({ ev, logs: [tr.id], em: ms(tr.em) });
+    out.push(ev);
+  });
+
+  ligarOscilografias(paraOscilografia, ctx.oscilografias ?? []);
+
   for (const e of out) e.linha_do_tempo.sort((a, b) => ms(a.em) - ms(b.em));
   return out.sort((a, b) => ms(b.em) - ms(a.em));
+}
+
+/** Oscilografia de cada trip: a do log do trip; senão a mais próxima do mesmo DJ a ±2 min. Uma por evento. */
+function ligarOscilografias(alvos: Array<{ ev: EventoHistorico; logs: string[]; em: number }>, oscs: OscilografiaRef[]) {
+  if (!oscs.length || !alvos.length) return;
+  const usadas = new Set<string>();
+  // a que aponta para o log de outro evento não é pega pelo horário
+  for (const a of alvos) for (const x of oscs) if (x.log_mqtt_id && a.logs.includes(x.log_mqtt_id)) usadas.add(`log:${x.id}`);
+  for (const a of alvos) {
+    const o = oscs.find((x) => !usadas.has(x.id) && x.log_mqtt_id && a.logs.includes(x.log_mqtt_id));
+    if (o) {
+      usadas.add(o.id);
+      a.ev.oscilografia_id = o.id;
+    }
+  }
+  for (const a of alvos) {
+    if (a.ev.oscilografia_id) continue;
+    let melhor: OscilografiaRef | null = null;
+    for (const x of oscs) {
+      if (usadas.has(x.id) || usadas.has(`log:${x.id}`)) continue;
+      const d = Math.abs(ms(x.disparo_em) - a.em);
+      if (d <= JANELA_OSCILOGRAFIA_MS && (!melhor || d < Math.abs(ms(melhor.disparo_em) - a.em))) melhor = x;
+    }
+    if (melhor) {
+      usadas.add(melhor.id);
+      a.ev.oscilografia_id = melhor.id;
+    }
+  }
 }
 
 function fecharProtecao(ev: EventoHistorico, g: ProtecaoRele[], avisarAupus: boolean) {

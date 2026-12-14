@@ -12,6 +12,12 @@ export type TomEvento = 'andamento' | 'ok' | 'alerta' | 'erro' | 'neutro';
 /** ✓✓ = o equipamento confirmou; ⚠ = não confirmou. null = não se aplica (ocorrência, não comando). */
 export type Confirmacao = 'confirmado' | 'confirmado_atrasado' | 'sem_confirmacao';
 
+/**
+ * Cor da bolinha da linha (NEXON-219): `erro` = trip / proteção atuada / parada automática
+ * (vermelho), `ok` = disjuntor fechado (verde), `alerta` = falta de energia (amarelo), `neutro` = cinza.
+ */
+export type MarcadorEvento = 'erro' | 'ok' | 'alerta' | 'neutro';
+
 export type CategoriaEvento =
   | 'comando'
   | 'parada_automatica'
@@ -49,7 +55,11 @@ export interface EventoHistorico {
   criticidade: 'alta' | 'media' | null;
   linha_do_tempo: PassoEvento[];
   resumo: ItemResumo[] | null;
-  chamado: { id: string; numero: number | null; titulo: string | null; status: string | null } | null;
+  /** `protocolo` = protocolo da concessionária (falta de energia), quando houver. */
+  chamado: { id: string; numero: number | null; titulo: string | null; status: string | null; protocolo: string | null } | null;
+  marcador: MarcadorEvento;
+  /** Oscilografia gravada pelo relé neste trip/abertura (NEXON-219), quando houver. */
+  oscilografia_id: string | null;
 }
 
 export interface PaginaHistorico {

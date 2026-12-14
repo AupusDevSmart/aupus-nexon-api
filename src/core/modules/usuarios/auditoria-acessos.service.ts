@@ -83,6 +83,8 @@ export type AcaoAuditoria =
   | 'camera_instalacao'
   // NEXON-108: pedido de trecho do histórico gravado no aparelho
   | 'camera_trecho_pedido'
+  // NEXON-219: equipamentos que a câmera mostra (câmera no comando do disjuntor), antes → depois
+  | 'camera_vinculo_alterado'
   // NEXON-103 (calibração do ângulo do pivô): gravada na TON e restaurada
   | 'pivo_calibracao'
   | 'pivo_calibracao_restaurada'
@@ -109,7 +111,14 @@ export type AcaoAuditoria =
   | 'ton_ota'
   | 'firmware_compilado'
   // NEXON-208: usuário MQTT próprio da TON criado, regerado ou com tópico trocado (nunca a senha)
-  | 'mqtt_credencial';
+  | 'mqtt_credencial'
+  // NEXON-219: oscilografia do relé — primeira abertura da análise, marcada/desmarcada como analisada,
+  // comentada, exportada em COMTRADE e pedida manualmente ao relé (objeto_tipo 'oscilografia')
+  | 'oscilografia_aberta'
+  | 'oscilografia_analisada'
+  | 'oscilografia_comentada'
+  | 'oscilografia_exportada'
+  | 'oscilografia_baixada_manual';
 
 export interface RegistroAcesso {
   autorId: string | null;

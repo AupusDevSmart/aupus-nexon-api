@@ -78,6 +78,8 @@ export function montarEventosAlertas(alertas: AlertaLog[], equipamento: EventoHi
       linha_do_tempo: [{ em: iso(ini), texto: comunicacao ? 'Equipamento parou de comunicar' : titulo, tom: 'alerta' }],
       resumo: null,
       chamado: null,
+      marcador: 'neutro',
+      oscilografia_id: null,
     };
     if (fim) {
       const dur = textoDuracao(ms(fim) - ms(ini));
