@@ -1,7 +1,7 @@
 /**
  * Tradução para a linguagem do operador (NEXON-203). Regra: nenhum texto técnico chega à tela
- * de nenhum perfil — nada de BI/BO, LoRa, lora_no_ack, TON, TON4v2, ids Modbus, códigos ANSI ou
- * nomes crus do relé. O que não tem tradução cai num texto genérico, nunca no bruto.
+ * de nenhum perfil — nada de BI/BO, LoRa, lora_no_ack, TON, TON4v2, ids Modbus ou nomes crus do
+ * relé. Exceção (NEXON-212): proteção atuada leva o número ANSI no fim, «Sobretensão (59)». O que não tem tradução cai num texto genérico, nunca no bruto.
  */
 import type { Ator } from './historico-eventos.types';
 
@@ -163,7 +163,7 @@ export const DICIONARIO_RELE_PADRAO: Record<string, EntradaDicionarioRele> = {
   '32': { texto: 'Potência reversa', tipo: 'protecao', mostrar: true },
   '46': { texto: 'Desequilíbrio de corrente', tipo: 'protecao', mostrar: true },
   '47': { texto: 'Sequência de fase invertida', tipo: 'protecao', mostrar: true },
-  '78': { texto: 'Salto vetorial (oscilação da rede)', tipo: 'protecao', mostrar: true },
+  '78': { texto: 'Oscilação de potência', tipo: 'protecao', mostrar: true },
   '81': { texto: 'Frequência fora da faixa', tipo: 'protecao', mostrar: true },
   '86': { texto: 'Bloqueio de religamento', tipo: 'interno', mostrar: false },
   '86_painel': { texto: 'Bloqueio acionado no painel', tipo: 'estado', mostrar: true },
@@ -183,6 +183,16 @@ export function traduzirCodigoRele(codigo: string, driver?: DicionarioRele | nul
     tipo: (doDriver?.tipo ?? base?.tipo ?? 'protecao') as TipoEventoRele,
     mostrar: doDriver?.mostrar ?? base?.mostrar ?? true,
   };
+}
+
+/**
+ * Rótulo de proteção atuada com o número da tabela ANSI (NEXON-212): «Sobretensão (59)».
+ * Só para tipo `protecao` com código numérico; texto do driver que já traz o número fica como está.
+ */
+export function rotuloProtecao(codigo: string, entrada: EntradaDicionarioRele): string {
+  const c = String(codigo ?? '').trim();
+  if (entrada.tipo !== 'protecao' || !/^\d+$/.test(c) || new RegExp(`\\b${c}\\b`).test(entrada.texto)) return entrada.texto;
+  return `${entrada.texto} (${c})`;
 }
 
 export const RELE_SEM_DESCRICAO = 'Evento do relé sem descrição';

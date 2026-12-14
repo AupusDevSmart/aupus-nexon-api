@@ -16,6 +16,7 @@ import {
   textoDuracao,
   textoFases,
   traduzirCodigoRele,
+  rotuloProtecao,
   type DicionarioRele,
 } from './traducao';
 
@@ -116,7 +117,8 @@ export function motivoProtecoes(grupo: ProtecaoRele[], dic: DicionarioRele | nul
     if (!t.mostrar) continue;
     if (p.codigo === '86_painel') painel = true;
     const fases = textoFases(p.fases);
-    const txt = fases ? `${t.texto} (${fases})` : t.texto;
+    const rotulo = rotuloProtecao(p.codigo, t);
+    const txt = fases ? `${rotulo} ${p.fases.length > 1 ? 'nas' : 'na'} ${fases}` : rotulo;
     if (!textos.includes(txt)) textos.push(txt);
   }
   // o bloqueio do painel junto de uma proteção é consequência dela: o motivo é a proteção

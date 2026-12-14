@@ -12,17 +12,17 @@ const FRESCO_MS = 5 * 60_000;
  * Fase no sufixo (a/b/c/n). Mesma tabela da ficha do DJ (DisjuntorSheet.tsx, PROTECOES).
  */
 const PROTECOES: Array<{ re: RegExp; codigo: string; nome: string; severidade: 'ALTA' | 'CRITICA' }> = [
-  { re: /^f27([abcn])?$/, codigo: '27', nome: '27 · Subtensão', severidade: 'CRITICA' },
-  { re: /^f59([abcn])?$/, codigo: '59', nome: '59 · Sobretensão', severidade: 'CRITICA' },
-  { re: /^f50([abcn])?$/, codigo: '50', nome: '50 · Sobrecorrente instantânea', severidade: 'CRITICA' },
-  { re: /^f51([abcn])?$/, codigo: '51', nome: '51 · Sobrecorrente temporizada', severidade: 'CRITICA' },
-  { re: /^f67([abcn])?$/, codigo: '67', nome: '67 · Direcional de sobrecorrente', severidade: 'CRITICA' },
-  { re: /^f32([abcn])?$/, codigo: '32', nome: '32 · Direcional de potência', severidade: 'CRITICA' },
-  { re: /^f46()$/, codigo: '46', nome: '46 · Desequilíbrio de corrente', severidade: 'CRITICA' },
-  { re: /^f47()$/, codigo: '47', nome: '47 · Sequência de fase', severidade: 'CRITICA' },
-  { re: /^f78()$/, codigo: '78', nome: '78 · Salto vetorial', severidade: 'CRITICA' },
-  { re: /^f81()$/, codigo: '81', nome: '81 · Frequência', severidade: 'CRITICA' },
-  { re: /^f86()$/, codigo: '86', nome: '86 · Bloqueio (selo de trip)', severidade: 'CRITICA' },
+  { re: /^f27([abcn])?$/, codigo: '27', nome: 'Subtensão (27)', severidade: 'CRITICA' },
+  { re: /^f59([abcn])?$/, codigo: '59', nome: 'Sobretensão (59)', severidade: 'CRITICA' },
+  { re: /^f50([abcn])?$/, codigo: '50', nome: 'Sobrecorrente instantânea (50)', severidade: 'CRITICA' },
+  { re: /^f51([abcn])?$/, codigo: '51', nome: 'Sobrecorrente temporizada (51)', severidade: 'CRITICA' },
+  { re: /^f67([abcn])?$/, codigo: '67', nome: 'Sobrecorrente direcional (67)', severidade: 'CRITICA' },
+  { re: /^f32([abcn])?$/, codigo: '32', nome: 'Potência direcional (32)', severidade: 'CRITICA' },
+  { re: /^f46()$/, codigo: '46', nome: 'Desequilíbrio de corrente (46)', severidade: 'CRITICA' },
+  { re: /^f47()$/, codigo: '47', nome: 'Sequência de fase (47)', severidade: 'CRITICA' },
+  { re: /^f78()$/, codigo: '78', nome: 'Oscilação de potência (78)', severidade: 'CRITICA' },
+  { re: /^f81()$/, codigo: '81', nome: 'Frequência (81)', severidade: 'CRITICA' },
+  { re: /^f86()$/, codigo: '86', nome: 'Bloqueio por selo de trip (86)', severidade: 'CRITICA' },
   { re: /^fba()$/, codigo: 'fba', nome: 'Falha da bobina de abertura', severidade: 'ALTA' },
 ];
 
@@ -33,7 +33,7 @@ export function protecoesAtivas(d: Record<string, unknown> | null | undefined): 
   const out = new Map<string, ProtecaoAtiva>();
   if (!d) return out;
   if (d.lib_86 != null && !Number(d.lib_86)) {
-    out.set('86_painel', { codigo: '86_painel', nome: '86 · Bloqueio do painel (RL2)', severidade: 'CRITICA', fases: [] });
+    out.set('86_painel', { codigo: '86_painel', nome: 'Bloqueio por selo de trip (86)', severidade: 'CRITICA', fases: [] });
   }
   for (const [k, v] of Object.entries(d)) {
     if (!Number(v)) continue;
