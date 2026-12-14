@@ -1,4 +1,4 @@
-import { driverPorCatalogo, hexParaRegs, mesclarConfig } from './index';
+import { driverPorCatalogo, escritaPermitida, hexParaRegs, listaBrancaEfetiva, mesclarConfig } from './index';
 import { DEFAULTS_URP6000, pextronUrp6000 } from './pextron-urp6000';
 
 /**
@@ -127,5 +127,26 @@ describe('driver Pextron URP6000', () => {
   it('hex da TON → registradores', () => {
     expect(Array.from(hexParaRegs('0A1BFFFF0000'))).toEqual([0x0a1b, 0xffff, 0]);
     expect(() => hexParaRegs('0A1')).toThrow();
+  });
+});
+
+describe('mesclarConfig e lista branca de escrita', () => {
+  it('TC/TP do relé ganham do catálogo', () => {
+    const cfg = mesclarConfig(pextronUrp6000, { rtc: 10, rtp: 20, por_msg: 128 }, { rtc: 40, rtp: 120 });
+    expect(cfg.rtc).toBe(40);
+    expect(cfg.rtp).toBe(120);
+    expect(cfg.por_msg).toBe(128);
+    expect(mesclarConfig(pextronUrp6000, { rtc: 10 }).rtc).toBe(10); // sem TC no relé, vale o catálogo
+  });
+
+  it('catálogo só estreita a lista fixa do driver', () => {
+    expect(mesclarConfig(pextronUrp6000, { regs_escrita: [796, 797, 0] }).regs_escrita).toEqual([{ reg: 796, min: 0, max: 15 }]);
+    expect(mesclarConfig(pextronUrp6000, { regs_escrita: [{ reg: 796, min: 2, max: 99 }] }).regs_escrita).toEqual([{ reg: 796, min: 2, max: 15 }]);
+    expect(mesclarConfig(pextronUrp6000, { regs_escrita: [797] }).regs_escrita).toEqual([]);
+    expect(listaBrancaEfetiva(null, [1, 2, 3, 4, 5])).toHaveLength(4);
+    const lista = mesclarConfig(pextronUrp6000).regs_escrita;
+    expect(escritaPermitida(lista, 796, 15)).toBe(true);
+    expect(escritaPermitida(lista, 796, 16)).toBe(false);
+    expect(escritaPermitida(lista, 797, 1)).toBe(false);
   });
 });

@@ -24,18 +24,32 @@ export class MontadorBloco {
     this.tem = new Uint8Array(count);
   }
 
-  /** Aplica um pedaço; devolve quantos registradores novos entraram. Fora do bloco é ignorado. */
+  /** Pedaços recusados (fora do bloco ou divergindo do que já chegou). */
+  recusados = 0;
+
+  /**
+   * Aplica um pedaço; devolve quantos registradores novos entraram. Recusa o pedaço inteiro (0) se
+   * sair do bloco ou se divergir de um registrador já recebido — o primeiro valor fica.
+   */
   aplicar(start: number, hex: string): number {
     const valores = hexParaRegs(hex);
+    const k0 = start - this.start;
+    if (!valores.length || k0 < 0 || k0 + valores.length > this.count) {
+      this.recusados++;
+      return 0;
+    }
+    for (let i = 0; i < valores.length; i++) {
+      if (this.tem[k0 + i] && this.regs[k0 + i] !== valores[i]) {
+        this.recusados++;
+        return 0;
+      }
+    }
     let novos = 0;
     for (let i = 0; i < valores.length; i++) {
-      const k = start + i - this.start;
-      if (k < 0 || k >= this.count) continue;
-      this.regs[k] = valores[i];
-      if (!this.tem[k]) {
-        this.tem[k] = 1;
-        novos++;
-      }
+      if (this.tem[k0 + i]) continue;
+      this.regs[k0 + i] = valores[i];
+      this.tem[k0 + i] = 1;
+      novos++;
     }
     this.recebidos += novos;
     return novos;

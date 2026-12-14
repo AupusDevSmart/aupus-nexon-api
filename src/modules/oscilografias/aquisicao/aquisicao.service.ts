@@ -1,10 +1,19 @@
-import { BadRequestException, Injectable, Logger, OnModuleDestroy, OnModuleInit, ServiceUnavailableException } from '@nestjs/common';
+import {
+  BadRequestException,
+  HttpException,
+  HttpStatus,
+  Injectable,
+  Logger,
+  OnModuleDestroy,
+  OnModuleInit,
+  ServiceUnavailableException,
+} from '@nestjs/common';
 import { randomBytes } from 'crypto';
 import { PrismaService } from '@/core';
 import { MqttService } from '../../../shared/mqtt/mqtt.service';
 import { OscilografiasService } from '../oscilografias.service';
 import type { OrigemOscilografia } from '../oscilografia.types';
-import { BlocoLeitura, ConfigOscilografia, DriverOscilografia, driverPorCatalogo, mesclarConfig } from '../drivers';
+import { BlocoLeitura, ConfigOscilografia, DriverOscilografia, driverPorCatalogo, escritaPermitida, mesclarConfig } from '../drivers';
 import { CamposDj, DetectorTrip, temBandeirola } from './gatilho';
 import { lerResposta, mensagemErroTon, MontadorBloco, RespostaBloco } from './montador';
 
@@ -20,6 +29,13 @@ const DEDUPE_MS = 2 * 60_000;
 const JANELA_COMANDO_MS = 15_000;
 /** Cache relé → DJ/campos de posição. */
 const CACHE_RELE_MS = 10 * 60_000;
+/** «Baixar nova do relé»: intervalo mínimo por DJ desde o início/fim da última aquisição. */
+const INTERVALO_MANUAL_MS = 60_000;
+/** TON respondeu `ocupado` (ainda terminando a leitura anterior): espera e tenta de novo. */
+const ESPERA_OCUPADO_MS = 3_000;
+const TENTATIVAS_OCUPADO = 5;
+/** Varredura de linhas presas em `baixando` (API caiu no meio, processo travado). */
+const VARREDURA_MS = 5 * 60_000;
 
 export interface ContextoSolicitacao {
   logMqttId?: string | null;
@@ -48,6 +64,26 @@ interface ReleCache {
 }
 
 const t = (s: unknown) => String(s ?? '').trim();
+const dormir = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+/** Erro devolvido pela TON (ack ou `cmd/resp`), com o código cru para decidir se tenta de novo. */
+class ErroTon extends Error {
+  constructor(readonly codigo: string) {
+    super(mensagemErroTon(codigo));
+  }
+}
+
+/** Cancelamento de uma aquisição (prazo estourado): `abortar` solta a espera da faixa em curso. */
+interface Cancelamento {
+  v: boolean;
+  abortar?: () => void;
+}
+
+/** Quem espera respostas de um `mbbloco`: só aceita do tópico da TON alvo. */
+interface Ouvinte {
+  topico: string;
+  fn: (r: RespostaBloco) => void;
+}
 
 /**
  * Aquisição de oscilografia pela TON (NEXON-219, docs/OSCILOGRAFIAS.md):
@@ -61,13 +97,18 @@ const t = (s: unknown) => String(s ?? '').trim();
 @Injectable()
 export class OscilografiaAquisicaoService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger('OscilografiaAquisicao');
-  private readonly ouvintes = new Map<string, (r: RespostaBloco) => void>();
+  private readonly ouvintes = new Map<string, Ouvinte>();
   private readonly filaPorTon = new Map<string, Promise<unknown>>();
-  private readonly emCurso = new Map<string, string>(); // djId → oscilografia id
+  private readonly emCurso = new Map<string, Promise<string>>(); // djId → id da oscilografia (reservado antes de criar)
+  private readonly ultimaPorDj = new Map<string, number>(); // djId → ms do último início/fim
+  private varredura: NodeJS.Timeout | undefined;
+  /** Espera depois de `ocupado` e prazo total (o teste encurta). */
+  esperaOcupadoMs = ESPERA_OCUPADO_MS;
+  prazoTotalMs = TIMEOUT_TOTAL_MS;
   private readonly ultimoDisparo = new Map<string, number>(); // relé → ms
   private readonly detector = new DetectorTrip();
   private readonly releCache = new Map<string, ReleCache>();
-  private readonly onResp = (ev: { topic: string; dados: unknown }) => this.rotearResposta(ev?.dados);
+  private readonly onResp = (ev: { topic: string; dados: unknown }) => this.rotearResposta(ev);
   private readonly onDados = (ev: { equipamentoId: string; dados: any }) => this.observarTelemetria(ev);
 
   constructor(
@@ -78,6 +119,13 @@ export class OscilografiaAquisicaoService implements OnModuleInit, OnModuleDestr
 
   onModuleInit() {
     this.mqtt.on('cmd_resp', this.onResp);
+    // Linhas que ficaram em `baixando` quando a API caiu/reiniciou no meio da leitura.
+    void this.varrerPresas(2, 'A API reiniciou durante a leitura; baixe de novo.');
+    this.varredura = setInterval(
+      () => void this.varrerPresas(3, 'A leitura parou sem resposta; baixe de novo.'),
+      VARREDURA_MS,
+    );
+    this.varredura.unref?.();
     if (this.autoLigado()) {
       this.mqtt.on('equipamento_dados', this.onDados);
       this.logger.log('Gatilho automático de oscilografia LIGADO (OSCILOGRAFIA_AUTO=1)');
@@ -85,12 +133,28 @@ export class OscilografiaAquisicaoService implements OnModuleInit, OnModuleDestr
   }
 
   onModuleDestroy() {
+    if (this.varredura) clearInterval(this.varredura);
     this.mqtt.off('cmd_resp', this.onResp);
     this.mqtt.off('equipamento_dados', this.onDados);
   }
 
   private autoLigado(): boolean {
     return process.env.OSCILOGRAFIA_AUTO === '1';
+  }
+
+  /** `baixando` parado há mais de `minutos` → erro. Sem a tabela (SQL manual não aplicado) fica quieto. */
+  async varrerPresas(minutos: number, erro: string): Promise<number> {
+    try {
+      const n = await this.prisma.$executeRaw`
+        UPDATE oscilografias SET status = 'erro', erro = ${erro}, updated_at = now()
+         WHERE status = 'baixando' AND updated_at < now() - make_interval(mins => ${minutos}::int)`;
+      if (n) this.logger.warn(`[osc] ${n} oscilografia(s) presa(s) em baixando → erro`);
+      return Number(n) || 0;
+    } catch (e: any) {
+      const msg = String(e?.message ?? e);
+      if (!/relation "oscilografias" does not exist|42P01/.test(msg)) this.logger.warn(`[osc] varredura: ${msg}`);
+      return 0;
+    }
   }
 
   // ===================================================================== pedido
@@ -104,33 +168,59 @@ export class OscilografiaAquisicaoService implements OnModuleInit, OnModuleDestr
     const alvo = await this.resolverAlvo(t(equipamentoId));
     if (!this.mqtt.isConnected()) throw new ServiceUnavailableException('Broker MQTT não conectado no momento.');
 
-    const andamento = this.emCurso.get(alvo.djId);
-    if (andamento) return { id: andamento, status: 'baixando' };
-    if (origem !== 'manual' && (await this.oscilografias.existeRecente(alvo.djId, new Date(Date.now() - DEDUPE_MS)))) {
-      throw new BadRequestException('Já existe oscilografia deste disjuntor nos últimos 2 minutos.');
+    const djId = alvo.djId;
+    const andamento = this.emCurso.get(djId);
+    if (andamento) return { id: await andamento, status: 'baixando' };
+    if (origem === 'manual') {
+      const ultima = this.ultimaPorDj.get(djId);
+      if (ultima !== undefined && Date.now() - ultima < INTERVALO_MANUAL_MS) {
+        throw new HttpException('Aguarde um minuto para baixar outra oscilografia deste disjuntor.', HttpStatus.TOO_MANY_REQUESTS);
+      }
     }
 
-    const disparoEm = ctx.disparoEm ?? new Date();
-    const { id } = await this.oscilografias.criarBaixando({
-      equipamentoId: alvo.djId,
-      releId: alvo.releEquipId,
-      logMqttId: ctx.logMqttId ?? null,
-      origem,
-      disparoEm,
-      protecaoCodigo: ctx.protecaoCodigo ?? null,
-      protecaoFases: ctx.protecaoFases ?? null,
-      driver: alvo.driver.id,
-    });
-    this.emCurso.set(alvo.djId, id);
-    this.logger.log(`[osc] ${id} ${origem} DJ=${alvo.djId} relé=${alvo.deviceNome} TON=${alvo.tonNome} por=${user?.id ?? 'auto'}`);
+    // Reserva o DJ já (sem await entre conferir e reservar): dois pedidos juntos viram uma aquisição.
+    let reservar!: (id: string) => void;
+    let desistir!: (e: unknown) => void;
+    const reserva = new Promise<string>((res, rej) => { reservar = res; desistir = rej; });
+    reserva.catch(() => undefined);
+    this.emCurso.set(djId, reserva);
+    const liberar = () => { if (this.emCurso.get(djId) === reserva) this.emCurso.delete(djId); };
 
-    // Uma por TON (o firmware recusa a segunda com "ocupado"): encadeia na fila da TON.
+    const disparoEm = ctx.disparoEm ?? new Date();
+    let id: string;
+    try {
+      if (origem !== 'manual' && (await this.oscilografias.existeRecente(djId, new Date(Date.now() - DEDUPE_MS)))) {
+        throw new BadRequestException('Já existe oscilografia deste disjuntor nos últimos 2 minutos.');
+      }
+      ({ id } = await this.oscilografias.criarBaixando({
+        equipamentoId: djId,
+        releId: alvo.releEquipId,
+        logMqttId: ctx.logMqttId ?? null,
+        origem,
+        disparoEm,
+        protecaoCodigo: ctx.protecaoCodigo ?? null,
+        protecaoFases: ctx.protecaoFases ?? null,
+        driver: alvo.driver.id,
+      }));
+    } catch (e) {
+      liberar();
+      desistir(e);
+      throw e;
+    }
+    reservar(id);
+    this.ultimaPorDj.set(djId, Date.now());
+    this.logger.log(`[osc] ${id} ${origem} DJ=${djId} relé=${alvo.deviceNome} TON=${alvo.tonNome} por=${user?.id ?? 'auto'}`);
+
+    // Uma por TON (o firmware recusa a segunda com "ocupado"): encadeia na fila da TON. A fila só
+    // anda quando a leitura anterior acabou de verdade (executarComPrazo espera o fim real).
     const anterior = this.filaPorTon.get(alvo.tonTopico) ?? Promise.resolve();
     const atual = anterior
       .catch(() => undefined)
       .then(() => this.executarComPrazo(id, alvo, disparoEm))
+      .catch(() => undefined)
       .finally(() => {
-        this.emCurso.delete(alvo.djId);
+        liberar();
+        this.ultimaPorDj.set(djId, Date.now());
         if (this.filaPorTon.get(alvo.tonTopico) === atual) this.filaPorTon.delete(alvo.tonTopico);
       });
     this.filaPorTon.set(alvo.tonTopico, atual);
@@ -140,26 +230,30 @@ export class OscilografiaAquisicaoService implements OnModuleInit, OnModuleDestr
   private async executarComPrazo(id: string, alvo: AlvoRele, disparoEm: Date): Promise<void> {
     let timer: NodeJS.Timeout | undefined;
     const prazo = new Promise<never>((_, rej) => {
-      timer = setTimeout(() => rej(new Error(`Tempo esgotado (${TIMEOUT_TOTAL_MS / 1000} s) baixando do relé.`)), TIMEOUT_TOTAL_MS);
+      timer = setTimeout(() => rej(new Error(`Tempo esgotado (${Math.round(this.prazoTotalMs / 1000)} s) baixando do relé.`)), this.prazoTotalMs);
     });
-    const cancelado = { v: false };
+    const cancelado: Cancelamento = { v: false };
+    const exec = this.executar(id, alvo, disparoEm, cancelado);
     try {
-      const dados = await Promise.race([this.executar(id, alvo, disparoEm, cancelado), prazo]);
+      const dados = await Promise.race([exec, prazo]);
       await this.oscilografias.concluir(id, dados);
       this.logger.log(`[osc] ${id} concluída (${dados.analogicos[0]?.amostras.length ?? 0} amostras)`);
       await this.ligarAoTrip(id, alvo, disparoEm).catch((e) => this.logger.warn(`[osc] ${id} ligar ao trip: ${e?.message ?? e}`));
     } catch (e: any) {
       cancelado.v = true;
+      cancelado.abortar?.();
       const msg = String(e?.message ?? e ?? 'Falha ao baixar do relé');
       this.logger.warn(`[osc] ${id} falhou: ${msg}`);
       await this.oscilografias.falhar(id, msg).catch(() => undefined);
     } finally {
       if (timer) clearTimeout(timer);
+      // Prazo estourado não para a leitura em curso: espera o fim real antes de soltar a fila da TON.
+      await Promise.allSettled([exec]);
     }
   }
 
   /** Índice → seleção → bloco → driver. */
-  private async executar(id: string, alvo: AlvoRele, disparoEm: Date, cancelado: { v: boolean }) {
+  private async executar(id: string, alvo: AlvoRele, disparoEm: Date, cancelado: Cancelamento) {
     const { driver, cfg } = alvo;
     const plano = driver.planejar(cfg);
     this.mqtt.assinarRespostas(alvo.tonTopico);
@@ -170,8 +264,14 @@ export class OscilografiaAquisicaoService implements OnModuleInit, OnModuleDestr
     if (indice === null) throw new Error('O relé não tem oscilografia gravada.');
 
     // 2. Seleciona a oscilografia no relé (FC06 só no registrador da lista branca do firmware)
-    await this.comando(alvo, { mbescreve: { reg: plano.regSelecao, valor: indice } });
-    await new Promise((r) => setTimeout(r, Math.max(0, Number(cfg.espera_selecao_ms) || 0)));
+    if (!escritaPermitida(cfg.regs_escrita, plano.regSelecao, indice)) {
+      throw new Error(
+        `A seleção da oscilografia (registrador ${plano.regSelecao} = ${indice}) está fora da lista branca de escrita do relé. Confira o catálogo do modelo.`,
+      );
+    }
+    if (cancelado.v) throw new Error('cancelada');
+    await this.comOcupado(() => this.comando(alvo, { mbescreve: { reg: plano.regSelecao, valor: indice } }), cancelado);
+    await dormir(Math.max(0, Number(cfg.espera_selecao_ms) || 0));
     if (cancelado.v) throw new Error('cancelada');
 
     // 3. Bloco de dados (pode ter mais de um bloco no plano)
@@ -204,7 +304,7 @@ export class OscilografiaAquisicaoService implements OnModuleInit, OnModuleDestr
   private async lerBloco(
     alvo: AlvoRele,
     bloco: BlocoLeitura,
-    cancelado: { v: boolean },
+    cancelado: Cancelamento,
     progresso?: (recebidos: number) => void,
   ): Promise<MontadorBloco> {
     const m = new MontadorBloco(bloco.start, bloco.count);
@@ -212,7 +312,7 @@ export class OscilografiaAquisicaoService implements OnModuleInit, OnModuleDestr
     for (let rodada = 0; rodada <= RODADAS_FALTANTES && pedidos.length; rodada++) {
       for (const p of pedidos) {
         if (cancelado.v) throw new Error('cancelada');
-        await this.pedirFaixa(alvo, p, m, progresso);
+        await this.comOcupado(() => this.pedirFaixa(alvo, p, m, cancelado, progresso), cancelado);
       }
       pedidos = m.faltando();
       if (pedidos.length) this.logger.warn(`[osc] ${alvo.deviceNome}: faltaram ${pedidos.length} faixa(s) (rodada ${rodada + 1})`);
@@ -221,8 +321,28 @@ export class OscilografiaAquisicaoService implements OnModuleInit, OnModuleDestr
     return m;
   }
 
+  /** TON `ocupado` (terminando a leitura anterior): espera e tenta de novo, até 5 vezes. */
+  private async comOcupado<T>(fazer: () => Promise<T>, cancelado: Cancelamento): Promise<T> {
+    for (let tentativa = 0; ; tentativa++) {
+      try {
+        return await fazer();
+      } catch (e) {
+        if (!(e instanceof ErroTon && e.codigo === 'ocupado') || tentativa >= TENTATIVAS_OCUPADO || cancelado.v) throw e;
+        this.logger.warn(`[osc] TON ocupada; nova tentativa em ${this.esperaOcupadoMs} ms (${tentativa + 1}/${TENTATIVAS_OCUPADO})`);
+        await dormir(this.esperaOcupadoMs);
+        if (cancelado.v) throw new Error('cancelada');
+      }
+    }
+  }
+
   /** Um `mbbloco` (faixa ≤ 16384): espera os pedaços até `fim`, erro ou silêncio. */
-  private async pedirFaixa(alvo: AlvoRele, faixa: BlocoLeitura, m: MontadorBloco, progresso?: (n: number) => void): Promise<void> {
+  private async pedirFaixa(
+    alvo: AlvoRele,
+    faixa: BlocoLeitura,
+    m: MontadorBloco,
+    cancelado: Cancelamento,
+    progresso?: (n: number) => void,
+  ): Promise<void> {
     const cmdId = randomBytes(6).toString('hex');
     let fimResolver: (v: void) => void;
     let fimRejeitar: (e: Error) => void;
@@ -233,19 +353,28 @@ export class OscilografiaAquisicaoService implements OnModuleInit, OnModuleDestr
       if (silencio) clearTimeout(silencio);
       silencio = setTimeout(() => fimResolver(), SILENCIO_MS); // sem erro: o que faltar vira releitura
     };
-    this.ouvintes.set(cmdId, (r) => {
-      if (r.erro) return fimRejeitar(new Error(mensagemErroTon(r.erro)));
-      if (typeof r.hex === 'string' && Number.isInteger(r.start)) {
-        try {
-          m.aplicar(r.start!, r.hex);
-          progresso?.(m.recebidos);
-        } catch {
-          /* pedaço corrompido: fica faltando e é relido */
+    const fimFaixa = faixa.start + faixa.count;
+    this.ouvintes.set(cmdId, {
+      topico: `${alvo.tonTopico}/cmd/resp`,
+      fn: (r) => {
+        if (r.erro) return fimRejeitar(new ErroTon(r.erro));
+        if (typeof r.hex === 'string' && Number.isInteger(r.start)) {
+          const n = r.hex.length / 4;
+          if (r.start! < faixa.start || r.start! + n > fimFaixa) {
+            this.logger.debug(`[osc] ${cmdId}: pedaço ${r.start}+${n} fora da faixa pedida ${faixa.start}+${faixa.count}, ignorado`);
+          } else {
+            try {
+              if (m.aplicar(r.start!, r.hex)) progresso?.(m.recebidos);
+            } catch {
+              /* pedaço corrompido: fica faltando e é relido */
+            }
+          }
         }
-      }
-      if (r.fim) fimResolver();
-      else armar();
+        if (r.fim) fimResolver();
+        else armar();
+      },
     });
+    cancelado.abortar = () => fimRejeitar(new Error('cancelada'));
     try {
       await this.comando(alvo, {
         mbbloco: { fn: alvo.cfg.fn, start: faixa.start, count: faixa.count, por_msg: alvo.cfg.por_msg },
@@ -255,6 +384,7 @@ export class OscilografiaAquisicaoService implements OnModuleInit, OnModuleDestr
     } finally {
       if (silencio) clearTimeout(silencio);
       this.ouvintes.delete(cmdId);
+      cancelado.abortar = undefined;
     }
   }
 
@@ -267,14 +397,22 @@ export class OscilografiaAquisicaoService implements OnModuleInit, OnModuleDestr
     } catch {
       throw new Error(`A TON "${alvo.tonNome}" não respondeu ao pedido de oscilografia.`);
     }
-    if (ack.status === 'error') throw new Error(mensagemErroTon(ack.msg));
+    if (ack.status === 'error') throw new ErroTon(String(ack.msg ?? ''));
   }
 
-  private rotearResposta(dados: unknown) {
+  /** `cmd/resp` casado por cmd_id E pelo tópico da TON alvo (outra TON não injeta pedaço). */
+  private rotearResposta(ev: { topic?: string; dados?: unknown } | null | undefined) {
     try {
-      const r = lerResposta(dados);
+      const r = lerResposta(ev?.dados);
       if (!r) return;
-      this.ouvintes.get(r.cmd_id)?.(r);
+      const ouvinte = this.ouvintes.get(r.cmd_id);
+      if (!ouvinte) return;
+      const topico = String(ev?.topic ?? '').trim();
+      if (topico !== ouvinte.topico) {
+        this.logger.debug(`[osc] resposta ${r.cmd_id} veio de "${topico}" (esperado "${ouvinte.topico}"), ignorada`);
+        return;
+      }
+      ouvinte.fn(r);
     } catch (e: any) {
       this.logger.warn(`[osc] resposta: ${e?.message ?? e}`);
     }
@@ -286,25 +424,46 @@ export class OscilografiaAquisicaoService implements OnModuleInit, OnModuleDestr
   async resolverAlvo(equipamentoId: string): Promise<AlvoRele> {
     const id = t(equipamentoId);
     if (!id) throw new BadRequestException('Equipamento não informado.');
+    // Só relés de diagramas da mesma unidade (ou planta) do equipamento pedido. Ordem: o próprio relé,
+    // o vínculo explícito DJ↔relé (iot_vinculos), o io_config.bi antigo e por último o io_config.bo.
     const comps = await this.prisma.$queryRaw<Array<{ id: string; projeto_id: string; props: any; modelo_id: string | null; eq: string | null; eh_rele: boolean }>>`
-      SELECT c.id, c.projeto_id, c.props, c.modelo_id,
-             TRIM(COALESCE(NULLIF(TRIM(c.equipamento_id), ''), c.props->>'equipamento_id')) AS eq,
-             TRIM(COALESCE(NULLIF(TRIM(c.equipamento_id), ''), c.props->>'equipamento_id', '')) = ${id} AS eh_rele
-        FROM iot_componentes c
-       WHERE c.tipo = 'rele_protecao'
-         AND (
-           TRIM(COALESCE(NULLIF(TRIM(c.equipamento_id), ''), c.props->>'equipamento_id', '')) = ${id}
-           OR TRIM(COALESCE(NULLIF(TRIM(c.equipamento_id), ''), c.props->>'equipamento_id', '')) IN (
-                SELECT TRIM(v.fonte_equipamento_id) FROM iot_vinculos v
-                  JOIN equipamento_pontos p ON p.id = v.equipamento_ponto_id
-                 WHERE v.fonte_tipo IN ('modbus_bi', 'modbus_bo') AND v.deleted_at IS NULL AND TRIM(p.equipamento_id) = ${id})
-           OR EXISTS (SELECT 1 FROM jsonb_each(COALESCE(c.props->'io_config'->'bi', '{}'::jsonb)) kv
-                       WHERE TRIM(COALESCE(kv.value->>'equipamento_id', '')) = ${id})
-           OR EXISTS (SELECT 1 FROM jsonb_each(COALESCE(c.props->'io_config'->'bo', '{}'::jsonb)) kv
-                        JOIN equipamento_pontos p ON TRIM(p.id) = TRIM(kv.value->>'ponto_id')
-                       WHERE TRIM(p.equipamento_id) = ${id})
-         )
-       ORDER BY 6 DESC
+      WITH escopo AS (
+        SELECT TRIM(COALESCE(e.unidade_id, pai.unidade_id)) AS unidade_id,
+               TRIM(COALESCE(e.planta_id, pai.planta_id, u.planta_id)) AS planta_id
+          FROM equipamentos e
+          LEFT JOIN equipamentos pai ON pai.id = e.equipamento_pai_id
+          LEFT JOIN unidades u ON u.id = COALESCE(e.unidade_id, pai.unidade_id)
+         WHERE TRIM(e.id) = ${id} AND e.deleted_at IS NULL
+         LIMIT 1
+      ), candidatos AS (
+        SELECT c.id, c.projeto_id, c.props, c.modelo_id,
+               TRIM(COALESCE(NULLIF(TRIM(c.equipamento_id), ''), c.props->>'equipamento_id', '')) AS eq
+          FROM iot_componentes c
+          JOIN iot_projetos pj ON pj.id = c.projeto_id AND pj.deleted_at IS NULL
+          JOIN unidades up ON up.id = pj.unidade_id
+          JOIN escopo s ON TRIM(pj.unidade_id) = s.unidade_id
+                        OR (COALESCE(s.planta_id, '') <> '' AND TRIM(up.planta_id) = s.planta_id)
+         WHERE c.tipo = 'rele_protecao'
+      ), priorizados AS (
+        SELECT k.*,
+               CASE
+                 WHEN k.eq = ${id} THEN 0
+                 WHEN k.eq IN (
+                   SELECT TRIM(v.fonte_equipamento_id) FROM iot_vinculos v
+                     JOIN equipamento_pontos p ON p.id = v.equipamento_ponto_id
+                    WHERE v.fonte_tipo IN ('modbus_bi', 'modbus_bo') AND v.deleted_at IS NULL AND TRIM(p.equipamento_id) = ${id}) THEN 1
+                 WHEN EXISTS (SELECT 1 FROM jsonb_each(COALESCE(k.props->'io_config'->'bi', '{}'::jsonb)) kv
+                               WHERE TRIM(COALESCE(kv.value->>'equipamento_id', '')) = ${id}) THEN 2
+                 WHEN EXISTS (SELECT 1 FROM jsonb_each(COALESCE(k.props->'io_config'->'bo', '{}'::jsonb)) kv
+                                JOIN equipamento_pontos p ON TRIM(p.id) = TRIM(kv.value->>'ponto_id')
+                               WHERE TRIM(p.equipamento_id) = ${id}) THEN 3
+               END AS prioridade
+          FROM candidatos k
+      )
+      SELECT id, projeto_id, props, modelo_id, NULLIF(eq, '') AS eq, (prioridade = 0) AS eh_rele
+        FROM priorizados
+       WHERE prioridade IS NOT NULL
+       ORDER BY prioridade, id
        LIMIT 1`;
     const c = comps[0];
     if (!c) throw new BadRequestException('Nenhum relé de proteção ligado a este disjuntor no diagrama IoT.');

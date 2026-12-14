@@ -89,20 +89,65 @@ export function driverPorCatalogo(catalogId: string | null | undefined): DriverO
   return registro.get(String(catalogId).trim().toLowerCase()) ?? null;
 }
 
-/** Defaults do driver + `mapeamento.oscilografia` do modelo + razões TP/TC do relé (quando houver). */
+/**
+ * Defaults do driver + `mapeamento.oscilografia` do modelo + razões TP/TC do próprio relé (estas
+ * ganham do catálogo: o catálogo é do modelo, o TC/TP é da instalação). `regs_escrita` sai já como a
+ * lista branca efetiva (a mesma regra do gerador de firmware).
+ */
 export function mesclarConfig(
   driver: DriverOscilografia,
   override?: Record<string, unknown> | null,
   extra?: Partial<ConfigOscilografia> | null,
 ): ConfigOscilografia {
   const o = override && typeof override === 'object' && !Array.isArray(override) ? override : {};
-  const cfg = { ...driver.defaults, ...(extra ?? {}), ...o } as ConfigOscilografia;
+  const cfg = { ...driver.defaults, ...o, ...(extra ?? {}) } as ConfigOscilografia;
+  cfg.regs_escrita = listaBrancaEfetiva(driver.defaults.regs_escrita, (o as { regs_escrita?: unknown }).regs_escrita);
   for (const k of ['rtc', 'rtc_terra', 'rtp', 'escala_corrente', 'escala_tensao'] as const) {
     const v = Number(cfg[k]);
     (cfg as any)[k] = Number.isFinite(v) && v > 0 ? v : driver.defaults[k];
   }
   cfg.por_msg = Math.min(256, Math.max(1, Math.trunc(Number(cfg.por_msg) || 256)));
   return cfg;
+}
+
+/** Lista de escrita → `{reg,min,max}` (um por registrador; faixa = da menor min à maior max). */
+function normalizarEscrita(lista: unknown[]): Required<RegEscrita>[] {
+  const por = new Map<number, Required<RegEscrita>>();
+  for (const r of lista) {
+    const e = (typeof r === 'object' && r ? r : { reg: r }) as Record<string, unknown>;
+    const reg = Number(e.reg);
+    if (!Number.isInteger(reg) || reg < 0 || reg > 65535) continue;
+    const min = Number.isInteger(Number(e.min)) ? Math.max(0, Number(e.min)) : 0;
+    const max = Number.isInteger(Number(e.max)) ? Math.min(65535, Number(e.max)) : 65535;
+    if (min > max) continue;
+    const a = por.get(reg);
+    por.set(reg, a ? { reg, min: Math.min(a.min, min), max: Math.max(a.max, max) } : { reg, min, max });
+  }
+  return [...por.values()];
+}
+
+/**
+ * Lista branca de escrita (FC06) efetiva — igual a `_oscCfg` dos geradores de firmware: a lista fixa
+ * do driver; a do catálogo só ESTREITA (interseção), nunca alarga. Sem lista fixa (modelo sem
+ * driver conhecido) = a do catálogo, no máximo 4 registradores.
+ */
+export function listaBrancaEfetiva(fixa: unknown, doCatalogo: unknown): Required<RegEscrita>[] {
+  const cat = Array.isArray(doCatalogo) ? normalizarEscrita(doCatalogo) : null;
+  if (!Array.isArray(fixa) || !fixa.length) return (cat ?? []).slice(0, 4);
+  const out: Required<RegEscrita>[] = [];
+  for (const b of normalizarEscrita(fixa)) {
+    const c = cat ? cat.find((x) => x.reg === b.reg) : b;
+    if (!c) continue;
+    const min = Math.max(b.min, c.min);
+    const max = Math.min(b.max, c.max);
+    if (min <= max) out.push({ reg: b.reg, min, max });
+  }
+  return out;
+}
+
+/** A escrita `reg = valor` está na lista branca? */
+export function escritaPermitida(lista: Array<number | RegEscrita>, reg: number, valor: number): boolean {
+  return normalizarEscrita(lista).some((e) => e.reg === reg && valor >= e.min && valor <= e.max);
 }
 
 /** Hex da TON (4 caracteres por registrador) → valores. */

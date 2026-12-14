@@ -92,6 +92,8 @@ dicionário: «Proteção (NN)».
   senão 403 «Somente leitura para este perfil». Marcar uma `nova` já conta como aberta.
 - `POST /oscilografias/baixar` → **202**; exige `equipamentos.acionar_ponto` + escopo do DJ + `comandar`
   na instalação (`usuario_unidade_permissoes`, 403 `SEM_PERMISSAO_UNIDADE`), igual ao acionar ponto.
+  Menos de 60 s desde o início/fim da última aquisição do DJ → **429** «Aguarde um minuto para baixar
+  outra oscilografia deste disjuntor.» (auditado como `erro`).
 - `GET /oscilografias` antes do SQL aplicado devolve lista vazia (o modal não quebra).
 
 ### COMTRADE (`oscilografias/comtrade.ts`)
@@ -168,9 +170,11 @@ mesmo código: `_oscCfg`, `_genOscMain`, `_genOscRtu`, `_genOscTcp`), `IOT_SCRIP
   Falha Modbus num pedaço: até 3 novas tentativas (a 1ª refaz o handshake do URP6000), depois
   `{ "cmd_id", "erro": "modbus_falhou" | "device_desconhecido", "start" }` e para. MQTT caiu = cancela
   (a API pede de novo o que faltou). Não há segundo ack no fim: o fim é o `"fim": true`.
-- `mbescreve` (FC06): **só registrador da lista branca** gerada do catálogo
-  `mapeamento.oscilografia.regs_escrita` (`[796]` ou `[{ "reg": 796, "min": 0, "max": 15 }]`);
-  URP6000 sem lista = 796 com valor 0…15. Fora da lista: ack `error` `reg_nao_permitido`.
+- `mbescreve` (FC06): **só registrador da lista branca**. Driver conhecido (URP6000) = lista fixa do
+  driver (796, valor 0…15); `mapeamento.oscilografia.regs_escrita` (`[796]` ou
+  `[{ "reg": 796, "min": 0, "max": 15 }]`) só **estreita** (interseção), nunca alarga. Modelo sem driver
+  conhecido = lista do catálogo, no máximo 4 registradores. A API confere a mesma lista antes de mandar.
+  Fora da lista: ack `error` `reg_nao_permitido`.
   Recusado com `ocupado` durante um `mbbloco`. Relé de proteção: nunca escrita livre.
 - Transporte: RS485 direto (ModbusMaster, ≤ 64 por transação, handshake 136/2 do URP6000 quando a
   última transação tem mais de 500 ms), conversor USR em RTU transparente (≤ 64; FC06 em RTU+CRC
@@ -183,9 +187,15 @@ mesmo código: `_oscCfg`, `_genOscMain`, `_genOscRtu`, `_genOscTcp`), `IOT_SCRIP
    `iot_vinculos` (modbus_bi/bo) ou `io_config.bi/bo`; TON pela mesma busca do comando do relé
    (BFS no diagrama até a TON com tópico habilitado); nome/endereço Modbus do `props`; driver pelo
    `catalog_id`; parâmetros = defaults do driver + `props.tc_ratio/tp_ratio` + `mapeamento.oscilografia`.
+   Só relés de diagramas IoT da mesma unidade (ou planta) do equipamento; ordem: o próprio relé, vínculo
+   `iot_vinculos` DJ↔relé, `io_config.bi`, `io_config.bo`. TC/TP do relé ganham do catálogo.
    Sem relé, sem TON ou modelo sem driver → 400 com a frase do motivo.
 2. Dedupe: automática não abre outra do mesmo DJ em 2 min (`existeRecente`); manual sempre pode;
-   se já há uma baixando do DJ, devolve a mesma. Uma aquisição por TON de cada vez (fila em memória).
+   se já há uma baixando do DJ, devolve a mesma (reserva síncrona: dois cliques juntos = uma). Uma
+   aquisição por TON de cada vez (fila em memória, só anda no fim real da anterior, mesmo após prazo).
+   `cmd/resp` só vale do tópico da TON alvo e dentro da faixa pedida; ack `ocupado` → espera 3 s e
+   tenta de novo (até 5×). Linhas presas em `baixando`: na subida (> 2 min) e a cada 5 min (> 3 min)
+   viram `erro`.
 3. Assíncrono (prazo total 90 s): `mbbloco` de 1 registrador no índice → `mbescreve` da seleção →
    espera `espera_selecao_ms` → `mbbloco` do bloco → remonta por `start` → pede de novo as faixas que
    faltaram (até 3 rodadas; 20 s sem pedaço novo encerra a rodada) → driver → `concluir`. Progresso
