@@ -18,9 +18,11 @@ Arquitetura e motivo: ADR 0010 (`docs/adr/` da pasta Aupus).
 ## Instalação no servidor do broker (feito em 14/12/2026)
 
 ```bash
-install -o root -g root -m 700 sync.py /etc/mosquitto/nexon/sync.py
+install -o root -g root -m 700 sync.py /usr/local/sbin/nexon-mqtt-sync
 install -m 644 nexon-mqtt-sync.service nexon-mqtt-sync.timer /etc/systemd/system/
-# /etc/mosquitto/nexon/sync.env (root, 600): NEXON_API_URL=... e MQTT_BROKER_SYNC_TOKEN=... (o mesmo do .env da API)
+# /etc/nexon-mqtt-sync.env (root, 600): NEXON_API_URL=... e MQTT_BROKER_SYNC_TOKEN=... (o mesmo do .env da API)
+# /etc/mosquitto/nexon: pasta root:mosquitto 750; passwd/acl/*.base mosquitto:mosquitto 600
+# (o Mosquitto avisa se dono/grupo não forem ele; a pasta do root impede troca por link)
 systemctl daemon-reload && systemctl enable --now nexon-mqtt-sync.timer
 journalctl -u nexon-mqtt-sync -n 20 --no-pager
 ```

@@ -4,4 +4,4 @@ After=network-online.target mosquitto.service
 
 [Service]
 Type=oneshot
-ExecStart=/usr/bin/python3 /etc/mosquitto/nexon/sync.py
+ExecStart=/usr/bin/python3 -I /usr/local/sbin/nexon-mqtt-sync

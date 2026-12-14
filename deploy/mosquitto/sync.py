@@ -13,7 +13,8 @@ Falha de rede, resposta invalida ou dado fora do padrao: nao mexe em nada
 (o broker segue com os arquivos atuais). So recarrega o Mosquitto (SIGHUP)
 quando algum arquivo mudou.
 
-Config em /etc/mosquitto/nexon/sync.env (root, 600):
+Instalado em /usr/local/sbin/nexon-mqtt-sync (root, 700). Config em
+/etc/nexon-mqtt-sync.env (root, 600):
   NEXON_API_URL=https://aupus-nexon-api.aupusenergia.com.br
   MQTT_BROKER_SYNC_TOKEN=...
 """
@@ -26,7 +27,8 @@ import tempfile
 import urllib.request
 
 DIR = os.environ.get("NEXON_MQTT_DIR", "/etc/mosquitto/nexon")
-ENV_FILE = os.path.join(DIR, "sync.env")
+# Fora da pasta do broker: o usuario mosquitto le a pasta, mas nao toca no que roda como root.
+ENV_FILE = os.environ.get("NEXON_MQTT_SYNC_ENV", "/etc/nexon-mqtt-sync.env")
 
 USUARIO_RE = re.compile(r"^ton-[0-9a-z]{6,40}$")
 HASH_RE = re.compile(r"^\$7\$[0-9]{2,7}\$[A-Za-z0-9+/]+={0,2}\$[A-Za-z0-9+/]+={0,2}$")
