@@ -5,6 +5,7 @@ import { PrismaService, PermissionScopeService, ScopedUser } from '@/core';
 import { Prisma } from '@/core';
 import { tonBiCount, tonBoMax, tonCapsForTipo } from '../../shared/util/ton-caps';
 import { VinculosMirrorService } from '../iot-vinculos/vinculos-mirror.service';
+import { resetRemotoLiberado } from '../equipamentos-cmd/intertravamento-rele';
 import type {
   IotDiagrama,
   IotDiagramaComponent,
@@ -225,6 +226,8 @@ export class IoTService {
       equipamento: { id: eq.id, nome: eq.nome, tipo: eq.tipo },
       scs: { habilitado: eq.scs, comando: eq.scs_comando, status: eq.scs_status, medicao: eq.scs_medicao },
       pm, status_fonte: statusFonte, comandos,
+      // NEXON-217: Reset remoto do relé bloqueado até a validação; liberado só para o DJ/relé listado no env.
+      reset_remoto_liberado: resetRemotoLiberado(id, comandos.map((c) => c.ton_id)),
       status_pontos: statusPontos,
       cadastro, manobras, pm_hoje: pmHoje,
     };

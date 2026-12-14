@@ -2699,6 +2699,11 @@ export class MqttService extends EventEmitter implements OnModuleInit, OnModuleD
   /** Campos de ESTADO (0/1) cuja troca precisa aparecer na hora — não esperam o flush de 1 min. */
   private static readonly CAMPOS_ESTADO = ['dj_aberto', 'dj_fechado', 'sel_local', 'sel_remoto', 'local', 'remoto', 'mola_carregada', 'lib_86'];
   private ultimoEstado = new Map<string, string>();
+  /** Última mensagem recebida de cada equipamento (antes da agregação de 1 min) — intertravamento do Fechar (NEXON-217). */
+  private ultimaMensagem = new Map<string, { dados: Record<string, unknown>; em: Date }>();
+  ultimaLeitura(equipamentoId: string): { dados: Record<string, unknown>; em: Date } | null {
+    return this.ultimaMensagem.get(equipamentoId.trim()) ?? null;
+  }
 
   /** true quando algum campo de estado mudou desde a última mensagem deste equipamento (a 1ª só memoriza). */
   private estadoDiscretoMudou(equipamentoId: string, dados: any): boolean {
@@ -2722,6 +2727,7 @@ export class MqttService extends EventEmitter implements OnModuleInit, OnModuleD
     dados: any,
     qualidade: string,
   ) {
+    if (dados && typeof dados === 'object') this.ultimaMensagem.set(equipamentoId.trim(), { dados, em: new Date() });
     let buffer = this.buffers.get(equipamentoId);
 
     if (!buffer) {

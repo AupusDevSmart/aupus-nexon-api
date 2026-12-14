@@ -80,7 +80,9 @@ function agruparComandos(cmds: CmdDisjuntor[]): CmdDisjuntor[][] {
       acaoDisjuntor(ult.semantico) === acaoDisjuntor(c.semantico) &&
       (ult.usuario?.id ?? null) === (c.usuario?.id ?? null) &&
       ms(c.created_at) - ms(ult.created_at) <= JANELA_TENTATIVAS_MS &&
-      ult.status !== 'ok'
+      ult.status !== 'ok' &&
+      ult.status !== 'bloqueado' &&
+      c.status !== 'bloqueado'
     ) {
       g.push(c);
     } else grupos.push([c]);
@@ -173,10 +175,10 @@ export function montarEventosDisjuntor(
     for (const r of g.slice(1)) ev.linha_do_tempo.push({ em: iso(r.created_at), texto: 'Sem resposta · comando reenviado', tom: 'alerta' });
 
     if (ultimo.status === 'bloqueado') {
-      const motivo = /ponta/i.test(ultimo.mensagem ?? '') ? 'Horário de ponta'
+      const motivo = motivoIntertravamento(ultimo.mensagem) ?? (/ponta/i.test(ultimo.mensagem ?? '') ? 'Horário de ponta'
         : /local|remoto/i.test(ultimo.mensagem ?? '') ? 'Painel em modo local'
           : /janela|hor[áa]rio/i.test(ultimo.mensagem ?? '') ? 'Fora do horário permitido'
-            : 'Comando bloqueado';
+            : 'Comando bloqueado');
       ev.etiqueta = { texto: `Não executado · ${motivo}`, tom: 'erro' };
       ev.linha_do_tempo.push({ em: iso(ultimo.created_at), texto: `Não executado: ${motivo}`, tom: 'erro' });
       out.push(ev);
@@ -314,4 +316,17 @@ function fecharProtecao(ev: EventoHistorico, g: ProtecaoRele[], avisarAupus: boo
   if (avisarAupus) {
     ev.linha_do_tempo.push({ em: ev.em, texto: 'Aviso Aupus: o relé mandou um evento sem tradução no driver. Cadastre a descrição.', tom: 'alerta' } as PassoEvento);
   }
+}
+
+/** Motivo curto das travas de segurança do relé (NEXON-217), pela mensagem gravada na trilha. */
+export function motivoIntertravamento(mensagem: string | null | undefined): string | null {
+  const m = String(mensagem ?? '');
+  const prot = /Proteção atuada no relé \(([^)]+)\)/.exec(m);
+  if (prot) return `Proteção atuada (${prot[1]})`;
+  if (/Reset remoto do relé bloqueado/.test(m)) return 'Reset remoto bloqueado por segurança';
+  if (/saída de fechamento/.test(m)) return 'Mapeamento do relé suspeito';
+  if (/86 bloqueado/.test(m)) return '86 bloqueado';
+  if (/Seletora em Desligado/.test(m)) return 'Seletora em Desligado';
+  if (/Sem leitura recente do relé|intertravamento do disjuntor/.test(m)) return 'Sem leitura do relé';
+  return null;
 }
