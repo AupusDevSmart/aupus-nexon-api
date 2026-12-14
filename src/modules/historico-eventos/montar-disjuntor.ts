@@ -59,7 +59,7 @@ export interface TripSoe {
   em: Date;
 }
 
-/** Oscilografia gravada pelo relé (tabela `oscilografias`, NEXON-219). */
+/** Oscilografia gravada pelo relé (tabela `rele_oscilografias`, NEXON-219). */
 export interface OscilografiaRef {
   id: string;
   log_mqtt_id: string | null;

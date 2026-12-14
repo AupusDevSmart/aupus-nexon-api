@@ -1,4 +1,4 @@
-import { driverPorCatalogo, escritaPermitida, hexParaRegs, listaBrancaEfetiva, mesclarConfig } from './index';
+import { driverPorCatalogo, mesclarConfig, regsDoBruto } from './index';
 import { DEFAULTS_URP6000, pextronUrp6000 } from './pextron-urp6000';
 
 /**
@@ -41,19 +41,10 @@ function sintetico(opts: {
 }
 
 describe('driver Pextron URP6000', () => {
-  it('registra pelo catalog_id e planeja 35000–47287', () => {
+  it('registra pelo catalog_id', () => {
     expect(driverPorCatalogo('pextron-urp6000')).toBe(pextronUrp6000);
     expect(driverPorCatalogo('PEXTRON-URP6000')).toBe(pextronUrp6000);
     expect(driverPorCatalogo('siemens-7sr10')).toBeNull();
-    const p = pextronUrp6000.planejar(DEFAULTS_URP6000);
-    expect(p).toEqual({ regIndice: 785, regSelecao: 796, blocos: [{ start: 35000, count: 12288 }] });
-    expect(35000 + 12288 - 1).toBe(47287);
-  });
-
-  it('mais nova = quantidade − 1; quantidade 0 = nada gravado', () => {
-    expect(pextronUrp6000.indiceMaisNova(3, DEFAULTS_URP6000)).toBe(2);
-    expect(pextronUrp6000.indiceMaisNova(0, DEFAULTS_URP6000)).toBeNull();
-    expect(pextronUrp6000.indiceMaisNova(5, { ...DEFAULTS_URP6000, indice_mais_nova: 'valor' })).toBe(5);
   });
 
   it('escala, ordem dos canais e IN residual', () => {
@@ -75,7 +66,9 @@ describe('driver Pextron URP6000', () => {
       expect(IN.amostras[i]).toBeCloseTo(ia[i] + d.analogicos[4].amostras[i] + d.analogicos[5].amostras[i], 3);
     }
     expect(Math.max(...IN.amostras.map(Math.abs))).toBeGreaterThan(1); // desequilíbrio aparece
-    expect(d.inicio).toBe('2026-12-14T13:02:11.120Z');
+    // relógio do relé = hora de parede de Brasília → +3 h em UTC
+    expect(d.inicio).toBe('2026-12-14T16:02:11.120Z');
+    expect(pextronUrp6000.decodificar(sintetico({}), { ...cfg, relogio_utc: true }).inicio).toBe('2026-12-14T13:02:11.120Z');
   });
 
   it('início da falta pelo bit de partida/trip e abertura pelo 52 (1→0)', () => {
@@ -124,29 +117,58 @@ describe('driver Pextron URP6000', () => {
     expect(cfg.validado_em_bancada).toBe(true);
   });
 
-  it('hex da TON → registradores', () => {
-    expect(Array.from(hexParaRegs('0A1BFFFF0000'))).toEqual([0x0a1b, 0xffff, 0]);
-    expect(() => hexParaRegs('0A1')).toThrow();
+  it('bruto do relé (palavras big-endian) → registradores', () => {
+    expect(Array.from(regsDoBruto(Buffer.from('0a1bffff0000', 'hex')))).toEqual([0x0a1b, 0xffff, 0]);
+  });
+
+  it('formato dos 12 bits: detecta deslocamento (−2048) quando o catálogo não diz', () => {
+    const c2 = sintetico({});
+    const off = new Uint16Array(c2);
+    for (let i = 0; i < off.length / 16; i++) for (const r of [3, 4, 5, 6, 7, 8, 9]) {
+      const b = i * 16 + r;
+      const v = c2[b] & 0x0fff;
+      const s = v >= 2048 ? v - 4096 : v;
+      off[b] = (c2[b] & 0xf000) | ((s + 2048) & 0x0fff);
+    }
+    const cfg = mesclarConfig(pextronUrp6000, { rtc: 40, rtp: 120 });
+    const a = pextronUrp6000.decodificar(c2, cfg).analogicos[3].amostras;
+    const b = pextronUrp6000.decodificar(off, cfg).analogicos[3].amostras;
+    expect(b[4]).toBeCloseTo(a[4], 4);
+    expect(b[12]).toBeCloseTo(a[12], 4);
+    // catálogo do relé (escala.formato) manda
+    const forcado = pextronUrp6000.decodificar(off, { ...cfg, escala: { formato: 'complemento2' } }).analogicos[3].amostras;
+    expect(forcado[4]).not.toBeCloseTo(a[4], 2);
+  });
+
+  it('escala: fatores do catálogo > RTC/RTP > leitura do relé', () => {
+    const regs = sintetico({});
+    const semRel = mesclarConfig(pextronUrp6000, {});
+    expect(semRel.relacoes_conhecidas).toBe(false);
+    // RMS do 1º ciclo de IA = 100/√2 contagens; leitura do relé 50 A → 50 / 70,71 A por contagem
+    const tel = pextronUrp6000.decodificar(regs, semRel, { telemetria: { ia: 50 } }).analogicos[3].amostras;
+    expect(tel[4]).toBeCloseTo((100 * 50) / (100 / Math.SQRT2), 0); // amostras inteiras: RMS ≈ 70,6
+    const comRel = pextronUrp6000.decodificar(regs, mesclarConfig(pextronUrp6000, {}, { rtc: 40 }), { telemetria: { ia: 50 } }).analogicos[3].amostras;
+    expect(comRel[4]).toBeCloseTo((100 * 40) / 128, 3);
+    const cat = pextronUrp6000.decodificar(regs, mesclarConfig(pextronUrp6000, { escala: { fatores: { ia: 0.5 } } }, { rtc: 40 })).analogicos[3].amostras;
+    expect(cat[4]).toBeCloseTo(50, 3);
+  });
+
+  it('nome do bit do catálogo ganha; bit fora da tabela só entra se mudou', () => {
+    const regs = sintetico({ bits: (i) => (i >= 100 ? [6, 7] : [6]) });
+    const d = pextronUrp6000.decodificar(regs, mesclarConfig(pextronUrp6000, { bits: { '6': 'DJ 52 fechado' } }));
+    expect(d.digitais.find((x) => x.id === '52')!.nome).toBe('DJ 52 fechado');
+    expect(d.digitais.find((x) => x.id === 'bit7')).toBeTruthy();
+    expect(d.inicio_falta_ms).toBeCloseTo((100 * 1000) / 960, 3); // sem trip nem corrente: 1ª mudança de bit
   });
 });
 
-describe('mesclarConfig e lista branca de escrita', () => {
-  it('TC/TP do relé ganham do catálogo', () => {
-    const cfg = mesclarConfig(pextronUrp6000, { rtc: 10, rtp: 20, por_msg: 128 }, { rtc: 40, rtp: 120 });
+describe('mesclarConfig', () => {
+  it('TC/TP do relé ganham do catálogo; freq_hz do catálogo do relé vale', () => {
+    const cfg = mesclarConfig(pextronUrp6000, { rtc: 10, rtp: 20, freq_hz: 50 }, { rtc: 40, rtp: 120 });
     expect(cfg.rtc).toBe(40);
     expect(cfg.rtp).toBe(120);
-    expect(cfg.por_msg).toBe(128);
+    expect(cfg.freq_nominal).toBe(50);
+    expect(cfg.relacoes_conhecidas).toBe(true);
     expect(mesclarConfig(pextronUrp6000, { rtc: 10 }).rtc).toBe(10); // sem TC no relé, vale o catálogo
-  });
-
-  it('catálogo só estreita a lista fixa do driver', () => {
-    expect(mesclarConfig(pextronUrp6000, { regs_escrita: [796, 797, 0] }).regs_escrita).toEqual([{ reg: 796, min: 0, max: 15 }]);
-    expect(mesclarConfig(pextronUrp6000, { regs_escrita: [{ reg: 796, min: 2, max: 99 }] }).regs_escrita).toEqual([{ reg: 796, min: 2, max: 15 }]);
-    expect(mesclarConfig(pextronUrp6000, { regs_escrita: [797] }).regs_escrita).toEqual([]);
-    expect(listaBrancaEfetiva(null, [1, 2, 3, 4, 5])).toHaveLength(4);
-    const lista = mesclarConfig(pextronUrp6000).regs_escrita;
-    expect(escritaPermitida(lista, 796, 15)).toBe(true);
-    expect(escritaPermitida(lista, 796, 16)).toBe(false);
-    expect(escritaPermitida(lista, 797, 1)).toBe(false);
   });
 });

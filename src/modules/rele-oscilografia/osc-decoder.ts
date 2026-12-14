@@ -92,7 +92,10 @@ export function carimboPlausivel(ms: number): boolean {
   return ms > Date.UTC(2015, 0, 1) && ms < Date.UTC(2100, 0, 1);
 }
 
-const sinal = (u: number, formato: 'deslocamento' | 'complemento2') =>
+export type FormatoAmostra = 'deslocamento' | 'complemento2';
+
+/** Amostra de 12 bits (D0–D11) → número com sinal. */
+export const sinal = (u: number, formato: FormatoAmostra) =>
   formato === 'deslocamento' ? u - 2048 : u >= 2048 ? u - 4096 : u;
 
 /** Média do salto entre amostras vizinhas: onda contínua dá salto pequeno. */
@@ -100,6 +103,24 @@ function aspereza(xs: number[]): number {
   let s = 0;
   for (let i = 1; i < xs.length; i++) s += Math.abs(xs[i] - xs[i - 1]);
   return xs.length > 1 ? s / (xs.length - 1) : 0;
+}
+
+/**
+ * Formato dos 12 bits que o manual não diz: o que deixa a onda contínua (a outra leitura "quebra"
+ * a senoide em ±2048). `brutos` = contagens sem sinal (0…4095), um array por canal.
+ * Usado pelos dois decodificadores (este e o normalizado de oscilografias/drivers).
+ */
+export function detectarFormato(brutos: number[][]): FormatoAmostra {
+  let a = 0, b = 0;
+  for (const xs of brutos) { a += aspereza(xs.map((u) => sinal(u, 'deslocamento'))); b += aspereza(xs.map((u) => sinal(u, 'complemento2'))); }
+  return b < a ? 'complemento2' : 'deslocamento';
+}
+
+/** Relógio do relé confiável: 1º carimbo plausível e os seguintes crescentes, com passo ≤ 1 s. */
+export function relogioConfiavel(carimbos: number[]): boolean {
+  if (!carimbos.length || !carimboPlausivel(carimbos[0])) return false;
+  for (let i = 1; i < carimbos.length; i++) if (carimbos[i] < carimbos[i - 1] || carimbos[i] - carimbos[i - 1] > 1000) return false;
+  return true;
 }
 
 function rms(xs: number[], ini: number, n: number): number {
@@ -135,8 +156,7 @@ export function decodificar(dados: Buffer, cfg: OscCfg = {}, telemetria: Telemet
 
   // Carimbos: crescentes e plausíveis → valem; senão o eixo é sintético (1/(f·apc)).
   const carimbos = Array.from({ length: n }, (_, i) => carimboDe(reg(i, 0), reg(i, 1), reg(i, 2)));
-  let relogioOk = carimboPlausivel(carimbos[0]);
-  for (let i = 1; i < n && relogioOk; i++) if (carimbos[i] < carimbos[i - 1] || carimbos[i] - carimbos[i - 1] > 1000) relogioOk = false;
+  const relogioOk = relogioConfiavel(carimbos);
   const passo = 1000 / (freq * apc);
 
   // Bits de estado: 80 (regs 11-15) + 32 (D12-D15 dos regs 3-10) = 112 por amostra.
@@ -158,17 +178,12 @@ export function decodificar(dados: Buffer, cfg: OscCfg = {}, telemetria: Telemet
 
   // Formato do sinal (12 bit).
   const brutos = canaisCfg.map((c) => Array.from({ length: n }, (_, i) => reg(i, c.reg) & 0x0fff));
-  let formato = cfg.escala?.formato;
-  if (!formato) {
-    let a = 0, b = 0;
-    for (const xs of brutos) { a += aspereza(xs.map((u) => sinal(u, 'deslocamento'))); b += aspereza(xs.map((u) => sinal(u, 'complemento2'))); }
-    formato = b < a ? 'complemento2' : 'deslocamento';
-  }
+  const formato = cfg.escala?.formato ?? detectarFormato(brutos);
 
   const preIni = Math.max(0, gat - apc);   // último ciclo antes do gatilho
   const falIni = Math.min(n - apc, gat + apc); // 1 ciclo depois do gatilho (passa o transitório)
   const canais: CanalDecodificado[] = canaisCfg.map((c, ci) => {
-    const cont = brutos[ci].map((u) => sinal(u, formato!));
+    const cont = brutos[ci].map((u) => sinal(u, formato));
     const rmsPreCont = rms(cont, preIni, apc);
     let fator: number | null = Number(cfg.escala?.fatores?.[c.id]) || null;
     let fonte: CanalDecodificado['escala_fonte'] = fator ? 'catalogo' : 'nenhuma';

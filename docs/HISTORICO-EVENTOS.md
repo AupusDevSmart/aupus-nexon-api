@@ -83,8 +83,9 @@ Campos novos do NEXON-219 só foram **acrescentados**: app antigo ignora e conti
 - Trip do relé (proteção no mesmo instante da abertura, ou alarme de TRIP do SOE): título
   «TRIP · Sobretensão (59)» (mais de uma proteção: a primeira + «+N»; sem proteção traduzida: «TRIP»).
   O motivo com as fases fica na linha do tempo. O rótulo é o mesmo de `rotuloProtecao`.
-- `oscilografia_id`: oscilografia (`oscilografias`) cujo `log_mqtt_id` é o log do trip; senão a do
-  mesmo disjuntor com `disparo_em` a ±2 min do trip/abertura sem comando. Banco sem a tabela → `null`.
+- `oscilografia_id`: oscilografia (`rele_oscilografias`) cujo `log_mqtt_id` é o log do trip; senão a do
+  mesmo disjuntor (ou do relé dele, se a linha ainda não tem DJ) com `disparo_em` (senão `ts_inicio` + 3 h)
+  a ±2 min do trip/abertura sem comando. Banco sem a tabela ou sem o SQL 2026-12-14e → `null`.
 - `chamado.protocolo`: `chamados.protocolo`, senão `falta_energia_eventos.protocolo`.
 - Confirmação do disjuntor = mudou de posição (retorno lido do relé); do pivô = o pivô respondeu
   (mesmo quando respondeu depois do "sem resposta"); do inversor = a TON gravou o valor.

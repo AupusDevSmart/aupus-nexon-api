@@ -1,4 +1,4 @@
-import { BadRequestException, ForbiddenException, Injectable, Logger, NotFoundException, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
+import { BadRequestException, ForbiddenException, Injectable, Logger, NotFoundException, OnModuleDestroy, OnModuleInit, ServiceUnavailableException } from '@nestjs/common';
 import { Interval } from '@nestjs/schedule';
 import { OnEvent } from '@nestjs/event-emitter';
 import { randomBytes } from 'crypto';
@@ -21,7 +21,7 @@ import { gerarComtrade, zipArquivos } from './comtrade';
  * ⚠️ RBAC: toda rota pública passa por assertEntityInScope no DJ/relé.
  */
 
-interface Rele {
+export interface Rele {
   releId: string;
   djId: string | null;
   nome: string;
@@ -32,7 +32,19 @@ interface Rele {
   tonNome: string;
   cfg: OscCfg & Record<string, any>;
 }
-interface ListaItem { idx: number; ok: boolean; carimbo: number }
+export interface ListaItem { idx: number; ok: boolean; carimbo: number }
+/** Resultado de `baixarMaisNova` (rotas /oscilografias e gatilho do trip). */
+export interface MaisNova {
+  rowId: string;
+  /** Status de download (pendente | baixando | completa | erro). */
+  status: string;
+  /** Linha criada por esta lista (gravação que o NexON ainda não tinha). */
+  criada: boolean;
+  /** `ts_inicio` (hora de parede do relé) da gravação. */
+  tsInicio: Date | null;
+  /** O relé já estava baixando outra: devolve a que está em curso, sem listar. */
+  ocupado?: boolean;
+}
 interface Download {
   rowId: string;
   idx: number;
@@ -43,6 +55,7 @@ interface Download {
   job: number | null;
   ultimoMovimento: number;
   rodadas: number;
+  ultimoPct: number;
 }
 interface Fila {
   rele: Rele;
@@ -59,6 +72,9 @@ const PARADO_MS = 120_000;
 const AUTO_MS = Math.max(1, Number(process.env.RELE_OSC_VARREDURA_H) || 6) * 3600_000;
 const POS_EVENTO_MS = 60_000; // o relé termina de gravar os ciclos pós-falta antes de listar
 const MAX_TENTATIVAS = 3;
+/** Varredura de linhas presas em `baixando` (API caiu/reiniciou no meio do download). */
+const VARREDURA_MS = 5 * 60_000;
+const dormir = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 @Injectable()
 export class ReleOscilografiaService implements OnModuleInit, OnModuleDestroy {
@@ -67,6 +83,7 @@ export class ReleOscilografiaService implements OnModuleInit, OnModuleDestroy {
   private readonly porTon = new Map<string, { em: number; rele: Rele | null }>(); // `${ton}|${dev}|${addr}`
   private ultimoAuto = 0;
   private readonly aposEvento = new Map<string, NodeJS.Timeout>(); // releId → busca agendada
+  private ultimaVarredura = 0;
 
   constructor(
     private readonly prisma: PrismaService,
@@ -232,6 +249,7 @@ export class ReleOscilografiaService implements OnModuleInit, OnModuleDestroy {
     this.logger.log(`[osc] ${f.rele.nome}: lista qtd=${d.qtd} hab=${d.hab} trip=${d.trip} part=${d.part} — ${itens.filter((i) => i.ok).length} lidas`);
     // Grava a config de disparo e a quantidade (diagnóstico na tela/doc).
     this.ultimaLista.set(f.rele.releId, { em: new Date().toISOString(), qtd: Number(d.qtd), hab: Number(d.hab), trip: Number(d.trip), part: Number(d.part), itens });
+    const novas: Array<{ id: string; carimbo: number }> = [];
     for (const it of itens) {
       if (!it.ok || it.carimbo === 0 || it.carimbo >= 0xffffffffffff) continue;
       const rows = await this.prisma.$queryRaw<Array<{ id: string; status: string; tentativas: number }>>`
@@ -243,9 +261,12 @@ export class ReleOscilografiaService implements OnModuleInit, OnModuleDestroy {
         RETURNING TRIM(id) AS id, status, tentativas`;
       const r = rows[0];
       if (r && r.status !== 'completa' && r.status !== 'baixando' && r.tentativas < MAX_TENTATIVAS && !f.pendentes.includes(r.id) && f.atual?.rowId !== r.id) {
-        f.pendentes.push(r.id);
+        novas.push({ id: r.id, carimbo: it.carimbo });
       }
     }
+    // Mais nova primeiro (maior carimbo), na frente do que já estava na fila: o trip de agora chega antes.
+    novas.sort((a, b) => b.carimbo - a.carimbo);
+    f.pendentes.unshift(...novas.map((x) => x.id));
     f.esperaLista.splice(0).forEach((res) => res(itens));
     await this.proximo(f);
   }
@@ -261,6 +282,19 @@ export class ReleOscilografiaService implements OnModuleInit, OnModuleDestroy {
     Buffer.from(hex, 'hex').copy(a.buf, off * 2);
     a.coberto.fill(1, off, off + n);
     a.ultimoMovimento = Date.now();
+    // Progresso de 10 em 10 % na linha (lista /oscilografias). Coluna da revisão (SQL 2026-12-14e):
+    // sem ela, ignora.
+    const pct = this.progresso(a);
+    if (pct >= a.ultimoPct + 10) {
+      a.ultimoPct = pct;
+      this.prisma.$executeRaw`UPDATE rele_oscilografias SET progresso = ${Math.min(99, pct)} WHERE id = ${a.rowId}::bpchar AND status = 'baixando'`.catch(() => undefined);
+    }
+  }
+
+  private progresso(a: Download): number {
+    let k = 0;
+    for (let i = 0; i < a.coberto.length; i++) k += a.coberto[i];
+    return Math.round((k / a.regs) * 100);
   }
 
   private async receberFim(f: Fila, d: any) {
@@ -338,10 +372,11 @@ export class ReleOscilografiaService implements OnModuleInit, OnModuleDestroy {
       const regs = r.regs || 12288;
       f.atual = {
         rowId, idx: r.idx, carimbo: Number(r.carimbo), regs, buf: Buffer.alloc(regs * 2), coberto: new Uint8Array(regs),
-        job: null, ultimoMovimento: Date.now(), rodadas: 0,
+        job: null, ultimoMovimento: Date.now(), rodadas: 0, ultimoPct: 0,
       };
       await this.prisma.$executeRaw`
         UPDATE rele_oscilografias SET status = 'baixando', tentativas = tentativas + 1, updated_at = now() WHERE id = ${rowId}::bpchar`;
+      await this.prisma.$executeRaw`UPDATE rele_oscilografias SET progresso = 0 WHERE id = ${rowId}::bpchar`.catch(() => undefined);
       await this.pedirLer(f, f.atual, 0, regs);
       return;
     }
@@ -366,6 +401,7 @@ export class ReleOscilografiaService implements OnModuleInit, OnModuleDestroy {
     for (const f of this.filas.values()) {
       if (f.atual && Date.now() - f.atual.ultimoMovimento > PARADO_MS) await this.falhar(f, 'download parado (2 min sem pedaço novo)');
     }
+    if (Date.now() - this.ultimaVarredura >= VARREDURA_MS) await this.varrerPresas(3);
     await this.auto().catch((e) => this.logger.warn(`[osc] auto: ${(e as Error).message}`));
   }
 
@@ -400,10 +436,10 @@ export class ReleOscilografiaService implements OnModuleInit, OnModuleDestroy {
   }
 
   /** Manda "osc lista" e espera a resposta (até 90 s). */
-  private async listar(f: Fila, user?: ScopedUser, silencioso = false): Promise<ListaItem[] | null> {
+  private async listar(f: Fila, user?: ScopedUser, silencioso = false, esperaMs = ESPERA_LISTA_MS): Promise<ListaItem[] | null> {
     let fimEspera: (v: ListaItem[] | null) => void = () => undefined;
     const espera = new Promise<ListaItem[] | null>((res) => {
-      const t = setTimeout(() => { const i = f.esperaLista.indexOf(fimEspera); if (i >= 0) f.esperaLista.splice(i, 1); res(null); }, ESPERA_LISTA_MS);
+      const t = setTimeout(() => { const i = f.esperaLista.indexOf(fimEspera); if (i >= 0) f.esperaLista.splice(i, 1); res(null); }, esperaMs);
       fimEspera = (v) => { clearTimeout(t); res(v); };
       f.esperaLista.push(fimEspera);
     });
@@ -442,6 +478,110 @@ export class ReleOscilografiaService implements OnModuleInit, OnModuleDestroy {
     await this.prisma.$executeRaw`
       UPDATE rele_oscilografias SET motivo = COALESCE(${motivo}, motivo, 'Registro do relé'), updated_at = now()
       WHERE rele_equipamento_id = ${rele.releId}::bpchar AND carimbo = ${BigInt(carimbo)}`;
+    await this.ligarAoTrip(rele, carimbo).catch((e) => this.logger.warn(`[osc] ${rele.nome}: ligar ao trip: ${(e as Error).message}`));
+  }
+
+  /**
+   * Liga a gravação ao alerta de proteção do relé em logs_mqtt (log_mqtt_id + código ANSI), para o
+   * histórico e o rótulo de /oscilografias. Referência: o instante do trip detectado pela API
+   * (`disparo_em`, de 1 min antes a 2 min depois); sem ele, o carimbo do relé (±15 min).
+   * Colunas da revisão (SQL 2026-12-14e): sem elas, a consulta falha e o chamador ignora.
+   */
+  private async ligarAoTrip(rele: Rele, carimbo: number) {
+    const row = (await this.prisma.$queryRaw<Array<{ id: string; disparo_em: Date | null; log_mqtt_id: string | null }>>`
+      SELECT TRIM(id) AS id, disparo_em, TRIM(log_mqtt_id) AS log_mqtt_id FROM rele_oscilografias
+      WHERE rele_equipamento_id = ${rele.releId}::bpchar AND carimbo = ${BigInt(carimbo)}`)[0];
+    if (!row || row.log_mqtt_id) return;
+    let de: Date, ate: Date, ref: Date;
+    if (row.disparo_em) {
+      ref = new Date(row.disparo_em);
+      de = new Date(ref.getTime() - 60_000); ate = new Date(ref.getTime() + 120_000);
+    } else if (carimboPlausivel(carimbo)) {
+      ref = new Date(carimbo + 3 * 3600_000);
+      de = new Date(ref.getTime() - 15 * 60_000); ate = new Date(ref.getTime() + 15 * 60_000);
+    } else return;
+    const al = (await this.prisma.$queryRaw<Array<{ id: string; mensagem: string }>>`
+      SELECT TRIM(id) AS id, mensagem FROM logs_mqtt
+      WHERE TRIM(equipamento_id) = ${rele.releId} AND tipo = 'alerta' AND dados_snapshot->>'kind' = 'protecao_rele'
+        AND created_at BETWEEN ${de} AND ${ate}
+        AND COALESCE(dados_snapshot->>'codigo', '') NOT LIKE '86%'
+      ORDER BY abs(extract(epoch FROM created_at - ${ref}::timestamp)) LIMIT 1`)[0];
+    if (!al) return;
+    const m = /:\s*(\w+)\s*·\s*(.+?)\s+atuad/i.exec(al.mensagem);
+    const codigo = m && /^\d+$/.test(m[1]) ? m[1].slice(0, 10) : null;
+    await this.prisma.$executeRaw`
+      UPDATE rele_oscilografias SET log_mqtt_id = ${al.id}, protecao_codigo = COALESCE(protecao_codigo, ${codigo}), updated_at = now()
+      WHERE id = ${row.id}::bpchar AND log_mqtt_id IS NULL`;
+  }
+
+  // ------------------------------------------------------------------ /oscilografias (NEXON-219)
+  /**
+   * Lista a memória do relé e devolve a gravação mais nova (maior carimbo), já na frente da fila de
+   * download. Já baixando outra: com `esperarLivreMs` espera a fila esvaziar (gatilho do trip); sem,
+   * devolve a que está em curso (`ocupado`). Escopo e permissão são do chamador.
+   */
+  async baixarMaisNova(
+    rele: Rele,
+    o: { user?: ScopedUser; silencioso?: boolean; esperaListaMs?: number; esperarLivreMs?: number } = {},
+  ): Promise<MaisNova> {
+    const f = this.fila(rele);
+    if (f.atual || f.pendentes.length) {
+      if (!o.esperarLivreMs && f.atual) return { rowId: f.atual.rowId, status: 'baixando', criada: false, tsInicio: null, ocupado: true };
+      const ate = Date.now() + (o.esperarLivreMs ?? 0);
+      while ((f.atual || f.pendentes.length) && Date.now() < ate) await dormir(2000);
+      if (f.atual) throw new ServiceUnavailableException('O relé está ocupado baixando outra oscilografia; tente de novo em instantes.');
+    }
+    const esperaMs = o.esperaListaMs ?? ESPERA_LISTA_MS;
+    const t0 = Date.now();
+    const itens = await this.listar(f, o.user, o.silencioso ?? false, esperaMs);
+    if (!itens) throw new ServiceUnavailableException(`A TON não devolveu a lista de oscilografias do relé (sem resposta em ${Math.round(esperaMs / 1000)} s).`);
+    const validos = itens.filter((i) => i.ok && i.carimbo > 0 && i.carimbo < 0xffffffffffff);
+    if (!validos.length) throw new BadRequestException('O relé não tem oscilografia gravada.');
+    const maisNova = validos.reduce((a, b) => (b.carimbo > a.carimbo ? b : a));
+    const segs = Math.ceil((Date.now() - t0) / 1000) + 5;
+    const row = (await this.prisma.$queryRaw<Array<{ id: string; status: string; ts_inicio: Date | null; criada: boolean }>>`
+      SELECT TRIM(id) AS id, status, ts_inicio, (created_at >= now() - make_interval(secs => ${segs}::int)) AS criada
+      FROM rele_oscilografias WHERE rele_equipamento_id = ${rele.releId}::bpchar AND carimbo = ${BigInt(maisNova.carimbo)}`)[0];
+    if (!row) throw new ServiceUnavailableException('A gravação mais nova do relé não entrou no NexON; tente de novo.');
+    // Pedido de pessoa numa que esgotou as tentativas: zera e baixa de novo.
+    if (row.status === 'erro' && !o.silencioso) {
+      await this.prisma.$executeRaw`UPDATE rele_oscilografias SET status = 'pendente', tentativas = 0, erro = NULL, updated_at = now() WHERE id = ${row.id}::bpchar`;
+      row.status = 'pendente';
+    }
+    if (row.status === 'pendente' && f.atual?.rowId !== row.id) {
+      f.pendentes = [row.id, ...f.pendentes.filter((x) => x !== row.id)];
+      await this.proximo(f);
+    }
+    const status = f.atual?.rowId === row.id ? 'baixando' : row.status;
+    return { rowId: row.id, status, criada: !!row.criada, tsInicio: row.ts_inicio ? new Date(row.ts_inicio) : null };
+  }
+
+  /** Progresso (0–100) do download em memória desta linha; null = não está baixando agora. */
+  progressoAoVivo(rowId: string): number | null {
+    for (const f of this.filas.values()) if (f.atual?.rowId === rowId.trim()) return this.progresso(f.atual);
+    return null;
+  }
+
+  /**
+   * Linhas presas em `baixando` sem download em memória (API caiu/reiniciou no meio) → voltam a
+   * `pendente` (a próxima lista baixa de novo) ou `erro` se já esgotaram as tentativas.
+   */
+  async varrerPresas(minutos: number): Promise<number> {
+    this.ultimaVarredura = Date.now();
+    const ativos = [...this.filas.values()].map((f) => f.atual?.rowId).filter((x): x is string => !!x);
+    try {
+      const n = await this.prisma.$executeRaw`
+        UPDATE rele_oscilografias
+           SET status = CASE WHEN tentativas >= ${MAX_TENTATIVAS} THEN 'erro' ELSE 'pendente' END,
+               erro = 'A leitura parou sem resposta; baixe de novo.', updated_at = now()
+         WHERE status = 'baixando' AND updated_at < now() - make_interval(mins => ${minutos}::int)
+           AND NOT (TRIM(id) = ANY(${ativos}::text[]))`;
+      if (n) this.logger.warn(`[osc] ${n} oscilografia(s) presa(s) em baixando → pendente/erro`);
+      return Number(n) || 0;
+    } catch (e) {
+      this.logger.warn(`[osc] varredura: ${(e as Error).message}`);
+      return 0;
+    }
   }
 
   // ------------------------------------------------------------------ API
@@ -565,15 +705,21 @@ export class ReleOscilografiaService implements OnModuleInit, OnModuleDestroy {
     return { ok: true };
   }
 
-  /** Leitura do relé mais perto do início da gravação (±10 min), para estimar a escala. */
-  private async telemetriaPerto(releId: string, carimbo: number): Promise<Telemetria> {
+  /** Leitura do relé (dados crus, já no primário) mais perto do início da gravação (10 min antes). */
+  async leituraPerto(releId: string, carimbo: number): Promise<Record<string, any>> {
     if (!carimboPlausivel(carimbo)) return {};
     const utc = new Date(carimbo + 3 * 3600_000);
     const rows = await this.prisma.$queryRaw<Array<{ dados: any }>>`
       SELECT dados FROM equipamentos_dados
       WHERE equipamento_id = ${releId}::bpchar AND timestamp_dados BETWEEN ${new Date(utc.getTime() - 10 * 60_000)} AND ${utc}
       ORDER BY timestamp_dados DESC LIMIT 1`.catch(() => []);
-    const d = rows[0]?.dados ?? {};
+    const d = rows[0]?.dados;
+    return d && typeof d === 'object' ? d : {};
+  }
+
+  /** Leitura do relé mais perto do início da gravação (±10 min), para estimar a escala. */
+  private async telemetriaPerto(releId: string, carimbo: number): Promise<Telemetria> {
+    const d = await this.leituraPerto(releId, carimbo);
     const out: Telemetria = {};
     for (const k of ['ia', 'ib', 'ic', 'va', 'vb', 'vc']) if (d[k] != null) out[k] = Number(d[k]);
     return out;

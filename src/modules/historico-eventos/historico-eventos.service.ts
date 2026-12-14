@@ -230,7 +230,7 @@ export class HistoricoEventosService {
     if (!djs.length) return [];
     const ids = djs.map((d) => d.id);
     const unidades = [...new Set(djs.map((d) => d.unidade_id).filter((x): x is string => !!x))];
-    const [cmds, faltas, oscilografias] = await Promise.all([
+    const [cmds, faltas] = await Promise.all([
       this.prisma.$queryRaw<Array<{ id: string; equipamento_id: string; created_at: Date; status: string | null; semantico: string | null; mensagem: string | null; usuario_id: string | null }>>`
         SELECT TRIM(id) AS id, TRIM(equipamento_id) AS equipamento_id, created_at, status, comando_semantico AS semantico, mensagem, TRIM(usuario_id) AS usuario_id
         FROM logs_mqtt
@@ -244,21 +244,23 @@ export class HistoricoEventosService {
             WHERE TRIM(f.unidade_id) = ANY(${unidades}::text[]) AND f.status <> 'CANCELADO'
               AND f.inicio_em < ${ate} AND COALESCE(f.fim_em, now()) >= ${desde}`.catch(() => [])
         : Promise.resolve([]),
-      this.oscilografiasDosDisjuntores(ids, desde, ate),
     ]);
     await atores.carregar(cmds.map((c) => c.usuario_id));
 
     const porDj = await emLotes(djs, 8, async (dj) => {
       const fonte = await this.iot.statusFonteDoDisjuntor(dj.id).catch(() => null);
       const releId = fonte?.rele_equipamento_id?.trim() ?? null;
-      const [transicoes, protecoes, dicionario, tripsSoe] = releId
-        ? await Promise.all([
-            this.transicoesPosicao(releId, fonte!.campo_fechado, fonte!.campo_aberto, desde, ate),
-            this.protecoesDoRele(releId, desde, ate),
-            this.dicionarioDoRele(releId),
-            this.tripsSoe([releId, dj.id], desde, ate),
-          ])
-        : [[] as TransicaoDisjuntor[], [] as ProtecaoRele[], null, await this.tripsSoe([dj.id], desde, ate)];
+      const [[transicoes, protecoes, dicionario, tripsSoe], oscilografias] = await Promise.all([
+        releId
+          ? Promise.all([
+              this.transicoesPosicao(releId, fonte!.campo_fechado, fonte!.campo_aberto, desde, ate),
+              this.protecoesDoRele(releId, desde, ate),
+              this.dicionarioDoRele(releId),
+              this.tripsSoe([releId, dj.id], desde, ate),
+            ])
+          : this.tripsSoe([dj.id], desde, ate).then((t) => [[] as TransicaoDisjuntor[], [] as ProtecaoRele[], null, t] as const),
+        this.oscilografiasDoDisjuntor(dj.id, releId, desde, ate),
+      ]);
       const temPosicao = !!releId && !!(fonte?.campo_fechado || fonte?.campo_aberto);
       const c: CmdDisjuntor[] = cmds.filter((x) => x.equipamento_id === dj.id).map((x) => ({ ...x, usuario: atores.get(x.usuario_id) }));
       const f: FaltaEnergia[] = faltas
@@ -278,7 +280,7 @@ export class HistoricoEventosService {
         temPosicao,
         dicionario,
         tripsSoe,
-        oscilografias: oscilografias.filter((o) => o.equipamento_id === dj.id),
+        oscilografias,
       });
       if (!viewerAupus) for (const e of eventos) e.linha_do_tempo = e.linha_do_tempo.filter((p) => !p.texto.startsWith('Aviso Aupus'));
       return eventos;
@@ -340,19 +342,23 @@ export class HistoricoEventosService {
   }
 
   /**
-   * Oscilografias dos disjuntores na janela (NEXON-219). A tabela vem de SQL manual: banco sem ela
-   * → lista vazia, nunca erro.
+   * Oscilografias do disjuntor na janela (NEXON-219): `rele_oscilografias` marcadas com o DJ, ou do
+   * relé dele ainda sem DJ. Instante = trip detectado pela API, senão o carimbo do relé (hora de
+   * Brasília → UTC). Colunas da revisão vêm de SQL manual (2026-12-14e): sem elas → lista vazia.
    */
-  private async oscilografiasDosDisjuntores(ids: string[], desde: Date, ate: Date): Promise<Array<OscilografiaRef & { equipamento_id: string }>> {
-    if (!ids.length) return [];
+  private async oscilografiasDoDisjuntor(djId: string, releId: string | null, desde: Date, ate: Date): Promise<OscilografiaRef[]> {
     try {
-      const existe = await this.prisma.$queryRaw<Array<{ ok: boolean }>>`SELECT to_regclass('public.oscilografias') IS NOT NULL AS ok`;
+      const existe = await this.prisma.$queryRaw<Array<{ ok: boolean }>>`SELECT to_regclass('public.rele_oscilografias') IS NOT NULL AS ok`;
       if (!existe[0]?.ok) return [];
-      return await this.prisma.$queryRaw<Array<OscilografiaRef & { equipamento_id: string }>>`
-        SELECT TRIM(id) AS id, TRIM(equipamento_id) AS equipamento_id, TRIM(log_mqtt_id) AS log_mqtt_id, disparo_em
-        FROM oscilografias
-        WHERE TRIM(equipamento_id) = ANY(${ids}::text[])
-          AND disparo_em >= ${new Date(desde.getTime() - 5 * 60_000)} AND disparo_em < ${new Date(ate.getTime() + 5 * 60_000)}`;
+      return await this.prisma.$queryRaw<OscilografiaRef[]>`
+        SELECT id, log_mqtt_id, disparo_em FROM (
+          SELECT TRIM(o.id) AS id, TRIM(o.log_mqtt_id) AS log_mqtt_id,
+                 COALESCE(o.disparo_em, o.ts_inicio + interval '3 hours') AS disparo_em
+          FROM rele_oscilografias o
+          WHERE o.equipamento_id = ${djId}::bpchar
+             OR (o.equipamento_id IS NULL AND o.rele_equipamento_id = ${releId}::bpchar)
+        ) x
+        WHERE disparo_em >= ${new Date(desde.getTime() - 5 * 60_000)} AND disparo_em < ${new Date(ate.getTime() + 5 * 60_000)}`;
     } catch (e) {
       this.logger.warn(`[historico] oscilografias indisponíveis: ${(e as Error)?.message}`);
       return [];

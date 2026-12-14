@@ -1,4 +1,5 @@
 import {
+  BadRequestException,
   ConflictException,
   ForbiddenException,
   Injectable,
@@ -6,52 +7,48 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { PermissionScopeService, PrismaService } from '@/core';
-import { novoId26, type ClienteInfo } from '@/core/common/cliente-info';
+import { type ClienteInfo } from '@/core/common/cliente-info';
 import { capacidades, MSG_SOMENTE_LEITURA, papelCanonico } from '@/core/modules/auth/papeis';
 import { normalizarPapel, type ScopedUser } from '@/core/modules/auth/permission-scope.service';
 import { AuditoriaAcessosService, type AcaoAuditoria } from '@/core/modules/usuarios/auditoria-acessos.service';
 import { sujeitoPermissaoPorUnidade } from '../equipamentos-cmd/restricoes-comando';
 import type { DicionarioRele } from '../historico-eventos/traducao';
+import { ReleOscilografiaService } from '../rele-oscilografia/rele-oscilografia.service';
 import { gerarComtrade, nomeBaseComtrade } from './comtrade';
-import type {
-  NovaOscilografia,
-  OrigemOscilografia,
-  OscilografiaNormalizada,
-  StatusOscilografia,
-} from './oscilografia.types';
+import { driverPorCatalogo, mesclarConfig, regsDoBruto } from './drivers';
+import type { OrigemOscilografia, OscilografiaNormalizada, StatusOscilografia } from './oscilografia.types';
 import {
   naoAnalisada,
-  progressoValido,
-  resumoNormalizada,
   rotuloOscilografia,
   statusAoMarcar,
+  statusRevisao,
   TransicaoInvalida,
 } from './oscilografias-regras';
-import { OscilografiasStorageService } from './oscilografias-storage.service';
 import { criarZip } from './zip';
 
 export type UsuarioOscilografia = ScopedUser & { nome?: string | null; email?: string | null };
 
 interface LinhaOscilografia {
   id: string;
+  /** DJ; sem DJ marcado ainda, o relé. */
   equipamento_id: string;
   rele_id: string | null;
   log_mqtt_id: string | null;
   origem: OrigemOscilografia;
+  /** Status da revisão (calculado de status_download + vista_em + analisada_em). */
   status: StatusOscilografia;
+  status_download: string;
   disparo_em: Date;
+  disparo_detectado: Date | null;
   protecao_codigo: string | null;
   protecao_fases: string | null;
-  fabricante_driver: string;
+  catalog_id: string | null;
   indice_rele: number | null;
-  taxa_hz: unknown;
-  freq_nominal: unknown;
-  amostras: number | null;
-  inicio_falta_ms: unknown;
-  abertura_ms: unknown;
-  arquivo_dados: string | null;
-  progresso: number;
+  carimbo: bigint | number;
+  soma: bigint | number | null;
+  progresso: number | null;
   erro: string | null;
+  motivo: string | null;
   comentario: string | null;
   aberta_em: Date | null;
   aberta_por: string | null;
@@ -73,94 +70,44 @@ interface ContextoEquipamento {
 }
 
 const t = (v: string | null | undefined) => (v ? String(v).trim() : null);
-const num = (v: unknown): number | null => (v === null || v === undefined || !Number.isFinite(Number(v)) ? null : Number(v));
+const CACHE_MS = 5 * 60_000;
 
 function dataBR(d: Date | string | null | undefined): string {
   if (!d) return '';
   return new Date(d).toLocaleString('pt-BR', { timeZone: 'America/Sao_Paulo' });
 }
 
-/** A tabela ainda não foi criada (SQL manual não aplicado). */
-function tabelaAusente(e: unknown): boolean {
-  return /relation "oscilografias" does not exist|42P01/.test(String((e as Error)?.message ?? e));
+/** Tabela/colunas da revisão ainda não criadas (SQL manual não aplicado). */
+function semColunas(e: unknown): boolean {
+  return /42P01|42703|does not exist/.test(String((e as Error)?.message ?? e));
+}
+
+/** Relação de TC/TP válida (mesma regra de shared/util/rele-relacoes). */
+function relacao(v: unknown): number | null {
+  const n = Number(v);
+  return v != null && v !== '' && Number.isFinite(n) && n >= 1 && n <= 10000 ? Math.round(n) : null;
 }
 
 /**
- * Oscilografias do relé (NEXON-219): tabela `oscilografias` (SQL manual 2026-12-14b, fora do schema
- * Prisma) + JSON normalizado em OSCILOGRAFIAS_STORAGE_DIR. Contrato em docs/OSCILOGRAFIAS.md.
+ * Oscilografias do relé (NEXON-219), contrato em docs/OSCILOGRAFIAS.md, sobre `rele_oscilografias`
+ * (bruto do relé baixado pela TON, módulo rele-oscilografia). O formato normalizado sai do bruto na
+ * hora (driver do fabricante); o status da revisão sai do status de download + `vista_em` +
+ * `analisada_em`; comentário = `analise`.
  *
- * - Métodos de escrita usados pela aquisição (`oscilografias/aquisicao`): criarBaixando,
- *   atualizarProgresso, concluir, falhar, existeRecente.
- * - Métodos das rotas (escopo do equipamento sempre): listar, obter, dados, atualizar, comtrade,
- *   baixarManual. Toda ação de usuário vai para auditoria_acessos (objeto_tipo 'oscilografia').
+ * Rotas com escopo do equipamento sempre; toda ação de usuário vai para auditoria_acessos
+ * (objeto_tipo 'oscilografia').
  */
 @Injectable()
 export class OscilografiasService {
   private readonly logger = new Logger(OscilografiasService.name);
+  private readonly cache = new Map<string, { em: number; dados: OscilografiaNormalizada }>();
 
   constructor(
     private readonly prisma: PrismaService,
     private readonly scope: PermissionScopeService,
     private readonly auditoria: AuditoriaAcessosService,
-    private readonly storage: OscilografiasStorageService,
+    private readonly rele: ReleOscilografiaService,
   ) {}
-
-  // ---------------------------------------------------------------------------
-  // Aquisição
-  // ---------------------------------------------------------------------------
-
-  async criarBaixando(p: NovaOscilografia): Promise<{ id: string }> {
-    const id = novoId26();
-    const indice = p.indiceRele === null || p.indiceRele === undefined || !Number.isFinite(Number(p.indiceRele)) ? null : Math.trunc(Number(p.indiceRele));
-    await this.prisma.$executeRaw`
-      INSERT INTO oscilografias
-        (id, equipamento_id, rele_id, log_mqtt_id, origem, status, disparo_em, protecao_codigo, protecao_fases,
-         fabricante_driver, indice_rele, progresso, created_at, updated_at)
-      VALUES
-        (${id}, ${t(p.equipamentoId)}, ${t(p.releId)}, ${t(p.logMqttId)}, ${p.origem}, 'baixando', ${p.disparoEm},
-         ${t(p.protecaoCodigo)?.slice(0, 10) ?? null}, ${t(p.protecaoFases)?.slice(0, 10) ?? null},
-         ${String(p.driver ?? '').slice(0, 40)}, ${indice}, 0, now(), now())`;
-    return { id };
-  }
-
-  async atualizarProgresso(id: string, pct: number): Promise<void> {
-    await this.prisma.$executeRaw`
-      UPDATE oscilografias SET progresso = ${progressoValido(pct)}, updated_at = now()
-       WHERE id = ${t(id)}::bpchar AND status = 'baixando'`;
-  }
-
-  /** Grava o JSON normalizado e passa para `nova` (baixada, nunca aberta). */
-  async concluir(id: string, dados: OscilografiaNormalizada): Promise<void> {
-    const oid = t(id);
-    const rows = await this.prisma.$queryRaw<Array<{ equipamento_id: string }>>`
-      SELECT equipamento_id FROM oscilografias WHERE id = ${oid}::bpchar`;
-    if (!rows.length) throw new NotFoundException('Oscilografia não encontrada');
-    const r = resumoNormalizada(dados);
-    const rel = await this.storage.salvar(rows[0].equipamento_id, oid!, dados);
-    await this.prisma.$executeRaw`
-      UPDATE oscilografias
-         SET status = 'nova', progresso = 100, erro = NULL, arquivo_dados = ${rel},
-             taxa_hz = ${r.taxa_hz}, freq_nominal = ${r.freq_nominal}, amostras = ${r.amostras},
-             inicio_falta_ms = ${r.inicio_falta_ms}, abertura_ms = ${r.abertura_ms},
-             baixada_em = now(), updated_at = now()
-       WHERE id = ${oid}::bpchar`;
-  }
-
-  async falhar(id: string, erro: string): Promise<void> {
-    await this.prisma.$executeRaw`
-      UPDATE oscilografias SET status = 'erro', erro = ${String(erro ?? 'Falha ao baixar do relé').slice(0, 2000)}, updated_at = now()
-       WHERE id = ${t(id)}::bpchar`;
-  }
-
-  /** Já existe oscilografia (baixando ou baixada) do equipamento desde `desde`? Falhas não contam. */
-  async existeRecente(equipamentoId: string, desde: Date): Promise<boolean> {
-    const rows = await this.prisma.$queryRaw<Array<{ n: number }>>`
-      SELECT COUNT(*)::int AS n FROM oscilografias
-       WHERE equipamento_id = ${t(equipamentoId)}::bpchar
-         AND status <> 'erro'
-         AND (disparo_em >= ${desde} OR created_at >= ${desde})`;
-    return Number(rows[0]?.n ?? 0) > 0;
-  }
 
   // ---------------------------------------------------------------------------
   // Rotas
@@ -170,41 +117,54 @@ export class OscilografiasService {
     const eq = t(equipamentoId);
     if (!eq) throw new NotFoundException('equipamento nao encontrado');
     await this.scope.assertEntityInScope('equipamento', eq, user);
-    let rows: LinhaOscilografia[];
+    const releId = (await this.rele.resolver(eq).catch(() => null))?.releId ?? null;
+    let rows: Array<{
+      id: string; rele_id: string | null; disparo_em: Date; protecao_codigo: string | null; protecao_fases: string | null;
+      status: string; vista_em: Date | null; analisada_em: Date | null; origem: string; progresso: number | null;
+      erro: string | null; motivo: string | null; analisada_por_nome: string | null;
+    }>;
     let pendentes = 0;
     try {
-      rows = await this.prisma.$queryRaw<LinhaOscilografia[]>`
-        SELECT o.id, o.equipamento_id, o.rele_id, o.disparo_em, o.protecao_codigo, o.protecao_fases, o.status,
-               o.origem, o.progresso, o.erro, o.analisada_em, ua.nome AS analisada_por_nome
-          FROM oscilografias o
+      rows = await this.prisma.$queryRaw`
+        SELECT TRIM(o.id) AS id, TRIM(o.rele_equipamento_id) AS rele_id,
+               COALESCE(o.disparo_em, o.ts_inicio + interval '3 hours', o.created_at) AS disparo_em,
+               o.protecao_codigo, o.protecao_fases, o.status, o.vista_em, o.analisada_em, o.origem, o.progresso,
+               o.erro, o.motivo, ua.nome AS analisada_por_nome
+          FROM rele_oscilografias o
           LEFT JOIN usuarios ua ON ua.id = o.analisada_por
-         WHERE o.equipamento_id = ${eq}::bpchar
-         ORDER BY o.disparo_em DESC, o.created_at DESC
+         WHERE o.equipamento_id = ${eq}::bpchar OR o.rele_equipamento_id = ${eq}::bpchar
+            OR (o.equipamento_id IS NULL AND o.rele_equipamento_id = ${releId}::bpchar)
+         ORDER BY 3 DESC, o.created_at DESC
          LIMIT 200`;
       const c = await this.prisma.$queryRaw<Array<{ n: number }>>`
-        SELECT COUNT(*)::int AS n FROM oscilografias
-         WHERE equipamento_id = ${eq}::bpchar AND status IN ('nova', 'pendente')`;
+        SELECT COUNT(*)::int AS n FROM rele_oscilografias
+         WHERE (equipamento_id = ${eq}::bpchar OR rele_equipamento_id = ${eq}::bpchar
+                OR (equipamento_id IS NULL AND rele_equipamento_id = ${releId}::bpchar))
+           AND status = 'completa' AND analisada_em IS NULL`;
       pendentes = Number(c[0]?.n ?? 0);
     } catch (e) {
-      if (!tabelaAusente(e)) throw e;
-      this.logger.warn('[oscilografias] tabela ausente: aplicar db/manual-migrations/2026-12-14b_oscilografias.sql');
+      if (!semColunas(e)) throw e;
+      this.logger.warn('[oscilografias] colunas ausentes: aplicar db/manual-migrations/2026-12-14e_rele_oscilografias_revisao.sql');
       return { itens: [], nao_analisadas: 0 };
     }
     const dics = await this.dicionarios(rows.map((r) => r.rele_id));
     return {
-      itens: rows.map((r) => ({
-        id: t(r.id),
-        disparo_em: r.disparo_em,
-        rotulo: rotuloOscilografia(r.protecao_codigo, r.origem, dics.get(t(r.rele_id) ?? '') ?? null),
-        protecao_codigo: t(r.protecao_codigo),
-        protecao_fases: t(r.protecao_fases),
-        status: r.status,
-        origem: r.origem,
-        progresso: Number(r.progresso ?? 0),
-        erro: r.erro,
-        analisada_em: r.analisada_em,
-        analisada_por_nome: r.analisada_por_nome ?? null,
-      })),
+      itens: rows.map((r) => {
+        const status = statusRevisao(r);
+        return {
+          id: t(r.id),
+          disparo_em: r.disparo_em,
+          rotulo: rotuloOscilografia(r.protecao_codigo, r.origem, dics.get(t(r.rele_id) ?? '') ?? null, r.motivo),
+          protecao_codigo: t(r.protecao_codigo),
+          protecao_fases: t(r.protecao_fases),
+          status,
+          origem: r.origem,
+          progresso: this.progresso(r.id, status, r.progresso),
+          erro: status === 'erro' ? r.erro : null,
+          analisada_em: r.analisada_em,
+          analisada_por_nome: r.analisada_por_nome ?? null,
+        };
+      }),
       nao_analisadas: pendentes,
     };
   }
@@ -218,21 +178,18 @@ export class OscilografiasService {
   async dados(id: string, user?: UsuarioOscilografia, cliente?: ClienteInfo | null): Promise<OscilografiaNormalizada> {
     const r = await this.linhaNoEscopo(id, user);
     this.assertBaixada(r);
-    const dados = await this.storage.ler(r.arquivo_dados);
-    if (!dados) throw new NotFoundException('Arquivo da oscilografia não encontrado');
+    const dados = await this.normalizar(r);
 
     if (!r.aberta_em) {
       const uid = t(user?.id);
-      const abriu = await this.prisma.$queryRaw<Array<{ status: string }>>`
-        UPDATE oscilografias
-           SET status = CASE WHEN status = 'nova' THEN 'pendente' ELSE status END,
-               aberta_em = now(), aberta_por = ${uid}, updated_at = now()
-         WHERE id = ${r.id}::bpchar AND aberta_em IS NULL
-        RETURNING status`;
+      const abriu = await this.prisma.$queryRaw<Array<{ analisada_em: Date | null }>>`
+        UPDATE rele_oscilografias SET vista_em = now(), aberta_por = ${uid}, updated_at = now()
+         WHERE id = ${r.id}::bpchar AND vista_em IS NULL
+        RETURNING analisada_em`;
       if (abriu.length) {
         await this.auditar('oscilografia_aberta', r, user, cliente, `abriu a análise da oscilografia`, {
           status_antes: r.status,
-          status_depois: abriu[0].status,
+          status_depois: abriu[0].analisada_em ? 'analisada' : 'pendente',
         });
       }
     }
@@ -253,7 +210,7 @@ export class OscilografiasService {
       const novo = dto.comentario === null ? null : String(dto.comentario).trim().slice(0, 2000) || null;
       if (novo !== (r.comentario ?? null)) {
         await this.prisma.$executeRaw`
-          UPDATE oscilografias SET comentario = ${novo}, updated_at = now() WHERE id = ${r.id}::bpchar`;
+          UPDATE rele_oscilografias SET analise = ${novo}, updated_at = now() WHERE id = ${r.id}::bpchar`;
         await this.auditar('oscilografia_comentada', r, user, cliente, novo ? 'comentou a oscilografia' : 'apagou o comentário da oscilografia', {
           comentario: { antes: r.comentario ?? null, depois: novo },
         });
@@ -271,12 +228,13 @@ export class OscilografiasService {
       if (novo !== r.status) {
         const marcar = novo === 'analisada';
         const mudou = await this.prisma.$executeRaw`
-          UPDATE oscilografias
-             SET status = ${novo},
-                 analisada_em = ${marcar ? new Date() : null}, analisada_por = ${marcar ? uid : null},
-                 aberta_em = COALESCE(aberta_em, now()), aberta_por = COALESCE(aberta_por, ${uid}),
+          UPDATE rele_oscilografias
+             SET analisada_em = CASE WHEN ${marcar} THEN now() ELSE NULL END,
+                 analisada_por = ${marcar ? uid : null},
+                 aberta_por = CASE WHEN vista_em IS NULL THEN ${uid} ELSE aberta_por END,
+                 vista_em = COALESCE(vista_em, now()),
                  updated_at = now()
-           WHERE id = ${r.id}::bpchar AND status = ${r.status}`;
+           WHERE id = ${r.id}::bpchar AND status = 'completa' AND (analisada_em IS NOT NULL) = ${r.status === 'analisada'}`;
         if (!mudou) throw new ConflictException('A oscilografia mudou enquanto você editava; recarregue');
         await this.auditar(
           'oscilografia_analisada',
@@ -296,11 +254,10 @@ export class OscilografiasService {
   async comtrade(id: string, user?: UsuarioOscilografia, cliente?: ClienteInfo | null): Promise<{ nome: string; zip: Buffer }> {
     const r = await this.linhaNoEscopo(id, user);
     this.assertBaixada(r);
-    const dados = await this.storage.ler(r.arquivo_dados);
-    if (!dados) throw new NotFoundException('Arquivo da oscilografia não encontrado');
+    const dados = await this.normalizar(r);
     const estacao = r.equipamento_nome ?? 'Disjuntor';
     const base = nomeBaseComtrade(estacao, dados.inicio);
-    const { cfg, dat } = gerarComtrade(dados, { estacao, dispositivo: r.fabricante_driver });
+    const { cfg, dat } = gerarComtrade(dados, { estacao, dispositivo: r.catalog_id ?? 'rele' });
     const zip = criarZip([
       { nome: `${base}.cfg`, conteudo: cfg },
       { nome: `${base}.dat`, conteudo: dat },
@@ -322,8 +279,8 @@ export class OscilografiasService {
     equipamentoId: string,
     user: UsuarioOscilografia | undefined,
     cliente: ClienteInfo | null | undefined,
-    solicitar: (equipamentoId: string) => Promise<{ id: string }>,
-  ): Promise<{ id: string; status: 'baixando' }> {
+    solicitar: (equipamentoId: string) => Promise<{ id: string; status: StatusOscilografia }>,
+  ): Promise<{ id: string; status: StatusOscilografia }> {
     const eq = t(equipamentoId);
     if (!eq) throw new NotFoundException('equipamento nao encontrado');
     await this.scope.assertEntityInScope('equipamento', eq, user);
@@ -333,7 +290,7 @@ export class OscilografiasService {
       throw new ForbiddenException({ message: 'Sem permissão para comandar nesta instalação', code: 'SEM_PERMISSAO_UNIDADE' });
     }
 
-    let r: { id: string };
+    let r: { id: string; status: StatusOscilografia };
     try {
       r = await solicitar(eq);
     } catch (e) {
@@ -351,9 +308,9 @@ export class OscilografiasService {
       objetoId: r.id,
       objetoTipo: 'oscilografia',
       resultado: 'ok',
-      extra: { equipamento_id: ctx.id, oscilografia_id: r.id, origem: 'manual' },
+      extra: { equipamento_id: ctx.id, oscilografia_id: r.id, origem: 'manual', status: r.status },
     });
-    return { id: r.id, status: 'baixando' };
+    return { id: r.id, status: r.status };
   }
 
   // ---------------------------------------------------------------------------
@@ -362,29 +319,118 @@ export class OscilografiasService {
 
   private async linhaNoEscopo(id: string, user?: UsuarioOscilografia): Promise<LinhaOscilografia> {
     const oid = t(id);
-    if (!oid) throw new NotFoundException('Oscilografia não encontrada');
-    const rows = await this.prisma.$queryRaw<LinhaOscilografia[]>`
-      SELECT o.*, e.nome AS equipamento_nome, uo.nome AS aberta_por_nome, ua.nome AS analisada_por_nome
-        FROM oscilografias o
-        LEFT JOIN equipamentos e ON e.id = o.equipamento_id
-        LEFT JOIN usuarios uo ON uo.id = o.aberta_por
-        LEFT JOIN usuarios ua ON ua.id = o.analisada_por
-       WHERE o.id = ${oid}::bpchar`;
+    if (!oid || oid.length > 26) throw new NotFoundException('Oscilografia não encontrada');
+    let rows: LinhaOscilografia[];
+    try {
+      rows = await this.prisma.$queryRaw<LinhaOscilografia[]>`
+        SELECT TRIM(o.id) AS id, TRIM(COALESCE(o.equipamento_id, o.rele_equipamento_id)) AS equipamento_id,
+               TRIM(o.rele_equipamento_id) AS rele_id, TRIM(o.log_mqtt_id) AS log_mqtt_id, o.origem,
+               o.status AS status_download,
+               COALESCE(o.disparo_em, o.ts_inicio + interval '3 hours', o.created_at) AS disparo_em,
+               o.disparo_em AS disparo_detectado, o.protecao_codigo, o.protecao_fases, TRIM(o.catalog_id) AS catalog_id,
+               o.idx AS indice_rele, o.carimbo, o.soma, o.progresso, o.erro, o.motivo, o.analise AS comentario,
+               o.vista_em AS aberta_em, TRIM(o.aberta_por) AS aberta_por, o.analisada_em, TRIM(o.analisada_por) AS analisada_por,
+               o.baixada_em, o.created_at, o.updated_at,
+               e.nome AS equipamento_nome, uo.nome AS aberta_por_nome, ua.nome AS analisada_por_nome
+          FROM rele_oscilografias o
+          LEFT JOIN equipamentos e ON e.id = COALESCE(o.equipamento_id, o.rele_equipamento_id)
+          LEFT JOIN usuarios uo ON uo.id = o.aberta_por
+          LEFT JOIN usuarios ua ON ua.id = o.analisada_por
+         WHERE o.id = ${oid}::bpchar`;
+    } catch (e) {
+      if (!semColunas(e)) throw e;
+      throw new NotFoundException('Oscilografia não encontrada');
+    }
     const r = rows[0];
     if (!r) throw new NotFoundException('Oscilografia não encontrada');
-    r.id = t(r.id)!;
-    r.equipamento_id = t(r.equipamento_id)!;
+    r.equipamento_nome = t(r.equipamento_nome);
+    r.status = statusRevisao({ status: r.status_download, vista_em: r.aberta_em, analisada_em: r.analisada_em });
     await this.scope.assertEntityInScope('equipamento', r.equipamento_id, user);
     return r;
   }
 
   private assertBaixada(r: LinhaOscilografia): void {
-    if (r.status === 'baixando') throw new ConflictException(`A oscilografia ainda está sendo baixada do relé (${Number(r.progresso ?? 0)}%)`);
+    if (r.status === 'baixando') throw new ConflictException(`A oscilografia ainda está sendo baixada do relé (${this.progresso(r.id, r.status, r.progresso)}%)`);
     if (r.status === 'erro') throw new ConflictException(`A oscilografia falhou ao baixar do relé${r.erro ? `: ${r.erro}` : ''}`);
+  }
+
+  /** 0–100: o download em memória manda; baixada = 100. */
+  private progresso(id: string, status: StatusOscilografia, gravado: number | null): number {
+    if (status !== 'baixando' && status !== 'erro') return 100;
+    if (status === 'baixando') return this.rele.progressoAoVivo(id) ?? Number(gravado ?? 0);
+    return Number(gravado ?? 0);
+  }
+
+  /**
+   * Bruto do relé → formato normalizado (driver pelo catalog_id). Parâmetros: catálogo
+   * (`mapeamento.oscilografia`) + RTC/RTP lidos do relé (telemetria perto da gravação) ou do diagrama
+   * (`props.tc_ratio/tp_ratio`). Cache curto em memória (detalhe, dados e COMTRADE da mesma tela).
+   */
+  private async normalizar(r: LinhaOscilografia): Promise<OscilografiaNormalizada> {
+    const chave = `${r.id}|${String(r.soma ?? '')}`;
+    const c = this.cache.get(chave);
+    if (c && Date.now() - c.em < CACHE_MS) return c.dados;
+
+    const driver = driverPorCatalogo(r.catalog_id);
+    if (!driver) throw new BadRequestException(`O modelo do relé (${r.catalog_id ?? 'sem catálogo'}) ainda não tem leitura de oscilografia no NexON.`);
+    const [bruto, cat, comp] = await Promise.all([
+      this.prisma.$queryRaw<Array<{ dados: Buffer | null }>>`SELECT dados FROM rele_oscilografias WHERE id = ${r.id}::bpchar`,
+      this.prisma.$queryRaw<Array<{ osc: any }>>`
+        SELECT mapeamento->'oscilografia' AS osc FROM iot_device_modelos WHERE mapeamento->>'catalog_id' = ${r.catalog_id} LIMIT 1`,
+      r.rele_id
+        ? this.prisma.$queryRaw<Array<{ props: any }>>`
+            SELECT c.props FROM iot_componentes c
+             WHERE c.tipo = 'rele_protecao'
+               AND TRIM(COALESCE(NULLIF(TRIM(c.equipamento_id), ''), c.props->>'equipamento_id')) = ${r.rele_id}
+             LIMIT 1`
+        : Promise.resolve([] as Array<{ props: any }>),
+    ]);
+    const dados = bruto[0]?.dados;
+    if (!dados) throw new ConflictException('A oscilografia ainda não foi baixada por completo.');
+    let leitura: Record<string, any> = r.rele_id ? await this.rele.leituraPerto(r.rele_id, Number(r.carimbo)).catch(() => ({})) : {};
+    if (r.rele_id && !leitura?._rel) {
+      // Relógio do relé errado ou relé sem leitura no minuto: RTC/RTP da última leitura que os trouxe (30 dias).
+      const ult = await this.prisma.$queryRaw<Array<{ rel: any }>>`
+        SELECT dados->'_rel' AS rel FROM equipamentos_dados
+         WHERE equipamento_id = ${r.rele_id}::bpchar AND timestamp_dados >= now() - interval '30 days' AND dados ? '_rel'
+         ORDER BY timestamp_dados DESC LIMIT 1`.catch(() => [] as Array<{ rel: any }>);
+      if (ult[0]?.rel) leitura = { ...leitura, _rel: ult[0].rel };
+    }
+    const props = comp[0]?.props ?? {};
+    // RTC/RTP: o que o relé informou (aplicado na chegada da telemetria) ganha do diagrama.
+    const rtc = relacao(leitura?._rel?.rtc) ?? relacao(leitura?.rtc_fn) ?? relacao(props.tc_ratio);
+    const rtp = relacao(leitura?._rel?.rtp) ?? relacao(leitura?.rtp) ?? relacao(props.tp_ratio);
+    const cfg = mesclarConfig(driver, cat[0]?.osc, { ...(rtc ? { rtc } : {}), ...(rtp ? { rtp } : {}) });
+    const telemetria: Record<string, number> = {};
+    for (const k of ['ia', 'ib', 'ic', 'va', 'vb', 'vc']) if (leitura?.[k] != null && Number.isFinite(Number(leitura[k]))) telemetria[k] = Number(leitura[k]);
+    let out: OscilografiaNormalizada;
+    try {
+      out = driver.decodificar(regsDoBruto(dados), cfg, { disparoEm: r.disparo_detectado ?? r.baixada_em ?? r.created_at, telemetria });
+    } catch (e) {
+      throw new ConflictException(`Não deu para decodificar a oscilografia: ${(e as Error).message}`);
+    }
+    if (this.cache.size > 30) this.cache.clear();
+    this.cache.set(chave, { em: Date.now(), dados: out });
+    return out;
   }
 
   private async detalhe(r: LinhaOscilografia) {
     const dic = r.rele_id ? (await this.dicionarios([r.rele_id])).get(t(r.rele_id)!) ?? null : null;
+    let resumo: { taxa_hz: number; freq_nominal: number; amostras: number; inicio_falta_ms: number | null; abertura_ms: number | null } | null = null;
+    if (r.status_download === 'completa') {
+      try {
+        const d = await this.normalizar(r);
+        resumo = {
+          taxa_hz: d.taxa_hz,
+          freq_nominal: d.freq_nominal,
+          amostras: d.analogicos[0]?.amostras.length ?? 0,
+          inicio_falta_ms: d.inicio_falta_ms,
+          abertura_ms: d.abertura_ms,
+        };
+      } catch (e) {
+        this.logger.warn(`[oscilografias] ${r.id}: resumo indisponível: ${(e as Error).message}`);
+      }
+    }
     return {
       id: r.id,
       equipamento: { id: r.equipamento_id, nome: r.equipamento_nome ?? null },
@@ -393,19 +439,19 @@ export class OscilografiasService {
       origem: r.origem,
       status: r.status,
       nao_analisada: naoAnalisada(r.status),
-      rotulo: rotuloOscilografia(r.protecao_codigo, r.origem, dic),
+      rotulo: rotuloOscilografia(r.protecao_codigo, r.origem, dic, r.motivo),
       disparo_em: r.disparo_em,
       protecao_codigo: t(r.protecao_codigo),
       protecao_fases: t(r.protecao_fases),
-      fabricante_driver: r.fabricante_driver,
+      fabricante_driver: r.catalog_id ?? '',
       indice_rele: r.indice_rele,
-      taxa_hz: num(r.taxa_hz),
-      freq_nominal: num(r.freq_nominal),
-      amostras: r.amostras,
-      inicio_falta_ms: num(r.inicio_falta_ms),
-      abertura_ms: num(r.abertura_ms),
-      progresso: Number(r.progresso ?? 0),
-      erro: r.erro,
+      taxa_hz: resumo?.taxa_hz ?? null,
+      freq_nominal: resumo?.freq_nominal ?? null,
+      amostras: resumo?.amostras ?? null,
+      inicio_falta_ms: resumo?.inicio_falta_ms ?? null,
+      abertura_ms: resumo?.abertura_ms ?? null,
+      progresso: this.progresso(r.id, r.status, r.progresso),
+      erro: r.status === 'erro' ? r.erro : null,
       comentario: r.comentario,
       aberta_em: r.aberta_em,
       aberta_por_nome: r.aberta_por_nome ?? null,
@@ -492,7 +538,7 @@ export class OscilografiasService {
       unidade_id: null,
       planta_id: null,
     };
-    const rotulo = rotuloOscilografia(r.protecao_codigo, r.origem);
+    const rotulo = rotuloOscilografia(r.protecao_codigo, r.origem, null, r.motivo);
     await this.registrar(acao, ctx, user, cliente, {
       mensagem: `${this.quem(user)} ${verbo} «${rotulo}» de ${ctx.nome} (${dataBR(r.disparo_em)})`,
       objetoTipo: 'oscilografia',

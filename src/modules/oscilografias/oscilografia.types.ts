@@ -1,13 +1,14 @@
 /**
- * Oscilografias (NEXON-219) — tipos compartilhados entre a aquisição (drivers), o storage, as rotas e
- * o COMTRADE. Contrato em docs/OSCILOGRAFIAS.md.
+ * Oscilografias (NEXON-219) — tipos compartilhados entre o driver, as rotas e o COMTRADE.
+ * Guardadas em `rele_oscilografias` (bruto do relé); contrato em docs/OSCILOGRAFIAS.md.
  */
 
-export type OrigemOscilografia = 'bandeirola' | 'abertura_sem_comando' | 'manual';
+/** `varredura` = achada pela busca de 15 min (ou pela rota do relé), sem trip detectado pela API. */
+export type OrigemOscilografia = 'bandeirola' | 'abertura_sem_comando' | 'manual' | 'varredura';
 
 export type StatusOscilografia = 'baixando' | 'nova' | 'pendente' | 'analisada' | 'erro';
 
-export const ORIGENS_OSCILOGRAFIA: readonly OrigemOscilografia[] = ['bandeirola', 'abertura_sem_comando', 'manual'];
+export const ORIGENS_OSCILOGRAFIA: readonly OrigemOscilografia[] = ['bandeirola', 'abertura_sem_comando', 'manual', 'varredura'];
 export const STATUS_OSCILOGRAFIA: readonly StatusOscilografia[] = ['baixando', 'nova', 'pendente', 'analisada', 'erro'];
 
 /** Canal analógico: valores primários instantâneos (kV ou A), um por amostra. */
@@ -31,8 +32,7 @@ export interface CanalDigital {
 }
 
 /**
- * Formato normalizado (o JSON gravado em OSCILOGRAFIAS_STORAGE_DIR e devolvido em
- * GET /oscilografias/:id/dados). Amostra `i` fica em `i * 1000 / taxa_hz` ms a partir de `inicio`.
+ * Formato normalizado devolvido em GET /oscilografias/:id/dados (decodificado do bruto na hora). Amostra `i` fica em `i * 1000 / taxa_hz` ms a partir de `inicio`.
  */
 export interface OscilografiaNormalizada {
   taxa_hz: number;
@@ -48,17 +48,4 @@ export interface OscilografiaNormalizada {
   digitais: CanalDigital[];
   /** false enquanto os parâmetros do driver não forem conferidos em bancada (a tela avisa). */
   validado_em_bancada: boolean;
-}
-
-/** Parâmetros de `OscilografiasService.criarBaixando` (usado pela aquisição). */
-export interface NovaOscilografia {
-  equipamentoId: string;
-  releId: string | null;
-  logMqttId: string | null;
-  origem: OrigemOscilografia;
-  disparoEm: Date;
-  protecaoCodigo?: string | null;
-  protecaoFases?: string | null;
-  driver: string;
-  indiceRele?: number | null;
 }

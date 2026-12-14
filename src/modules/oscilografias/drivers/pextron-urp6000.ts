@@ -1,11 +1,9 @@
 /**
- * Pextron URP6000/URP6001 — oscilografia pela Modbus (NEXON-219).
+ * Pextron URP6000/URP6001 — oscilografia normalizada (NEXON-219) a partir dos registradores BRUTOS
+ * que a TON baixa com `osc ler` (rele-oscilografia, AupusNexOn/docs/IOT-RELE-OSCILOGRAFIA.md).
  *
  * Confirmado no manual (URP600X v9.68 r01, docs em AupusNexOn/docs/URP 6000_Manuais/):
- *  - cap. 20, tab. 20.30: 785 (0x0311) R «Quantidade de oscilografia em memória (0…15)»;
- *    796 (0x031C) RR/WR «Oscilografia de leitura 0…15» (RAM: seleciona qual aparece no bloco).
- *  - cap. 20, tab. 20.33: dados em 35.000 (0x88B8) … 47.287 (0xB8B7) = 768 amostras × 16 registradores
- *    (o cap. 21, tab. 21.4, escreve «42.287», mas o hexa 0xB8B7 e a conta 768 × 16 dão 47.287).
+ *  - cap. 20, tab. 20.33: janela em 35.000 … 47.287 = 768 amostras × 16 registradores.
  *    Por amostra: REG 0–2 = time DNP3 (D0…D47); REG 3–6 = IA IB IC ID (sensor de terra) em D0–D11;
  *    REG 7–10 = VA VB VC VAS em D0–D11; D12–D15 dos REG 3–10 = parâmetros 80…111;
  *    REG 11–15 = parâmetros 0…79.
@@ -14,15 +12,18 @@
  *    (tab. 20.38–20.40); ponto 6 = «Estado do disjuntor 52» (1 = fechado). Escala das amostras no
  *    DNP3: × 1/128 × RTC (A) e × 1/128 × RTP (V).
  *
- * HIPÓTESES (a validar em bancada; `validado_em_bancada: false` até lá):
- *  - qual índice é a mais nova (padrão: quantidade − 1);
- *  - os 12 bits da amostra em complemento de 2 e a escala 1/128 valendo também na Modbus;
- *  - bit D0 do REG 11 = parâmetro 0 (LSB primeiro) e D12 do REG 3 = parâmetro 80;
- *  - time DNP3 = ms desde 1970 em UTC.
- * Tudo isso é sobrescrevível em `iot_device_modelos.mapeamento.oscilografia`.
+ * Ordem de decisão (o que não está no manual vem do decodificador do relé, osc-decoder.ts):
+ *  - formato dos 12 bits: `formato_amostra` → `escala.formato` do catálogo → o que deixa a onda contínua;
+ *  - escala por canal: `escala.fatores` do catálogo → 1/128 × RTC/RTP (RTC/RTP conhecidos) →
+ *    estimada pela leitura do relé no mesmo minuto → 1/128 × 1;
+ *  - relógio: carimbos plausíveis e crescentes (hora de parede do relé, Brasília; `relogio_utc: true`
+ *    se o relé estiver em UTC); senão `inicio` = disparo − início da falta;
+ *  - nome dos bits: `bits` do catálogo → tabela do objeto 01 abaixo.
+ * `validado_em_bancada: false` até a 1ª gravação real ser conferida contra o app da Pextron.
  */
+import { carimboDe, detectarFormato, relogioConfiavel } from '../../rele-oscilografia/osc-decoder';
 import { CanalAnalogico, CanalDigital, OscilografiaNormalizada } from '../oscilografia.types';
-import { ConfigOscilografia, DriverOscilografia, MetaDecodificacao, PlanoLeitura, registrarDriver } from './driver';
+import { ConfigOscilografia, DriverOscilografia, FormatoAmostra12, MetaDecodificacao, registrarDriver } from './driver';
 
 type TipoBit = 'trip' | 'partida' | 'estado';
 
@@ -136,32 +137,25 @@ export interface LayoutUrp6000 {
 const LAYOUT_PADRAO: LayoutUrp6000 = { tempo: 0, IA: 3, IB: 4, IC: 5, ID: 6, VA: 7, VB: 8, VC: 9, VAS: 10, bits: 11, bits_nibble: 3 };
 
 export const DEFAULTS_URP6000: ConfigOscilografia = {
-  fn: 3,
-  reg_indice: 785,
-  reg_selecao: 796,
-  indice_mais_nova: 'quantidade_menos_1',
-  espera_selecao_ms: 500,
-  dados_inicio: 35000,
   regs_por_amostra: 16,
   amostras: 768,
   amostras_por_ciclo: 16,
   freq_nominal: 60,
-  por_msg: 256,
-  regs_escrita: [{ reg: 796, min: 0, max: 15 }],
   escala_corrente: 1 / 128,
   escala_tensao: 1 / 128,
   rtc: 1,
   rtc_terra: 1,
   rtp: 1,
-  formato_amostra: 'c2_12',
+  relacoes_conhecidas: false,
+  formato_amostra: 'auto',
   canal_terra: false,
   validado_em_bancada: false,
-  relogio_utc: true,
+  relogio_utc: false,
   bit_52: 6,
   layout: LAYOUT_PADRAO,
 };
 
-function amostra12(v: number, formato: ConfigOscilografia['formato_amostra']): number {
+function amostra12(v: number, formato: Exclude<FormatoAmostra12, 'auto'>): number {
   const raw = v & 0x0fff;
   if (formato === 'sem_sinal_12') return raw;
   if (formato === 'offset_12') return raw - 2048;
@@ -182,46 +176,52 @@ function rms(xs: number[]): number {
   return Math.sqrt(xs.reduce((s, x) => s + x * x, 0) / xs.length);
 }
 
+/** Formato efetivo dos 12 bits (ver cabeçalho). */
+function formatoEfetivo(cfg: ConfigOscilografia, brutos: number[][]): Exclude<FormatoAmostra12, 'auto'> {
+  if (cfg.formato_amostra && cfg.formato_amostra !== 'auto') return cfg.formato_amostra;
+  const f = cfg.escala?.formato ?? detectarFormato(brutos);
+  return f === 'deslocamento' ? 'offset_12' : 'c2_12';
+}
+
 export const pextronUrp6000: DriverOscilografia = {
   id: 'pextron-urp6000',
   defaults: DEFAULTS_URP6000,
 
-  planejar(cfg: ConfigOscilografia): PlanoLeitura {
-    return {
-      regIndice: cfg.reg_indice,
-      regSelecao: cfg.reg_selecao,
-      blocos: [{ start: cfg.dados_inicio, count: cfg.amostras * cfg.regs_por_amostra }],
-    };
-  },
-
-  indiceMaisNova(valor: number, cfg: ConfigOscilografia): number | null {
-    const v = Math.trunc(Number(valor));
-    if (!Number.isFinite(v) || v < 0) return null;
-    if (cfg.indice_mais_nova === 'valor') return v;
-    if (v === 0) return null; // quantidade 0 = nada gravado
-    if (cfg.indice_mais_nova === 'zero') return 0;
-    return v - 1;
-  },
-
   decodificar(regs: Uint16Array, cfg: ConfigOscilografia, meta?: MetaDecodificacao): OscilografiaNormalizada {
     const lay: LayoutUrp6000 = { ...LAYOUT_PADRAO, ...((cfg.layout as Partial<LayoutUrp6000>) ?? {}) };
     const rpa = cfg.regs_por_amostra;
+    const apc = cfg.amostras_por_ciclo;
     const n = Math.min(cfg.amostras, Math.floor(regs.length / rpa));
-    if (n < cfg.amostras_por_ciclo) throw new Error(`oscilografia curta: ${n} amostras`);
-    const taxa = cfg.amostras_por_ciclo * cfg.freq_nominal;
+    if (n < apc) throw new Error(`oscilografia curta: ${n} amostras`);
+    const taxa = apc * cfg.freq_nominal;
     const msPor = 1000 / taxa;
-    const fmt = cfg.formato_amostra;
+
+    const offs = { IA: lay.IA, IB: lay.IB, IC: lay.IC, ID: lay.ID, VA: lay.VA, VB: lay.VB, VC: lay.VC };
+    const brutos = Object.values(offs).map((off) => Array.from({ length: n }, (_, i) => regs[i * rpa + off] & 0x0fff));
+    const fmt = formatoEfetivo(cfg, brutos);
+    const contagens = (off: number) => Array.from({ length: n }, (_, i) => amostra12(regs[i * rpa + off], fmt));
+
+    // Escala por canal: catálogo → 1/128 × RTC/RTP → leitura do relé → 1/128 × 1.
+    const tel = meta?.telemetria ?? {};
+    const fator = (id: string, cont: number[], manual: number): number => {
+      const cat = Number(cfg.escala?.fatores?.[id]);
+      if (Number.isFinite(cat) && cat > 0) return cat;
+      if (cfg.relacoes_conhecidas) return manual;
+      const t = Number(tel[id]);
+      const r = rms(cont.slice(0, apc));
+      if (Number.isFinite(t) && t > 0 && r >= 20) return t / r;
+      return manual;
+    };
+    const canal = (id: string, off: number, manual: number, div = 1) => {
+      const cont = contagens(off);
+      const k = fator(id, cont, manual) / div;
+      return cont.map((x) => arred(x * k));
+    };
     const kI = cfg.escala_corrente * cfg.rtc;
     const kIg = cfg.escala_corrente * cfg.rtc_terra;
-    const kV = (cfg.escala_tensao * cfg.rtp) / 1000; // kV
-
-    const canal = (off: number, k: number) => {
-      const out = new Array<number>(n);
-      for (let i = 0; i < n; i++) out[i] = arred(amostra12(regs[i * rpa + off], fmt) * k);
-      return out;
-    };
-    const va = canal(lay.VA, kV), vb = canal(lay.VB, kV), vc = canal(lay.VC, kV);
-    const ia = canal(lay.IA, kI), ib = canal(lay.IB, kI), ic = canal(lay.IC, kI);
+    const kV = cfg.escala_tensao * cfg.rtp;
+    const va = canal('va', lay.VA, kV, 1000), vb = canal('vb', lay.VB, kV, 1000), vc = canal('vc', lay.VC, kV, 1000);
+    const ia = canal('ia', lay.IA, kI), ib = canal('ib', lay.IB, kI), ic = canal('ic', lay.IC, kI);
     const iN = ia.map((x, i) => arred(x + ib[i] + ic[i]));
     const analogicos: CanalAnalogico[] = [
       { id: 'VA', fase: 'A', unidade: 'kV', amostras: va },
@@ -232,42 +232,50 @@ export const pextronUrp6000: DriverOscilografia = {
       { id: 'IC', fase: 'C', unidade: 'A', amostras: ic },
       { id: 'IN', fase: 'N', unidade: 'A', amostras: iN, calculado: true },
     ];
-    if (cfg.canal_terra) analogicos.push({ id: 'IG', fase: 'N', unidade: 'A', amostras: canal(lay.ID, kIg) });
+    if (cfg.canal_terra) analogicos.push({ id: 'IG', fase: 'N', unidade: 'A', amostras: canal('id', lay.ID, kIg) });
 
-    // Digitais: 52 sempre; trip/partida que acenderam; demais só se mudaram no registro.
+    // Digitais: 52 sempre; trip/partida que acenderam; demais (inclusive pontos fora da tabela) só se
+    // mudaram no registro. Nome do catálogo (`bits`) ganha da tabela.
     const bit52 = Number(cfg.bit_52 ?? 6);
+    const nomesCat = cfg.bits && typeof cfg.bits === 'object' ? cfg.bits : {};
     const digitais: CanalDigital[] = [];
     let inicioFalta: number | null = null;
-    for (const [pStr, def] of Object.entries(PONTOS_URP6000)) {
-      const p = Number(pStr);
+    let primeiraMudanca: number | null = null;
+    for (let p = 0; p < 112; p++) {
+      const def = PONTOS_URP6000[p];
       const am = new Array<number>(n);
-      let algum = false, mudou = false;
+      let algum = false;
+      let mudou = -1;
       for (let i = 0; i < n; i++) {
         am[i] = bitDaAmostra(regs, i * rpa, p, lay);
         if (am[i]) algum = true;
-        if (i > 0 && am[i] !== am[i - 1]) mudou = true;
+        if (mudou < 0 && i > 0 && am[i] !== am[i - 1]) mudou = i;
       }
-      const atuacao = def.tipo === 'trip' || def.tipo === 'partida';
+      const atuacao = def && (def.tipo === 'trip' || def.tipo === 'partida');
       if (atuacao && algum) {
         const primeiro = am.indexOf(1);
         if (inicioFalta === null || primeiro < inicioFalta) inicioFalta = primeiro;
       }
-      if (p === bit52 || (atuacao && algum) || mudou) digitais.push({ id: def.id, nome: def.nome, amostras: am });
+      if (mudou > 0 && p !== bit52 && (primeiraMudanca === null || mudou < primeiraMudanca)) primeiraMudanca = mudou;
+      if (p === bit52 || (atuacao && algum) || mudou > 0) {
+        const nome = String(nomesCat[String(p)] ?? '').trim() || def?.nome || `Parâmetro ${p}`;
+        digitais.push({ id: def?.id ?? `bit${p}`, nome, amostras: am });
+      }
     }
 
-    // Sem bit de partida/trip: primeira amostra com |I| > 2 × RMS pré-falta (1º ciclo).
+    // Sem bit de partida/trip: 1ª amostra (após o 1º ciclo) com |I| > 2 × RMS do 1º ciclo; sem isso,
+    // a 1ª mudança de bit (regra do decodificador do relé).
     if (inicioFalta === null) {
-      const c = cfg.amostras_por_ciclo;
       let melhor: number | null = null;
       for (const fase of [ia, ib, ic]) {
-        const ref = rms(fase.slice(0, c));
+        const ref = rms(fase.slice(0, apc));
         const maxAbs = fase.reduce((m, x) => Math.max(m, Math.abs(x)), 0);
         const lim = ref > 1e-9 ? 2 * ref : 0.1 * maxAbs;
         if (!(lim > 0)) continue;
-        const i = fase.findIndex((x, k) => k >= c && Math.abs(x) > lim);
+        const i = fase.findIndex((x, k) => k >= apc && Math.abs(x) > lim);
         if (i >= 0 && (melhor === null || i < melhor)) melhor = i;
       }
-      inicioFalta = melhor;
+      inicioFalta = melhor ?? primeiraMudanca;
     }
 
     let abertura: number | null = null;
@@ -276,13 +284,13 @@ export const pextronUrp6000: DriverOscilografia = {
       for (let i = 1; i < n; i++) if (d52.amostras[i - 1] === 1 && d52.amostras[i] === 0) { abertura = i; break; }
     }
 
-    // Relógio do relé (time DNP3, 48 bits em ms) na 1ª amostra; fora do plausível, usa o disparo.
-    const t0 = regs[lay.tempo] + regs[lay.tempo + 1] * 0x10000 + regs[lay.tempo + 2] * 0x100000000;
-    const utc = cfg.relogio_utc !== false;
-    const tRele = utc ? t0 : t0 + 3 * 3600_000; // relógio em hora de Brasília (UTC−3)
-    const plausivel = tRele > Date.UTC(2020, 0, 1) && tRele < Date.now() + 86_400_000;
-    const disparo = meta?.disparoEm ? meta.disparoEm.getTime() : Date.now();
-    const inicioMs = plausivel ? tRele : disparo - (inicioFalta ?? 0) * msPor;
+    // Relógio do relé (time DNP3, 48 bits em ms): vale se plausível e crescente; hora de parede de
+    // Brasília (UTC−3) salvo `relogio_utc: true`. Sem relógio: disparo − início da falta.
+    const carimbos = Array.from({ length: n }, (_, i) => carimboDe(regs[i * rpa + lay.tempo], regs[i * rpa + lay.tempo + 1], regs[i * rpa + lay.tempo + 2]));
+    const tRele = carimbos[0] + (cfg.relogio_utc === true ? 0 : 3 * 3600_000);
+    const relogioOk = relogioConfiavel(carimbos) && tRele < Date.now() + 86_400_000;
+    const disparo = meta?.disparoEm ? new Date(meta.disparoEm).getTime() : Date.now();
+    const inicioMs = relogioOk ? tRele : disparo - (inicioFalta ?? 0) * msPor;
 
     return {
       taxa_hz: taxa,

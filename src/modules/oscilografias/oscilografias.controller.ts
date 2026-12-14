@@ -29,10 +29,10 @@ export class OscilografiasController {
   @Post('baixar')
   @HttpCode(HttpStatus.ACCEPTED)
   @Permissions('equipamentos.acionar_ponto')
-  @ApiOperation({ summary: '«Baixar nova do relé»: pede a oscilografia mais nova; devolve { id, status: baixando }' })
+  @ApiOperation({ summary: '«Baixar nova do relé»: lista a memória do relé e baixa a mais nova; devolve { id, status }' })
   baixar(@Body() dto: BaixarOscilografiaDto, @CurrentUser() user?: UsuarioOscilografia, @Cliente() cliente?: ClienteInfo) {
     return this.oscilografias.baixarManual(dto.equipamento_id, user, cliente, (eq) =>
-      this.aquisicao.solicitar(eq, 'manual', user),
+      this.aquisicao.solicitar(eq, 'manual', user ?? null),
     );
   }
 

@@ -1,32 +1,12 @@
-import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import type { OscilografiaNormalizada } from './oscilografia.types';
 import {
   naoAnalisada,
   progressoValido,
-  resumoNormalizada,
   rotuloOscilografia,
   statusAoAbrir,
   statusAoMarcar,
+  statusRevisao,
   TransicaoInvalida,
 } from './oscilografias-regras';
-import { OscilografiasStorageService } from './oscilografias-storage.service';
-
-const dados = (): OscilografiaNormalizada => ({
-  taxa_hz: 960,
-  freq_nominal: 60,
-  inicio: '2026-12-14T13:02:11.120Z',
-  inicio_falta_ms: 100,
-  abertura_ms: 183.3,
-  duracao_ms: 4.2,
-  analogicos: [
-    { id: 'VA', fase: 'A', unidade: 'kV', amostras: [0.1, 0.2, 0.3, 0.4] },
-    { id: 'IA', fase: 'A', unidade: 'A', amostras: [1, 2, 3] },
-  ],
-  digitais: [{ id: '52', nome: 'Disjuntor fechado', amostras: [1, 1, 0, 0] }],
-  validado_em_bancada: false,
-});
 
 describe('oscilografias — rótulo', () => {
   it('proteção do dicionário leva o número ANSI', () => {
@@ -74,47 +54,21 @@ describe('oscilografias — status', () => {
   });
 });
 
-describe('oscilografias — resumo do JSON', () => {
-  it('extrai taxa, amostras (maior canal) e tempos', () => {
-    expect(resumoNormalizada(dados())).toEqual({ taxa_hz: 960, freq_nominal: 60, amostras: 4, inicio_falta_ms: 100, abertura_ms: 183.3 });
+describe('oscilografias — status da revisão sobre o download do relé', () => {
+  it('pendente/baixando do relé = baixando; erro = erro', () => {
+    expect(statusRevisao({ status: 'pendente' })).toBe('baixando');
+    expect(statusRevisao({ status: 'baixando', vista_em: new Date() })).toBe('baixando');
+    expect(statusRevisao({ status: 'erro', analisada_em: new Date() })).toBe('erro');
   });
-  it('recusa JSON sem o mínimo', () => {
-    expect(() => resumoNormalizada({ ...dados(), taxa_hz: 0 })).toThrow(/taxa_hz/);
-    expect(() => resumoNormalizada({ ...dados(), analogicos: [] })).toThrow(/analógicos/);
-    expect(() => resumoNormalizada({ ...dados(), inicio: 'ontem' })).toThrow(/inicio/);
+  it('completa: nova (nunca aberta) → pendente (aberta) → analisada', () => {
+    expect(statusRevisao({ status: 'completa', vista_em: null, analisada_em: null })).toBe('nova');
+    expect(statusRevisao({ status: 'completa', vista_em: new Date(), analisada_em: null })).toBe('pendente');
+    expect(statusRevisao({ status: 'completa', vista_em: new Date(), analisada_em: new Date() })).toBe('analisada');
+    expect(statusRevisao({ status: 'completa', vista_em: null, analisada_em: new Date() })).toBe('analisada');
   });
-});
-
-describe('OscilografiasStorageService', () => {
-  let dir: string;
-  const antes = process.env.OSCILOGRAFIAS_STORAGE_DIR;
-  beforeEach(async () => {
-    dir = await mkdtemp(join(tmpdir(), 'osc-'));
-    process.env.OSCILOGRAFIAS_STORAGE_DIR = dir;
-  });
-  afterEach(async () => {
-    process.env.OSCILOGRAFIAS_STORAGE_DIR = antes;
-    await rm(dir, { recursive: true, force: true });
-  });
-
-  it('salva em <equipamento>/<id>.json sem deixar temporário e lê de volta', async () => {
-    const s = new OscilografiasStorageService();
-    const rel = await s.salvar('01kabcdef0123456789abcdefg', 'osc0001', dados());
-    expect(rel).toBe('01kabcdef0123456789abcdefg/osc0001.json');
-    expect(await readdir(join(dir, '01kabcdef0123456789abcdefg'))).toEqual(['osc0001.json']);
-    expect(JSON.parse(await readFile(join(dir, rel), 'utf8'))).toEqual(dados());
-    expect(await s.ler(rel)).toEqual(dados());
-    expect(await s.ler('nao/existe.json')).toBeNull();
-    await s.remover(rel);
-    expect(await s.ler(rel)).toBeNull();
-  });
-
-  it('não sai da pasta (ids e caminhos maliciosos)', async () => {
-    const s = new OscilografiasStorageService();
-    await expect(s.salvar('../etc', 'x', dados())).rejects.toThrow(/id inválido/);
-    await expect(s.salvar('eq', '../../x', dados())).rejects.toThrow(/id inválido/);
-    expect(() => s.absoluto('../fora.json')).toThrow(/fora do storage/);
-    expect(() => s.absoluto('/etc/passwd')).toThrow(/fora do storage/);
-    expect(await s.ler('../fora.json')).toBeNull();
+  it('rótulo da varredura: motivo do relé sem «TRIP · », senão «Registro do relé»', () => {
+    expect(rotuloOscilografia(null, 'varredura', null, 'TRIP · Sobretensão (59)')).toBe('Sobretensão (59)');
+    expect(rotuloOscilografia(null, 'varredura', null, null)).toBe('Registro do relé');
+    expect(rotuloOscilografia('59', 'varredura', null, 'Registro do relé')).toBe('Sobretensão (59)');
   });
 });
