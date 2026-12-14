@@ -57,6 +57,7 @@ interface LinhaCredencial {
 
 interface LinhaBroker {
   id: string;
+  desde: Date | null;
   usuario: string;
   senha_hash: string;
   topico_base: string;
@@ -75,6 +76,10 @@ export interface TopicoOcupado {
   /** TON (ou credencial de TON): ocupa o tópico como dona, de qualquer planta. */
   ton: boolean;
   planta: string | null;
+  /** Veio de mqtt_credenciais (tópico de ACL de outra TON): nunca é exceção. */
+  credencial?: boolean;
+  /** Desde quando ocupa (cadastro do equipamento ou criação da credencial). */
+  desde?: Date | null;
 }
 
 /**
@@ -83,15 +88,23 @@ export interface TopicoOcupado {
  * bomba da própria TON moram em `<base>/...` ou dividem o tópico) e `<t>/satellite/...` (satélites
  * LoRa que o próprio gateway republica). `TESTE/<t>` é comparado também sem o prefixo.
  */
-export function conflitoDeTopico(t: string, dono: { id: string; planta: string | null }, ocupados: TopicoOcupado[]): string | null {
+export function conflitoDeTopico(
+  t: string,
+  dono: { id: string; planta: string | null; desde?: Date | null },
+  ocupados: TopicoOcupado[],
+): string | null {
   const formas = t.startsWith('TESTE/') ? [t, t.slice(6)] : [t];
   for (const o of ocupados) {
     if (o.equipamentoId === dono.id) continue;
-    const alheio = o.ton || o.planta !== dono.planta;
-    if (!alheio) continue;
+    const mesmaPlanta = o.planta === dono.planta;
+    if (!o.ton && mesmaPlanta) continue;
+    // Quem chegou depois não tira o tópico de quem já estava (a TON cairia em campo): o cadastro
+    // já recusa tópico sobreposto de outra planta, isto só cobre dado antigo e corrida.
+    if (dono.desde && o.desde && o.desde > dono.desde) continue;
+    const satelite = !o.credencial && mesmaPlanta;
     for (const x of formas) {
       if (o.topico === x || x.startsWith(`${o.topico}/`)) return o.topico;
-      if (o.topico.startsWith(`${x}/`) && !o.topico.startsWith(`${x}/satellite/`)) return o.topico;
+      if (o.topico.startsWith(`${x}/`) && !(satelite && o.topico.startsWith(`${x}/satellite/`))) return o.topico;
     }
   }
   return null;
@@ -184,8 +197,9 @@ export class MqttCredenciaisService {
 
     let cred: Awaited<ReturnType<MqttCredenciaisService['garantir']>>;
     try {
-      const { ocupados, plantaDe } = await this.mapaDeTopicos();
-      const outra = conflitoDeTopico(cfg.base, { id, planta: plantaDe.get(id) ?? null }, ocupados);
+      const { ocupados, plantaDe, creds } = await this.mapaDeTopicos();
+      const desde = creds.find((c) => c.id === id)?.desde ?? null;
+      const outra = conflitoDeTopico(cfg.base, { id, planta: plantaDe.get(id) ?? null, desde }, ocupados);
       if (outra) {
         this.logger.warn(`[mqtt-cred] ${id}: tópico "${cfg.base}" sobrepõe "${outra}" de outro equipamento; segue anônimo`);
         return { files, credencial: { status: 'topico_sobreposto', topicoBase: cfg.base } };
@@ -207,15 +221,16 @@ export class MqttCredenciaisService {
    * TONs (tópico atual e o anterior ainda válido). Base da checagem de sobreposição.
    */
   private async mapaDeTopicos(): Promise<{ ocupados: TopicoOcupado[]; plantaDe: Map<string, string | null>; creds: LinhaBroker[] }> {
-    const eqs = await this.prisma.$queryRaw<Array<{ id: string; topico: string; ton: boolean; planta: string | null }>>`
-      SELECT TRIM(e.id) AS id, TRIM(e.topico_mqtt) AS topico, (e.tipo_equipamento ILIKE 'TON%') AS ton, TRIM(pl.id) AS planta
+    const eqs = await this.prisma.$queryRaw<Array<{ id: string; topico: string; ton: boolean; planta: string | null; desde: Date | null }>>`
+      SELECT TRIM(e.id) AS id, TRIM(e.topico_mqtt) AS topico, (e.tipo_equipamento ILIKE 'TON%') AS ton, TRIM(pl.id) AS planta,
+             e.created_at AS desde
       FROM equipamentos e
       LEFT JOIN equipamentos pai ON pai.id = e.equipamento_pai_id
       LEFT JOIN unidades un ON un.id = COALESCE(e.unidade_id, pai.unidade_id)
       LEFT JOIN plantas pl ON pl.id = un.planta_id
       WHERE e.deleted_at IS NULL AND COALESCE(TRIM(e.topico_mqtt), '') <> ''`;
     const creds = await this.prisma.$queryRaw<LinhaBroker[]>`
-      SELECT TRIM(c.equipamento_id) AS id, c.usuario, c.senha_hash, c.topico_base,
+      SELECT TRIM(c.equipamento_id) AS id, c.usuario, c.senha_hash, c.topico_base, c.criado_em AS desde,
              CASE WHEN c.atualizado_em > now() - interval '7 days' THEN c.topico_anterior END AS topico_anterior
       FROM mqtt_credenciais c
       JOIN equipamentos e ON e.id = c.equipamento_id
@@ -223,11 +238,11 @@ export class MqttCredenciaisService {
       ORDER BY c.usuario`;
     const plantaDe = new Map(eqs.map((e) => [e.id, e.planta] as const));
     const ocupados: TopicoOcupado[] = eqs.map((e) => ({
-      equipamentoId: e.id, topico: e.topico.replace(/\/+$/, ''), ton: !!e.ton, planta: e.planta,
+      equipamentoId: e.id, topico: e.topico.replace(/\/+$/, ''), ton: !!e.ton, planta: e.planta, desde: e.desde,
     }));
     for (const c of creds) {
       for (const t of [c.topico_base, c.topico_anterior]) {
-        if (t) ocupados.push({ equipamentoId: c.id, topico: t, ton: true, planta: plantaDe.get(c.id) ?? null });
+        if (t) ocupados.push({ equipamentoId: c.id, topico: t, ton: true, planta: plantaDe.get(c.id) ?? null, credencial: true, desde: c.desde });
       }
     }
     return { ocupados, plantaDe, creds };
@@ -338,9 +353,9 @@ export class MqttCredenciaisService {
       const topicos: string[] = [];
       for (const t of [c.topico_base, c.topico_anterior]) {
         if (!t || !TOPICO_BASE_RE.test(t) || topicos.includes(t)) continue;
-        const outra = conflitoDeTopico(t, { id: c.id, planta: plantaDe.get(c.id) ?? null }, ocupados);
+        const outra = conflitoDeTopico(t, { id: c.id, planta: plantaDe.get(c.id) ?? null, desde: c.desde }, ocupados);
         if (outra) {
-          this.logger.warn(`[mqtt-cred] ${c.usuario}: "${t}" sobrepõe "${outra}"; fora da ACL`);
+          this.logger.error(`[mqtt-cred] ${c.usuario}: "${t}" sobrepõe "${outra}", que já estava lá; fora da ACL`);
           continue;
         }
         topicos.push(t);
