@@ -22,6 +22,28 @@ export interface NovoMembroDto {
   plantaIds?: string[];
   /** Morador: planta com carregador, instalação, apartamento e validade (AAAA-MM-DD). */
   morador?: { plantaId: string; unidadeId?: string | null; apartamento?: string | null; validade?: string | null };
+  /**
+   * E-mail que já tem usuário no NexON: nome/telefone diferentes do cadastro só
+   * entram com este aceite (o cadastro é um só e muda em todos os proprietários).
+   */
+  atualizarDados?: boolean;
+}
+
+/** Resultado da busca por e-mail antes de cadastrar (NEXON-224). */
+export interface UsuarioPorEmail {
+  existe: boolean;
+  id?: string;
+  nome?: string;
+  email?: string;
+  telefone?: string | null;
+  /** Papel em que dá para adicionar; null = papel que esta tela não adiciona. */
+  papel?: PapelNovoMembro | null;
+  /** Já é membro deste proprietário. */
+  jaNaConta?: boolean;
+  /** Quantos outros proprietários o usuário já tem. */
+  outrosProprietarios?: number;
+  podeAdicionar?: boolean;
+  motivo?: string | null;
 }
 
 const PAPEL_DO_MEMBRO: Record<PapelNovoMembro, { papel: Papel; naConta: PapelNaConta }> = {
@@ -235,6 +257,8 @@ export class ContasClienteService {
       }
       usuario = { id: existente.id.trim(), nome: existente.nome };
       reaproveitado = true;
+      await this.atualizarDadosExistente(conta, usuario, nome, dto.telefone ?? null, !!dto.atualizarDados, req);
+      usuario.nome = nome;
     } else {
       const criado: any = await this.usuarios.create(
         { nome, email, telefone: dto.telefone ?? undefined, roleNames: [ROLE_DO_PAPEL[alvo.papel as Exclude<Papel, 'outro'>]] } as any,
@@ -257,6 +281,87 @@ export class ContasClienteService {
     }
     this.scope.invalidarAcesso(usuario.id);
     return { id: usuario.id, existente: reaproveitado, papel: dto.papel };
+  }
+
+  /**
+   * Busca por e-mail antes de cadastrar (NEXON-224): se o usuário já existe em
+   * outro proprietário, a tela oferece adicioná-lo aqui com os dados preenchidos.
+   * Só quem pode cadastrar nesta conta busca, e volta só nome, e-mail e telefone.
+   */
+  async buscarPorEmail(contaId: string, emailBruto: string, req: Requisitante): Promise<UsuarioPorEmail> {
+    const { conta, papelReq } = await this.acesso(contaId, req);
+    if (!this.papeisNovos(papelReq).length) throw new ForbiddenException('Sem permissão para cadastrar usuários');
+    const email = emailBruto?.trim().toLowerCase();
+    if (!email || !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) return { existe: false };
+    const u = await this.prisma.usuarios.findFirst({
+      where: { email: { equals: email, mode: 'insensitive' }, deleted_at: null },
+      select: { id: true, nome: true, email: true, telefone: true },
+    });
+    if (!u) return { existe: false };
+    const id = u.id.trim();
+    const { papel } = await this.usuarios.papelDoUsuario(id);
+    const contas = await this.repo.contasDoMembro(id);
+    const jaNaConta = contas.some((c) => c.conta_id === conta.id);
+    const outrosProprietarios = new Set(contas.filter((c) => c.conta_id !== conta.id).map((c) => c.conta_id)).size;
+    const papelTela: PapelNovoMembro | null = papel === 'operador' ? 'operador' : papel === 'morador' ? 'morador' : null;
+    let motivo: string | null = null;
+    if (jaNaConta) motivo = 'Este usuário já está neste proprietário.';
+    else if (!papelTela) motivo = 'Este e-mail é de um administrador ou proprietário. Para dar acesso aqui, fale com a Aupus.';
+    else if (!this.papeisNovos(papelReq).includes(papelTela)) motivo = mensagemPapel(PAPEL_DO_MEMBRO[papelTela].papel);
+    return {
+      existe: true,
+      id,
+      nome: u.nome,
+      email: u.email,
+      telefone: u.telefone ?? null,
+      papel: papelTela,
+      jaNaConta,
+      outrosProprietarios,
+      podeAdicionar: !motivo,
+      motivo,
+    };
+  }
+
+  /**
+   * Usuário reaproveitado com nome/telefone diferentes: o cadastro é um só, então
+   * só muda com o aceite explícito (a tela avisa que vale para os outros
+   * proprietários) e fica na trilha com antes/depois e os proprietários afetados.
+   */
+  private async atualizarDadosExistente(
+    conta: ContaLinha,
+    usuario: { id: string; nome: string },
+    nome: string,
+    telefone: string | null,
+    aceito: boolean,
+    req: Requisitante,
+  ) {
+    const atual = await this.prisma.usuarios.findFirst({ where: { id: usuario.id }, select: { nome: true, telefone: true } });
+    const antes = { nome: atual?.nome ?? usuario.nome, telefone: atual?.telefone ?? null };
+    const depois = { nome, telefone: telefone ?? antes.telefone };
+    const mudou = antes.nome !== depois.nome || (telefone != null && somenteDigitos(antes.telefone ?? '') !== somenteDigitos(telefone));
+    if (!mudou) return;
+    if (!aceito) {
+      throw new BadRequestException('Os dados mudam este usuário em todos os proprietários dele. Confirme para alterar ou mantenha os dados atuais.');
+    }
+    await this.prisma.usuarios.update({ where: { id: usuario.id }, data: { nome: depois.nome, telefone: depois.telefone, updated_at: new Date() } });
+    const contas = await this.repo.contasDoMembro(usuario.id);
+    await this.auditoria.registrar({
+      autorId: req.id ?? null,
+      autorNome: req.nome ?? null,
+      alvoUsuarioId: usuario.id,
+      alvoNome: depois.nome,
+      acao: 'usuario_alterado',
+      mensagem: `Cadastro de ${depois.nome} alterado ao adicionar no proprietário ${conta.nome ?? conta.id} (vale para todos os proprietários dele)`,
+      detalhes: {
+        antes,
+        depois,
+        origem: 'adicionar_existente',
+        conta_id: conta.id,
+        contas_afetadas: [...new Set([conta.id, ...contas.map((c) => c.conta_id)])],
+      },
+      objetoTipo: 'usuario',
+      objetoId: usuario.id,
+    });
   }
 
   /** Plantas do Administrador da conta (só titular e equipe Aupus). */
