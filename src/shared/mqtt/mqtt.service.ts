@@ -120,6 +120,12 @@ export class MqttService extends EventEmitter implements OnModuleInit, OnModuleD
   public setPivoHooks(h: { status?: (tonId: string, dados: any) => void; evento?: (tonId: string, dados: any) => void }): void {
     this.pivoHooks = h;
   }
+  // Oscilografia de relé (<base>/osc): lista da memória + pedaços do download. Quem consome é o
+  // ReleOscilografiaService (registra no init). Ver docs/IOT-RELE-OSCILOGRAFIA.md.
+  private oscHook?: (tonId: string, dados: any) => Promise<void> | void;
+  public setOscHook(h: (tonId: string, dados: any) => Promise<void> | void): void {
+    this.oscHook = h;
+  }
   // Falta de energia (NEXON-145): <base>/energia {evento:"falta"|"retorno", ts}. Quem consome é o
   // FaltaEnergiaService (registra no init): abre chamado na concessionária pelo WhatsAupus.
   private energiaHook?: (tonId: string, dados: any) => Promise<void> | void;
@@ -508,7 +514,7 @@ export class MqttService extends EventEmitter implements OnModuleInit, OnModuleD
     }
 
     // 6) Bomba de combustível + carregador: <base>/abastecimento, <base>/bomba, <base>/carregador.
-    for (const suf of ['abastecimento', 'bomba', 'evento', 'auth/req', 'carregador', 'pivo', 'pivo/evento', 'energia']) {
+    for (const suf of ['abastecimento', 'bomba', 'evento', 'auth/req', 'carregador', 'pivo', 'pivo/evento', 'energia', 'osc']) {
       const t = `${topic}/${suf}`;
       if (!this.subscriptions.has(t)) {
         this.subscriptions.set(t, []);
@@ -1007,6 +1013,15 @@ export class MqttService extends EventEmitter implements OnModuleInit, OnModuleD
           try { await this.energiaHook?.(equipamentoId.trim(), dados); } catch (e) {
             console.error(`❌ Erro na falta de energia (${topic}):`, e);
           }
+        }
+        return;
+      }
+
+      // Oscilografia do relé (<base>/osc): não é telemetria — vai inteiro para o serviço.
+      if (topic.endsWith('/osc')) {
+        if (retained) return;
+        for (const equipamentoId of equipamentoIds) {
+          try { await this.oscHook?.(equipamentoId.trim(), dados); } catch (e) { console.error(`❌ Erro na oscilografia (${topic}):`, e); }
         }
         return;
       }
@@ -2071,7 +2086,7 @@ export class MqttService extends EventEmitter implements OnModuleInit, OnModuleD
     // + os do posto/carregador (subscribeToEquipamento item 6): sem eles aqui o reconcile
     // desinscrevia /bomba, /evento, /auth/req, /abastecimento e /carregador a cada 5 min
     // (ingestão da bancada parava logo após o 1º reconcile — visto em 22/09/2026).
-    const DERIVADOS = ['/status', '/diagnostics', '/log', '/cmd/ack', '/inputs', '/evt', '/abastecimento', '/bomba', '/evento', '/auth/req', '/carregador', '/pivo', '/pivo/evento', '/energia'];
+    const DERIVADOS = ['/status', '/diagnostics', '/log', '/cmd/ack', '/inputs', '/evt', '/abastecimento', '/bomba', '/evento', '/auth/req', '/carregador', '/pivo', '/pivo/evento', '/energia', '/osc'];
     const currentMap = new Map<string, Set<string>>();
     for (const [topic, equipIds] of this.subscriptions.entries()) {
       if (DERIVADOS.some((suf) => topic.endsWith(suf))) continue;
