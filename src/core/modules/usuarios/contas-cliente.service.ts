@@ -308,6 +308,8 @@ export class ContasClienteService {
     if (jaNaConta) motivo = 'Este usuário já está neste proprietário.';
     else if (!papelTela) motivo = 'Este e-mail é de um administrador ou proprietário. Para dar acesso aqui, fale com a Aupus.';
     else if (!this.papeisNovos(papelReq).includes(papelTela)) motivo = mensagemPapel(PAPEL_DO_MEMBRO[papelTela].papel);
+    // Fora do que dá para adicionar: só o motivo, sem dados de quem é de outro proprietário.
+    if (motivo) return { existe: true, podeAdicionar: false, motivo, jaNaConta };
     return {
       existe: true,
       id,

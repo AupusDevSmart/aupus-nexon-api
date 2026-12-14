@@ -45,6 +45,8 @@ describe('adicionar usuário existente (NEXON-224)', () => {
     const r = await svc.buscarPorEmail('C2', 'joao@x.com', req);
     expect(r.podeAdicionar).toBe(false);
     expect(r.motivo).toMatch(/Aupus/);
+    expect(r.nome).toBeUndefined();
+    expect(r.telefone).toBeUndefined();
   });
 
   it('quem não pode cadastrar não busca', async () => {
