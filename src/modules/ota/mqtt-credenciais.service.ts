@@ -78,7 +78,10 @@ export interface TopicoOcupado {
   planta: string | null;
   /** Veio de mqtt_credenciais (tópico de ACL de outra TON): nunca é exceção. */
   credencial?: boolean;
-  /** Desde quando ocupa (cadastro do equipamento ou criação da credencial). */
+  /**
+   * Desde quando ocupa: última alteração do equipamento ou da credencial (troca de tópico conta).
+   * Na dúvida, quem mudou por último perde: mantém no ar a TON que já estava.
+   */
   desde?: Date | null;
 }
 
@@ -223,14 +226,14 @@ export class MqttCredenciaisService {
   private async mapaDeTopicos(): Promise<{ ocupados: TopicoOcupado[]; plantaDe: Map<string, string | null>; creds: LinhaBroker[] }> {
     const eqs = await this.prisma.$queryRaw<Array<{ id: string; topico: string; ton: boolean; planta: string | null; desde: Date | null }>>`
       SELECT TRIM(e.id) AS id, TRIM(e.topico_mqtt) AS topico, (e.tipo_equipamento ILIKE 'TON%') AS ton, TRIM(pl.id) AS planta,
-             e.created_at AS desde
+             e.updated_at AS desde
       FROM equipamentos e
       LEFT JOIN equipamentos pai ON pai.id = e.equipamento_pai_id
       LEFT JOIN unidades un ON un.id = COALESCE(e.unidade_id, pai.unidade_id)
       LEFT JOIN plantas pl ON pl.id = un.planta_id
       WHERE e.deleted_at IS NULL AND COALESCE(TRIM(e.topico_mqtt), '') <> ''`;
     const creds = await this.prisma.$queryRaw<LinhaBroker[]>`
-      SELECT TRIM(c.equipamento_id) AS id, c.usuario, c.senha_hash, c.topico_base, c.criado_em AS desde,
+      SELECT TRIM(c.equipamento_id) AS id, c.usuario, c.senha_hash, c.topico_base, c.atualizado_em AS desde,
              CASE WHEN c.atualizado_em > now() - interval '7 days' THEN c.topico_anterior END AS topico_anterior
       FROM mqtt_credenciais c
       JOIN equipamentos e ON e.id = c.equipamento_id

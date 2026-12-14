@@ -2109,8 +2109,10 @@ export class EquipamentosService {
     topico: string,
     alvo: { id?: string; unidadeId?: string | null; paiId?: string | null },
   ): Promise<void> {
-    const t = topico.trim();
+    const t = topico.trim().replace(/\/+$/, '');
     if (!t) return;
+    // Modo Simular da TON publica em TESTE/<tópico>: compara com e sem o prefixo.
+    const tSem = t.replace(/^TESTE\//i, '');
     const plantaDe = async (unidadeId?: string | null, paiId?: string | null, eqId?: string) => {
       const r = await this.prisma.$queryRaw<Array<{ planta_id: string | null }>>`
         SELECT TRIM(un.planta_id) AS planta_id
@@ -2128,10 +2130,24 @@ export class EquipamentosService {
       LEFT JOIN unidades un ON un.id = COALESCE(o.unidade_id, pai.unidade_id)
       WHERE o.deleted_at IS NULL
         AND (${alvo.id ?? null}::text IS NULL OR o.id <> ${alvo.id ?? null}::bpchar)
-        AND (lower(trim(o.topico_mqtt)) = lower(${t})
-             OR starts_with(lower(trim(o.topico_mqtt)), lower(${t}) || '/')
-             OR starts_with(lower(${t}), lower(trim(o.topico_mqtt)) || '/'))`;
-    if (outros.some((o) => (o.planta_id ?? null) !== plantaAlvo)) {
+        AND (lower(trim(o.topico_mqtt)) = lower(${tSem})
+             OR starts_with(lower(trim(o.topico_mqtt)), lower(${tSem}) || '/')
+             OR starts_with(lower(${tSem}), lower(trim(o.topico_mqtt)) || '/'))`;
+    // Tópicos de ACL das TONs (usuário MQTT próprio, NEXON-208), inclusive o anterior ainda válido.
+    const acl = await this.prisma.$queryRaw<Array<{ planta_id: string | null }>>`
+      SELECT TRIM(un.planta_id) AS planta_id
+      FROM mqtt_credenciais c
+      JOIN equipamentos e ON e.id = c.equipamento_id
+      LEFT JOIN equipamentos pai ON pai.id = e.equipamento_pai_id
+      LEFT JOIN unidades un ON un.id = COALESCE(e.unidade_id, pai.unidade_id)
+      CROSS JOIN LATERAL (VALUES (regexp_replace(c.topico_base, '^TESTE/', '', 'i')),
+                                 (regexp_replace(c.topico_anterior, '^TESTE/', '', 'i'))) v(tp)
+      WHERE c.revogado_em IS NULL AND v.tp IS NOT NULL
+        AND (${alvo.id ?? null}::text IS NULL OR c.equipamento_id <> ${alvo.id ?? null}::bpchar)
+        AND (lower(v.tp) = lower(${tSem})
+             OR starts_with(lower(v.tp), lower(${tSem}) || '/')
+             OR starts_with(lower(${tSem}), lower(v.tp) || '/'))`.catch(() => []);
+    if ([...outros, ...acl].some((o) => (o.planta_id ?? null) !== plantaAlvo)) {
       throw new ConflictException('Este tópico MQTT já é de um equipamento de outra planta (ou fica dentro ou por cima do tópico dele).');
     }
   }
