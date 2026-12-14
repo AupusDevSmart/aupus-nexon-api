@@ -6,7 +6,7 @@ import { PrismaService, PermissionScopeService, ScopedUser } from '@/core';
 import { isGlobal, papelCanonico } from '@/core/modules/auth/papeis';
 import { MqttService } from '../../shared/mqtt/mqtt.service';
 import { EquipamentosCmdService } from '../equipamentos-cmd/equipamentos-cmd.service';
-import { carimboDe, carimboPlausivel, decodificar, palavras, type OscCfg, type Telemetria } from './osc-decoder';
+import { carimboDe, carimboPlausivel, decodificar, msDoCarimbo, palavras, type OscCfg, type Telemetria } from './osc-decoder';
 import { gerarComtrade, zipArquivos } from './comtrade';
 
 /**
@@ -237,7 +237,7 @@ export class ReleOscilografiaService implements OnModuleInit, OnModuleDestroy {
       const rows = await this.prisma.$queryRaw<Array<{ id: string; status: string; tentativas: number }>>`
         INSERT INTO rele_oscilografias (id, rele_equipamento_id, ton_equipamento_id, device, addr, catalog_id, carimbo, ts_inicio, idx, regs, status)
         VALUES (${randomBytes(13).toString('hex')}, ${f.rele.releId}, ${f.rele.tonId}, ${f.rele.dev}, ${f.rele.addr}, ${f.rele.catalogId},
-                ${BigInt(it.carimbo)}, ${carimboPlausivel(it.carimbo) ? new Date(it.carimbo) : null}::timestamp, ${it.idx},
+                ${BigInt(it.carimbo)}, ${this.horaDe(f.rele, it.carimbo)}::timestamp, ${it.idx},
                 ${Number(f.rele.cfg.regs) || 12288}, 'pendente')
         ON CONFLICT (rele_equipamento_id, carimbo) DO UPDATE SET idx = EXCLUDED.idx, updated_at = now()
         RETURNING TRIM(id) AS id, status, tentativas`;
@@ -295,7 +295,7 @@ export class ReleOscilografiaService implements OnModuleInit, OnModuleDestroy {
       await this.prisma.$executeRaw`
         INSERT INTO rele_oscilografias (id, rele_equipamento_id, ton_equipamento_id, device, addr, catalog_id, carimbo, ts_inicio, idx, regs, status, dados, soma, baixada_em)
         VALUES (${randomBytes(13).toString('hex')}, ${f.rele.releId}, ${f.rele.tonId}, ${f.rele.dev}, ${f.rele.addr}, ${f.rele.catalogId},
-                ${BigInt(carimbo)}, ${carimboPlausivel(carimbo) ? new Date(carimbo) : null}::timestamp, ${a.idx}, ${a.regs}, 'completa', ${a.buf}, ${BigInt(somaTotal)}, now())
+                ${BigInt(carimbo)}, ${this.horaDe(f.rele, carimbo)}::timestamp, ${a.idx}, ${a.regs}, 'completa', ${a.buf}, ${BigInt(somaTotal)}, now())
         ON CONFLICT (rele_equipamento_id, carimbo) DO UPDATE SET dados = EXCLUDED.dados, soma = EXCLUDED.soma, status = 'completa', baixada_em = now(), updated_at = now()`;
       await this.prisma.$executeRaw`UPDATE rele_oscilografias SET status = 'pendente', updated_at = now() WHERE id = ${a.rowId}::bpchar AND status = 'baixando'`;
       await this.marcarMotivo(f.rele, carimbo);
@@ -414,7 +414,14 @@ export class ReleOscilografiaService implements OnModuleInit, OnModuleDestroy {
     return espera;
   }
 
-  private async marcarMotivo(rele: Rele, carimbo: number) {
+  /** Hora do relé (sem fuso) de um carimbo bruto, ou null se o relógio do relé não é plausível. */
+  private horaDe(rele: Rele, carimbo: number): Date | null {
+    const ms = msDoCarimbo(carimbo, !!rele.cfg?.bytes_invertidos);
+    return carimboPlausivel(ms) ? new Date(ms) : null;
+  }
+
+  private async marcarMotivo(rele: Rele, carimboBruto: number) {
+    const carimbo = msDoCarimbo(carimboBruto, !!rele.cfg?.bytes_invertidos);
     if (!carimboPlausivel(carimbo)) return;
     // Hora do relé é de parede (local); o alerta é UTC. Casa o alerta de proteção mais próximo (±15 min).
     const utc = new Date(carimbo + 3 * 3600_000);
@@ -503,7 +510,7 @@ export class ReleOscilografiaService implements OnModuleInit, OnModuleDestroy {
     if (r.status !== 'completa' || !r.dados) throw new BadRequestException('Oscilografia ainda não foi baixada por completo.');
     const rele = await this.resolver(r.rele);
     const cfg = rele?.cfg ?? {};
-    const tel = await this.telemetriaPerto(r.rele, Number(r.carimbo));
+    const tel = await this.telemetriaPerto(r.rele, msDoCarimbo(Number(r.carimbo), !!(cfg as OscCfg).bytes_invertidos));
     return { o: decodificar(Buffer.from(r.dados), cfg, tel), rele };
   }
 

@@ -102,3 +102,14 @@ describe('oscilografia URP6000 — decodificação', () => {
     expect(z.readUInt32LE(z.length - 22)).toBe(0x06054b50);
   });
 });
+
+describe('bytes invertidos (URP6000)', () => {
+  it('desinverte a hora e as amostras', () => {
+    const { msDoCarimbo, troca16 } = require('./osc-decoder');
+    // palavras como chegam da TON na gravação real de 14/12 (amostra 0)
+    const bruto = 0x7c82 + 0x046b * 0x10000 + 0xa201 * 0x100000000;
+    expect(new Date(msDoCarimbo(bruto, true)).toISOString()).toBe('2026-12-12T16:09:47.388Z');
+    expect(msDoCarimbo(bruto, false)).toBe(bruto);
+    expect(troca16(0xd801)).toBe(0x01d8);
+  });
+});

@@ -21,6 +21,8 @@ export interface OscCfg {
   canais?: CanalCfg[];
   escala?: { formato?: 'deslocamento' | 'complemento2'; fatores?: Record<string, number> };
   bits?: Record<string, string>;
+  /** Relé guarda cada registrador da memória de oscilografia com os bytes trocados (URP6000). */
+  bytes_invertidos?: boolean;
 }
 
 export const CANAIS_PADRAO: CanalCfg[] = [
@@ -74,6 +76,18 @@ export function carimboDe(w0: number, w1: number, w2: number): number {
 }
 
 /** Carimbo plausível (relógio do relé entre 2015 e 2100). */
+export const troca16 = (x: number) => ((x & 0xff) << 8) | ((x >> 8) & 0xff);
+
+/**
+ * Hora (ms) de um carimbo BRUTO (identidade da gravação, como veio dos 3 registradores). Com
+ * `bytes_invertidos`, desinverte cada palavra antes de montar o DNP3 de 48 bits.
+ */
+export function msDoCarimbo(carimbo: number, invertido?: boolean): number {
+  if (!invertido) return carimbo;
+  const w0 = carimbo % 0x10000, w1 = Math.floor(carimbo / 0x10000) % 0x10000, w2 = Math.floor(carimbo / 0x100000000) % 0x10000;
+  return carimboDe(troca16(w0), troca16(w1), troca16(w2));
+}
+
 export function carimboPlausivel(ms: number): boolean {
   return ms > Date.UTC(2015, 0, 1) && ms < Date.UTC(2100, 0, 1);
 }
@@ -114,7 +128,7 @@ export function decodificar(dados: Buffer, cfg: OscCfg = {}, telemetria: Telemet
   const apc = cfg.amostras_por_ciclo ?? 16;
   const freq = cfg.freq_hz ?? 60;
   const canaisCfg = cfg.canais?.length ? cfg.canais : CANAIS_PADRAO;
-  const w = palavras(dados);
+  const w = cfg.bytes_invertidos ? palavras(dados).map(troca16) : palavras(dados);
   const n = Math.floor(w.length / rpa);
   if (n < apc * 2) throw new Error(`oscilografia curta demais (${n} amostras)`);
   const reg = (i: number, r: number) => w[i * rpa + r];
