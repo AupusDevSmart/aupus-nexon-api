@@ -1,5 +1,5 @@
 import {
-  bloqueioVigente,
+  pontaVigente,
   dentroDaJanela,
   ehComandoDePartida,
   janelaValida,
@@ -64,7 +64,7 @@ export function avaliarRestricoes(ctx: ContextoComando): Bloqueio | null {
     if (ctx.remoto === 0) return { code: 'COMANDO_BLOQUEADO_REMOTO', message: 'Pivô travado no LOCAL (chave Local/Remoto do painel): o NexON não liga. Ligue pelo painel ou mude a chave.' };
     if (ctx.remoto === null) return { code: 'COMANDO_BLOQUEADO_REMOTO', message: 'Sem leitura da chave Local/Remoto do pivô: não dá para confirmar que está em REMOTO (TON).' };
   }
-  if (ehComandoDePartida(ctx.nomePonto) && bloqueioVigente(ctx.bloqueioPonta, ctx.agora)) {
+  if (ehComandoDePartida(ctx.nomePonto) && pontaVigente(ctx.bloqueioPonta, ctx.agora)) {
     return {
       code: 'COMANDO_BLOQUEADO_PONTA',
       message: `Bloqueado no horário de ponta (${ctx.bloqueioPonta!.inicio}–${ctx.bloqueioPonta!.fim})`,

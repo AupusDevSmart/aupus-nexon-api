@@ -1,4 +1,4 @@
-import { dentroDaJanela, JanelaComAtivo, MomentoLocal, parseHHMM } from '../../shared/util/janela-horario';
+import { dentroDaJanela, JanelaComAtivo, MomentoLocal, parseHHMM, pontaVigente } from '../../shared/util/janela-horario';
 
 /**
  * Automação do pivô — lógica PURA, testada em pivo-automacao.util.spec.ts.
@@ -204,8 +204,9 @@ export function irrigacaoDaProgramacao(p: ProgramacaoExec): Irrigacao {
   return { modo: 'programacao', config, parada, inicio: null, programacao: { id: p.id, nome: p.nome } };
 }
 
+/** Bloqueio de ponta vale agora? Só em dia útil, fora de feriado (NEXON-215, `pontaVigente`). */
 export function dentroDaPonta(j: JanelaComAtivo | null | undefined, agora: MomentoLocal): boolean {
-  return !!j && j.ativo === true && dentroDaJanela(j, agora);
+  return pontaVigente(j, agora);
 }
 
 /** Data que vale para um conjunto de leituras: a mais antiga. Vazio ou alguma sem data = null (não dá para garantir frescor). */

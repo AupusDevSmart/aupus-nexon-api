@@ -8,6 +8,8 @@
  * / da UC, não do servidor (que roda em UTC).
  */
 
+import { diaAnterior, diaComPonta, diaSemanaDe } from './feriados-ponta';
+
 export interface JanelaHorario {
   /** 'HH:MM' */
   inicio: string;
@@ -26,6 +28,8 @@ export interface MomentoLocal {
   minutos: number;
   /** 1 = segunda … 7 = domingo. */
   diaSemana: number;
+  /** 'YYYY-MM-DD' local (feriados da ponta). Ausente = só o dia da semana conta. */
+  data?: string;
 }
 
 export const FUSO_OPERACAO = 'America/Sao_Paulo';
@@ -41,12 +45,19 @@ export function momentoEmSaoPaulo(d: Date = new Date()): MomentoLocal {
     hour: '2-digit',
     minute: '2-digit',
     weekday: 'short',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
     hourCycle: 'h23',
   }).formatToParts(d);
   const get = (t: string) => partes.find((p) => p.type === t)?.value ?? '';
   const hora = Number(get('hour')) % 24;
   const minuto = Number(get('minute'));
-  return { minutos: hora * 60 + minuto, diaSemana: DIA_ISO[get('weekday')] ?? 1 };
+  return {
+    minutos: hora * 60 + minuto,
+    diaSemana: DIA_ISO[get('weekday')] ?? 1,
+    data: `${get('year')}-${get('month')}-${get('day')}`,
+  };
 }
 
 /** 'HH:MM' → minutos. Inválido → null. */
@@ -102,6 +113,25 @@ export function bloqueioVigente(cfg: Partial<JanelaComAtivo> | null | undefined,
   if (!cfg || cfg.ativo !== true) return false;
   if (!janelaValida(cfg)) return false;
   return dentroDaJanela(cfg, agora);
+}
+
+/**
+ * Bloqueio de PONTA vale agora? (NEXON-215) Só em dia útil: segunda a sexta, fora dos
+ * feriados da ANEEL (+ extras do banco) — mesmo que a config antiga marque sábado/domingo.
+ * Janela que atravessa a meia-noite pertence ao dia em que começou: a madrugada de
+ * sábado segue a sexta, a de segunda segue o domingo (livre).
+ */
+export function pontaVigente(cfg: Partial<JanelaComAtivo> | null | undefined, agora: MomentoLocal): boolean {
+  if (!cfg || cfg.ativo !== true || !janelaValida(cfg)) return false;
+  const ini = parseHHMM(cfg.inicio)!;
+  const fim = parseHHMM(cfg.fim)!;
+  const diaUtil = (cfg.dias ?? []).filter((d) => d >= 1 && d <= 5);
+  if (!agora.data) return dentroDaJanela({ ...cfg, dias: diaUtil }, agora);
+  // Dia "dono" da janela: ontem quando estamos na parte depois da meia-noite.
+  const madrugada = ini > fim && agora.minutos < fim;
+  const dono = madrugada ? diaAnterior(agora.data) : agora.data;
+  if (!diaComPonta(dono) || !diaUtil.includes(diaSemanaDe(dono))) return false;
+  return dentroDaJanela({ ...cfg, dias: [1, 2, 3, 4, 5, 6, 7] }, agora);
 }
 
 /** Minúsculas, sem acento — para casar nomes de ponto/equipamento. */

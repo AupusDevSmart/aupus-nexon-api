@@ -1,3 +1,4 @@
+import { PivoFeriadosService } from './pivo-feriados.service';
 import { Module } from '@nestjs/common';
 import { PrismaModule } from '@/core';
 import { PivosController } from './pivos.controller';
@@ -13,6 +14,6 @@ import { EquipamentosCmdModule } from '../equipamentos-cmd/equipamentos-cmd.modu
 @Module({
   imports: [PrismaModule, EquipamentosCmdModule, MqttModule],
   controllers: [PivosController],
-  providers: [PivosService, PivoSequenciaService, PivoAutomacaoService, PivoTonService, PivoCalibracaoService, PivoAnguloAlarmeService],
+  providers: [PivosService, PivoSequenciaService, PivoAutomacaoService, PivoTonService, PivoCalibracaoService, PivoAnguloAlarmeService, PivoFeriadosService],
 })
 export class PivosModule {}

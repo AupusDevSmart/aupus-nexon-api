@@ -5,6 +5,7 @@ import { PivosService } from './pivos.service';
 import { AcaoPivo, PivoSequenciaService } from './pivo-sequencia.service';
 import { CalibracaoAnguloDto, PivoConfigDto, ProgramacaoPivoDto } from './dto/pivos.dto';
 import { PivoCalibracaoService } from './pivo-calibracao.service';
+import { PivoFeriadosService } from './pivo-feriados.service';
 
 /**
  * Pivô (apps NexON v2). Leitura: escopo do equipamento/unidade (operador: só o
@@ -24,7 +25,29 @@ export class PivosController {
     private readonly service: PivosService,
     private readonly sequencia: PivoSequenciaService,
     private readonly calibracao: PivoCalibracaoService,
+    private readonly feriados: PivoFeriadosService,
   ) {}
+
+  // ------------------------------------------------ feriados sem ponta (NEXON-215)
+  @Get(':id/feriados-ponta')
+  @ApiOperation({ summary: 'Feriados sem horário de ponta do ano (ANEEL + cadastro). A ponta só bloqueia de segunda a sexta, fora deles.' })
+  listarFeriados(@Param('id') id: string, @Query('ano') ano?: string, @CurrentUser() user?: any) {
+    return this.feriados.listar(id, ano, user);
+  }
+
+  @Post(':id/feriados-ponta')
+  @Permissions('equipamentos.manage', 'equipamentos.comandar')
+  @ApiOperation({ summary: 'Inclui feriado sem ponta {data, nome, recorrente?} — vale para todos os pivôs; só Admin/analistas' })
+  incluirFeriado(@Param('id') id: string, @Body() body: any, @CurrentUser() user?: any) {
+    return this.feriados.incluir(id, body, user);
+  }
+
+  @Delete(':id/feriados-ponta/:feriadoId')
+  @Permissions('equipamentos.manage', 'equipamentos.comandar')
+  @ApiOperation({ summary: 'Remove feriado sem ponta do cadastro (os da ANEEL não saem) — só Admin/analistas' })
+  removerFeriado(@Param('id') id: string, @Param('feriadoId') feriadoId: string, @CurrentUser() user?: any) {
+    return this.feriados.remover(id, feriadoId, user);
+  }
 
   // ---------------------------------------------------- bombeamento + sequência
   @Get(':id/estado')
