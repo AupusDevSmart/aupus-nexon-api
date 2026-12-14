@@ -30,6 +30,8 @@ export interface ConfigOscilografia {
   /** Inclui o canal medido do sensor de terra (corrente D) como `IG`. */
   canal_terra: boolean;
   validado_em_bancada: boolean;
+  /** Relé grava cada registrador da janela com os bytes trocados (URP6000, conferido em campo). */
+  bytes_invertidos?: boolean;
   /** Chaves do decodificador do relé (`rele-oscilografia/osc-decoder.ts`), no mesmo catálogo. */
   escala?: { formato?: 'deslocamento' | 'complemento2'; fatores?: Record<string, number> };
   bits?: Record<string, string>;

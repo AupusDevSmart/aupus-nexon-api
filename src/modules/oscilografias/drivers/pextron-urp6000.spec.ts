@@ -172,3 +172,18 @@ describe('mesclarConfig', () => {
     expect(mesclarConfig(pextronUrp6000, { rtc: 10 }).rtc).toBe(10); // sem TC no relé, vale o catálogo
   });
 });
+
+describe('URP6000 com bytes trocados (bytes_invertidos no catálogo)', () => {
+  it('desinverte cada registrador: mesmas amostras, hora e bits da gravação normal', () => {
+    const normal = sintetico({ bits: (i) => (i < 280 ? [6] : []) });
+    const trocado = normal.map((x) => ((x & 0xff) << 8) | ((x >> 8) & 0xff));
+    const cfg = mesclarConfig(pextronUrp6000, { rtc: 40, rtp: 120 });
+    const a = pextronUrp6000.decodificar(normal, cfg);
+    const b = pextronUrp6000.decodificar(trocado, { ...cfg, bytes_invertidos: true });
+    expect(b.inicio).toBe(a.inicio);
+    expect(b.analogicos[3].amostras.slice(0, 32)).toEqual(a.analogicos[3].amostras.slice(0, 32));
+    expect(b.abertura_ms).toBe(a.abertura_ms);
+    // sem a chave, o mesmo bruto não decodifica igual
+    expect(pextronUrp6000.decodificar(trocado, cfg).inicio).not.toBe(a.inicio);
+  });
+});

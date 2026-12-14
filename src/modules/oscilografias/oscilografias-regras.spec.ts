@@ -1,4 +1,6 @@
 import {
+  ERRO_NAO_BAIXOU,
+  erroRevisao,
   naoAnalisada,
   progressoValido,
   rotuloOscilografia,
@@ -55,10 +57,18 @@ describe('oscilografias — status', () => {
 });
 
 describe('oscilografias — status da revisão sobre o download do relé', () => {
-  it('pendente/baixando do relé = baixando; erro = erro', () => {
-    expect(statusRevisao({ status: 'pendente' })).toBe('baixando');
-    expect(statusRevisao({ status: 'baixando', vista_em: new Date() })).toBe('baixando');
-    expect(statusRevisao({ status: 'erro', analisada_em: new Date() })).toBe('erro');
+  it('pendente/baixando do relé = baixando só com download vivo; parada fora da fila = erro', () => {
+    expect(statusRevisao({ status: 'pendente' }, true)).toBe('baixando');
+    expect(statusRevisao({ status: 'baixando', vista_em: new Date() }, true)).toBe('baixando');
+    expect(statusRevisao({ status: 'pendente' }, false)).toBe('erro');
+    expect(statusRevisao({ status: 'baixando' })).toBe('erro');
+    expect(statusRevisao({ status: 'erro', analisada_em: new Date() }, true)).toBe('erro');
+  });
+  it('mensagem do erro: a gravada, ou «Não baixou. Baixe de novo do relé.» para a parada', () => {
+    expect(erroRevisao({ status: 'pendente', erro: 'antigo' }, 'erro')).toBe(ERRO_NAO_BAIXOU);
+    expect(ERRO_NAO_BAIXOU).toBe('Não baixou. Baixe de novo do relé.');
+    expect(erroRevisao({ status: 'erro', erro: 'TON: timeout' }, 'erro')).toBe('TON: timeout');
+    expect(erroRevisao({ status: 'pendente', erro: 'x' }, 'baixando')).toBeNull();
   });
   it('completa: nova (nunca aberta) → pendente (aberta) → analisada', () => {
     expect(statusRevisao({ status: 'completa', vista_em: null, analisada_em: null })).toBe('nova');

@@ -1,3 +1,4 @@
+import { temColunasRevisao } from '../rele-oscilografia/colunas-revisao';
 import { Injectable, Logger } from '@nestjs/common';
 import { PrismaService, PermissionScopeService, ScopedUser, Prisma } from '@/core';
 import { isGlobal, papelCanonico } from '@/core/modules/auth/papeis';
@@ -348,8 +349,7 @@ export class HistoricoEventosService {
    */
   private async oscilografiasDoDisjuntor(djId: string, releId: string | null, desde: Date, ate: Date): Promise<OscilografiaRef[]> {
     try {
-      const existe = await this.prisma.$queryRaw<Array<{ ok: boolean }>>`SELECT to_regclass('public.rele_oscilografias') IS NOT NULL AS ok`;
-      if (!existe[0]?.ok) return [];
+      if (!(await temColunasRevisao(this.prisma))) return [];
       return await this.prisma.$queryRaw<OscilografiaRef[]>`
         SELECT id, log_mqtt_id, disparo_em FROM (
           SELECT TRIM(o.id) AS id, TRIM(o.log_mqtt_id) AS log_mqtt_id,

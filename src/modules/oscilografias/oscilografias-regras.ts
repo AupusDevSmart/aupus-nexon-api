@@ -12,12 +12,24 @@ export const ROTULO_SEM_PROTECAO = 'Abertura sem comando';
 export const ROTULO_MANUAL = 'Baixada do relé';
 export const ROTULO_REGISTRO = 'Registro do relé';
 
-/** Status de revisão (o da tela) a partir do status de download e das datas da linha. */
-export function statusRevisao(r: { status: string; vista_em?: unknown; analisada_em?: unknown }): StatusOscilografia {
-  if (r.status === 'pendente' || r.status === 'baixando') return 'baixando';
+/** `pendente`/`baixando` do relé sem download vivo (API reiniciou, TON sem suporte, busca desligada…). */
+export const ERRO_NAO_BAIXOU = 'Não baixou. Baixe de novo do relé.';
+
+/**
+ * Status de revisão (o da tela) a partir do status de download e das datas da linha. `baixando` só
+ * com download vivo (`ativo`: baixando agora ou na fila do relé); parada fora da fila = `erro`.
+ */
+export function statusRevisao(r: { status: string; vista_em?: unknown; analisada_em?: unknown }, ativo = false): StatusOscilografia {
+  if (r.status === 'pendente' || r.status === 'baixando') return ativo ? 'baixando' : 'erro';
   if (r.status === 'erro') return 'erro';
   if (r.analisada_em) return 'analisada';
   return r.vista_em ? 'pendente' : 'nova';
+}
+
+/** Mensagem de erro da linha para a tela (o `erro` gravado, ou a de download parado). */
+export function erroRevisao(r: { status: string; erro?: string | null }, status: StatusOscilografia): string | null {
+  if (status !== 'erro') return null;
+  return r.status === 'erro' ? r.erro || 'Falha ao baixar do relé.' : ERRO_NAO_BAIXOU;
 }
 
 /**

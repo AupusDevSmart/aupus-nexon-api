@@ -13,11 +13,14 @@ import { normalizarPapel, type ScopedUser } from '@/core/modules/auth/permission
 import { AuditoriaAcessosService, type AcaoAuditoria } from '@/core/modules/usuarios/auditoria-acessos.service';
 import { sujeitoPermissaoPorUnidade } from '../equipamentos-cmd/restricoes-comando';
 import type { DicionarioRele } from '../historico-eventos/traducao';
+import { temColunasRevisao } from '../rele-oscilografia/colunas-revisao';
+import { msDoCarimbo } from '../rele-oscilografia/osc-decoder';
 import { ReleOscilografiaService } from '../rele-oscilografia/rele-oscilografia.service';
 import { gerarComtrade, nomeBaseComtrade } from './comtrade';
 import { driverPorCatalogo, mesclarConfig, regsDoBruto } from './drivers';
 import type { OrigemOscilografia, OscilografiaNormalizada, StatusOscilografia } from './oscilografia.types';
 import {
+  erroRevisao,
   naoAnalisada,
   rotuloOscilografia,
   statusAoMarcar,
@@ -71,6 +74,8 @@ interface ContextoEquipamento {
 
 const t = (v: string | null | undefined) => (v ? String(v).trim() : null);
 const CACHE_MS = 5 * 60_000;
+/** DJ → relé (resolver varre o diagrama: 3+ consultas). */
+const CACHE_RELE_MS = 10 * 60_000;
 
 function dataBR(d: Date | string | null | undefined): string {
   if (!d) return '';
@@ -101,6 +106,7 @@ function relacao(v: unknown): number | null {
 export class OscilografiasService {
   private readonly logger = new Logger(OscilografiasService.name);
   private readonly cache = new Map<string, { em: number; dados: OscilografiaNormalizada }>();
+  private readonly releDoEquip = new Map<string, { em: number; releId: string | null }>();
 
   constructor(
     private readonly prisma: PrismaService,
@@ -117,7 +123,8 @@ export class OscilografiasService {
     const eq = t(equipamentoId);
     if (!eq) throw new NotFoundException('equipamento nao encontrado');
     await this.scope.assertEntityInScope('equipamento', eq, user);
-    const releId = (await this.rele.resolver(eq).catch(() => null))?.releId ?? null;
+    if (!(await temColunasRevisao(this.prisma))) return { itens: [], nao_analisadas: 0 };
+    const releId = await this.releIdDe(eq);
     let rows: Array<{
       id: string; rele_id: string | null; disparo_em: Date; protecao_codigo: string | null; protecao_fases: string | null;
       status: string; vista_em: Date | null; analisada_em: Date | null; origem: string; progresso: number | null;
@@ -150,7 +157,7 @@ export class OscilografiasService {
     const dics = await this.dicionarios(rows.map((r) => r.rele_id));
     return {
       itens: rows.map((r) => {
-        const status = statusRevisao(r);
+        const status = statusRevisao(r, this.rele.naFila(r.id));
         return {
           id: t(r.id),
           disparo_em: r.disparo_em,
@@ -160,7 +167,7 @@ export class OscilografiasService {
           status,
           origem: r.origem,
           progresso: this.progresso(r.id, status, r.progresso),
-          erro: status === 'erro' ? r.erro : null,
+          erro: erroRevisao(r, status),
           analisada_em: r.analisada_em,
           analisada_por_nome: r.analisada_por_nome ?? null,
         };
@@ -181,7 +188,7 @@ export class OscilografiasService {
     const dados = await this.normalizar(r);
 
     if (!r.aberta_em) {
-      const uid = t(user?.id);
+      const uid = t(user?.id) || null;
       const abriu = await this.prisma.$queryRaw<Array<{ analisada_em: Date | null }>>`
         UPDATE rele_oscilografias SET vista_em = now(), aberta_por = ${uid}, updated_at = now()
          WHERE id = ${r.id}::bpchar AND vista_em IS NULL
@@ -204,7 +211,7 @@ export class OscilografiasService {
   ) {
     const r = await this.linhaNoEscopo(id, user);
     if (!capacidades(papelCanonico(user?.role)).configOperacional) throw new ForbiddenException(MSG_SOMENTE_LEITURA);
-    const uid = t(user?.id);
+    const uid = t(user?.id) || null;
 
     if (dto.comentario !== undefined) {
       const novo = dto.comentario === null ? null : String(dto.comentario).trim().slice(0, 2000) || null;
@@ -279,7 +286,7 @@ export class OscilografiasService {
     equipamentoId: string,
     user: UsuarioOscilografia | undefined,
     cliente: ClienteInfo | null | undefined,
-    solicitar: (equipamentoId: string) => Promise<{ id: string; status: StatusOscilografia }>,
+    solicitar: (equipamentoId: string) => Promise<{ id: string; status: StatusOscilografia; situacao?: string }>,
   ): Promise<{ id: string; status: StatusOscilografia }> {
     const eq = t(equipamentoId);
     if (!eq) throw new NotFoundException('equipamento nao encontrado');
@@ -290,7 +297,7 @@ export class OscilografiasService {
       throw new ForbiddenException({ message: 'Sem permissão para comandar nesta instalação', code: 'SEM_PERMISSAO_UNIDADE' });
     }
 
-    let r: { id: string; status: StatusOscilografia };
+    let r: { id: string; status: StatusOscilografia; situacao?: string };
     try {
       r = await solicitar(eq);
     } catch (e) {
@@ -308,7 +315,7 @@ export class OscilografiasService {
       objetoId: r.id,
       objetoTipo: 'oscilografia',
       resultado: 'ok',
-      extra: { equipamento_id: ctx.id, oscilografia_id: r.id, origem: 'manual', status: r.status },
+      extra: { equipamento_id: ctx.id, oscilografia_id: r.id, origem: 'manual', status: r.status, situacao: r.situacao ?? null },
     });
     return { id: r.id, status: r.status };
   }
@@ -320,6 +327,7 @@ export class OscilografiasService {
   private async linhaNoEscopo(id: string, user?: UsuarioOscilografia): Promise<LinhaOscilografia> {
     const oid = t(id);
     if (!oid || oid.length > 26) throw new NotFoundException('Oscilografia não encontrada');
+    if (!(await temColunasRevisao(this.prisma))) throw new NotFoundException('Oscilografia não encontrada');
     let rows: LinhaOscilografia[];
     try {
       rows = await this.prisma.$queryRaw<LinhaOscilografia[]>`
@@ -344,7 +352,8 @@ export class OscilografiasService {
     const r = rows[0];
     if (!r) throw new NotFoundException('Oscilografia não encontrada');
     r.equipamento_nome = t(r.equipamento_nome);
-    r.status = statusRevisao({ status: r.status_download, vista_em: r.aberta_em, analisada_em: r.analisada_em });
+    r.status = statusRevisao({ status: r.status_download, vista_em: r.aberta_em, analisada_em: r.analisada_em }, this.rele.naFila(r.id));
+    r.erro = erroRevisao({ status: r.status_download, erro: r.erro }, r.status);
     await this.scope.assertEntityInScope('equipamento', r.equipamento_id, user);
     return r;
   }
@@ -352,6 +361,16 @@ export class OscilografiasService {
   private assertBaixada(r: LinhaOscilografia): void {
     if (r.status === 'baixando') throw new ConflictException(`A oscilografia ainda está sendo baixada do relé (${this.progresso(r.id, r.status, r.progresso)}%)`);
     if (r.status === 'erro') throw new ConflictException(`A oscilografia falhou ao baixar do relé${r.erro ? `: ${r.erro}` : ''}`);
+  }
+
+  /** Relé do DJ (ou o próprio relé), cache de 10 min: a lista é aberta a cada clique no modal. */
+  private async releIdDe(eq: string): Promise<string | null> {
+    const c = this.releDoEquip.get(eq);
+    if (c && Date.now() - c.em < CACHE_RELE_MS) return c.releId;
+    const releId = (await this.rele.resolver(eq).catch(() => null))?.releId ?? null;
+    if (this.releDoEquip.size > 500) this.releDoEquip.clear();
+    this.releDoEquip.set(eq, { em: Date.now(), releId });
+    return releId;
   }
 
   /** 0–100: o download em memória manda; baixada = 100. */
@@ -387,7 +406,8 @@ export class OscilografiasService {
     ]);
     const dados = bruto[0]?.dados;
     if (!dados) throw new ConflictException('A oscilografia ainda não foi baixada por completo.');
-    let leitura: Record<string, any> = r.rele_id ? await this.rele.leituraPerto(r.rele_id, Number(r.carimbo)).catch(() => ({})) : {};
+    const msRele = msDoCarimbo(Number(r.carimbo), cat[0]?.osc?.bytes_invertidos === true);
+    let leitura: Record<string, any> = r.rele_id ? await this.rele.leituraPerto(r.rele_id, msRele).catch(() => ({})) : {};
     if (r.rele_id && !leitura?._rel) {
       // Relógio do relé errado ou relé sem leitura no minuto: RTC/RTP da última leitura que os trouxe (30 dias).
       const ult = await this.prisma.$queryRaw<Array<{ rel: any }>>`
@@ -451,7 +471,7 @@ export class OscilografiasService {
       inicio_falta_ms: resumo?.inicio_falta_ms ?? null,
       abertura_ms: resumo?.abertura_ms ?? null,
       progresso: this.progresso(r.id, r.status, r.progresso),
-      erro: r.status === 'erro' ? r.erro : null,
+      erro: r.erro,
       comentario: r.comentario,
       aberta_em: r.aberta_em,
       aberta_por_nome: r.aberta_por_nome ?? null,

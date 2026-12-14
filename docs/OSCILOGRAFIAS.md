@@ -7,8 +7,9 @@ A API é a dona do dado: web e apps só desenham.
 
 ```
 relé (URP-6000) ──Modbus──> TON ──MQTT <base>/osc──> API ──REST──> web e apps (modal do DJ, Análise do trip)
-   trip: bandeirola 0→1 / 52 abriu sem comando  ──> API manda "osc lista" em segundos
-   (e a cada 15 min, a busca automática)              └─> baixa a gravação mais nova primeiro ("osc ler")
+   proteção atuou (alarme) → "osc lista" ~1 min depois ┐
+   52 abriu sem proteção e sem comando → em segundos   ├─> baixa a gravação mais nova primeiro ("osc ler")
+   varredura de segurança (6 h) / «Baixar do relé»     ┘
                                                           └─> guarda o BRUTO em rele_oscilografias
 GET /oscilografias/:id/dados ──> driver do fabricante decodifica o bruto na hora → formato normalizado
 GET /oscilografias/:id/comtrade ──> COMTRADE (C37.111-1999, ASCII) do mesmo normalizado
@@ -43,7 +44,7 @@ download do relé segue igual.
 | status | varchar(20) | **download**: `pendente` · `baixando` · `completa` · `erro` |
 | tentativas, erro | | até 3 tentativas por gravação |
 | progresso | int | 0–100 durante o download (de 10 em 10 %; o valor em memória manda) |
-| origem | varchar(30) | `bandeirola` · `abertura_sem_comando` · `manual` · `varredura` (busca de 15 min ou rota do relé) |
+| origem | varchar(30) | `bandeirola` · `abertura_sem_comando` · `manual` · `varredura` (busca pós-evento, varredura de 6 h ou rota do relé) |
 | disparo_em | timestamp null | instante do trip detectado pela API (UTC) |
 | log_mqtt_id | char(26) null | alerta `protecao_rele` em `logs_mqtt` |
 | protecao_codigo / protecao_fases | varchar(10) null | ANSI (`59`) e fases (`AB`) |
@@ -57,8 +58,9 @@ Status da revisão (o que as rotas `/oscilografias*` devolvem em `status`), calc
 
 | download | `vista_em` | `analisada_em` | `status` |
 | --- | --- | --- | --- |
-| `pendente` ou `baixando` | | | `baixando` (com `progresso`) |
-| `erro` | | | `erro` |
+| `pendente` ou `baixando`, **com download vivo** (baixando agora ou na fila do relé) | | | `baixando` (com `progresso`) |
+| `pendente` ou `baixando` fora da fila (API reiniciou, TON sem suporte, busca desligada, gravação saiu da memória do relé) | | | `erro`, `erro: "Não baixou. Baixe de novo do relé."` |
+| `erro` | | | `erro` (com o `erro` gravado) |
 | `completa` | nulo | nulo | `nova` |
 | `completa` | preenchido | nulo | `pendente` |
 | `completa` | | preenchido | `analisada` |
@@ -112,7 +114,9 @@ o `motivo` sem «TRIP · », senão «Registro do relé»); código fora do dici
   Menos de 60 s desde o início/fim do último pedido do DJ → **429** «Aguarde um minuto para baixar
   outra oscilografia deste disjuntor.» (auditado como `erro`). Responde quando a TON devolve a lista
   (até 45 s): sem lista → **503**; relé sem gravação → **400**; relé já baixando outra → devolve a que
-  está baixando. Dois cliques juntos = um pedido (reserva por relé).
+  está baixando. Dois cliques juntos = um pedido (reserva por relé). Aquisição automática em curso no
+  relé: responde na hora com a linha que está baixando, ou espera no máximo 45 s (depois **503**).
+  Auditoria leva `situacao`: `nova` · `em_andamento` · `ja_no_nexon`.
 - `GET /oscilografias` antes do SQL 14e aplicado devolve lista vazia (o modal não quebra).
 
 ### COMTRADE (`oscilografias/comtrade.ts`)
@@ -172,6 +176,12 @@ Transporte = o do relé (`ReleOscilografiaService`, protocolo completo em
 cada gravação → o que o NexON não tem vira linha `pendente` → `osc ler <addr> <idx>` uma por vez por relé
 → pedaços `{osc:"dados"}` → `{osc:"fim", soma}` → confere cobertura, soma e carimbo → grava o bruto.
 A fila do relé baixa a **mais nova primeiro** (maior carimbo, na frente do que já estava na fila).
+Um `osc lista` por relé de cada vez: quem pedir com uma lista em curso espera a mesma resposta (se o
+envio de quem começou falhou, tenta o próprio). Um `osc ler` por gravação: a linha que está começando é
+marcada antes de qualquer consulta.
+
+Sem o SQL 14e, a API confere as colunas uma vez na subida (de novo a cada 10 min enquanto faltarem) e
+pula tudo que as usa — `/oscilografias` vazio, histórico sem `oscilografia_id` —, sem erro por chamada.
 
 `OscilografiaAquisicaoService.solicitar(equipamentoId, origem, user, ctx?)` (rota manual e gatilho):
 
@@ -187,25 +197,28 @@ A fila do relé baixa a **mais nova primeiro** (maior carimbo, na frente do que 
 5. Ao completar, `marcarMotivo` + `ligarAoTrip`: alerta `protecao_rele` do relé em `logs_mqtt` de 1 min antes
    a 2 min depois de `disparo_em` (sem ele, ±15 min do carimbo do relé) → `log_mqtt_id` e o código ANSI.
 
-Robustez: download parado 2 min → tenta de novo (3 tentativas); linhas presas em `baixando` sem download
-em memória (API reiniciou) voltam a `pendente` na subida (> 2 min) e a cada 5 min (> 3 min), ou `erro`
-se esgotaram as tentativas. TON sem o firmware de oscilografia (`unknown_cmd`) → 6 h sem a busca automática.
+Robustez: download parado 2 min → tenta de novo (3 tentativas). Na subida da API, tudo que estava
+`baixando` volta para `pendente` (a próxima lista retoma); com a API no ar, linha presa em `baixando` sem
+download em memória por mais de 3 min (varredura a cada 5 min) volta a `pendente`, ou `erro` se esgotou
+as tentativas. «Baixar do relé» dá novas tentativas às que estavam em `erro`. TON sem o firmware de
+oscilografia (`unknown_cmd`) → 6 h sem a busca automática; TON ocupada (`osc_ocupada`) → varredura tenta
+de novo em 3 min.
 
-### Gatilho do trip — `RELE_OSC_AUTO` (ligado por padrão; `off` desliga)
+### Buscas automáticas — `RELE_OSC_AUTO` (ligado por padrão; `off` desliga todas)
 
-A mesma variável liga a busca de 15 min (rede de segurança) e o gatilho. `MqttService.setReleTelemetriaHook`
-entrega a telemetria crua (já no primário) antes da agregação; o gatilho é síncrono, só memória e nunca lança:
-
-- bandeirola (`f27…`, `f50…`, `f51…`, `f59…`, `f67…`, `f32…`, `f46`, `f47`, `f78`, `f81`, `f86`, `fba`)
-  de 0 para 1 → `solicitar(relé, 'bandeirola', null, { protecaoCodigo, protecaoFases, disparoEm })`
-  (função na frente do 86/fba);
-- DJ fechado → aberto (campos `aberto`/`fechado` do vínculo do relé) sem linha `comando` do DJ em
-  `logs_mqtt` entre 15 s antes e 5 s depois → `'abertura_sem_comando'`.
-
-Espera 5 s (o relé termina de gravar) e pede a mais nova: chega em menos de 30 s mais o download (~1 min).
-A gravação só vira «a do trip» se for nova nesta lista ou se o carimbo do relé estiver a ±2 min do trip;
-senão lista de novo uma vez 15 s depois e, sem novidade, não marca nada. A primeira leitura de cada relé
-só vira referência (reinício da API não dispara). Debounce de 2 min por relé.
+- **Proteção atuou** (trip por bandeirola): o `ProtecaoReleAlarmeService` emite `rele.protecao_atuada` e o
+  `ReleOscilografiaService` lista a memória ~1 min depois (o relé termina os ciclos pós-falta); várias
+  funções juntas = uma busca. A linha fica com origem `varredura`; o rótulo e o `log_mqtt_id` vêm do
+  alerta de proteção ao completar.
+- **DJ abriu sem proteção e sem comando** (aqui, `aquisicao/`): `MqttService.setReleTelemetriaHook` entrega a
+  telemetria crua; DJ fechado → aberto (campos `aberto`/`fechado` do vínculo do relé), nenhuma bandeirola
+  subindo nos 2 min, nenhuma busca pós-evento agendada e nenhuma linha `comando` do DJ em `logs_mqtt` entre
+  15 s antes e 5 s depois → `solicitar(relé, 'abertura_sem_comando', …)` 5 s depois, pela mesma fila
+  (um `osc lista` por relé). A gravação só vira «a do trip» se for nova nesta lista ou se o carimbo do relé
+  estiver a ±2 min; senão lista de novo uma vez 1 min depois e, sem novidade, não marca nada. Debounce por
+  relé: uma lista a cada 2 min; repetindo (posição piscando), o intervalo dobra até 30 min. Síncrono, só
+  memória, nunca lança; a 1ª leitura de cada relé só vira referência.
+- **Varredura de segurança** a cada 6 h (`RELE_OSC_VARREDURA_H`): pega o que não vira alarme.
 
 ### Pextron URP-6000 (`drivers/pextron-urp6000.ts`)
 
@@ -230,6 +243,8 @@ Um decodificador para o normalizado; as peças que o manual não fecha vêm do d
   estimada pela leitura do relé (RMS do 1º ciclo × medição) → 1/128 × 1.
 - **Relógio:** carimbos plausíveis e crescentes; hora de parede de Brasília (`relogio_utc: true` se o relé
   estiver em UTC). Sem relógio válido, `inicio` = disparo − início da falta.
+- **Bytes trocados:** `bytes_invertidos: true` (URP6000, SQL `2026-12-14d_urp6000_osc_bytes_invertidos.sql`)
+  desinverte cada registrador antes de tudo; o carimbo bruto continua sendo a identidade da gravação.
 - **Bits:** nome do catálogo (`bits`, `{"6": "52 fechado"}`) → tabela do objeto 01. Ponto fora da tabela
   só entra se mudou, como `bit<N>`.
 - `inicio_falta_ms` = 1ª amostra com bit de trip/partida em 1 → 1ª amostra (após o 1º ciclo) com

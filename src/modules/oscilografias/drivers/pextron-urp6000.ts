@@ -18,10 +18,12 @@
  *    estimada pela leitura do relé no mesmo minuto → 1/128 × 1;
  *  - relógio: carimbos plausíveis e crescentes (hora de parede do relé, Brasília; `relogio_utc: true`
  *    se o relé estiver em UTC); senão `inicio` = disparo − início da falta;
- *  - nome dos bits: `bits` do catálogo → tabela do objeto 01 abaixo.
+ *  - nome dos bits: `bits` do catálogo → tabela do objeto 01 abaixo;
+ *  - `bytes_invertidos: true` (catálogo do URP6000, 1ª gravação da GYN): cada registrador vem com os
+ *    bytes trocados — desinvertido antes de decodificar (mesma regra do decodificador do relé).
  * `validado_em_bancada: false` até a 1ª gravação real ser conferida contra o app da Pextron.
  */
-import { carimboDe, detectarFormato, relogioConfiavel } from '../../rele-oscilografia/osc-decoder';
+import { carimboDe, detectarFormato, relogioConfiavel, troca16 } from '../../rele-oscilografia/osc-decoder';
 import { CanalAnalogico, CanalDigital, OscilografiaNormalizada } from '../oscilografia.types';
 import { ConfigOscilografia, DriverOscilografia, FormatoAmostra12, MetaDecodificacao, registrarDriver } from './driver';
 
@@ -187,7 +189,9 @@ export const pextronUrp6000: DriverOscilografia = {
   id: 'pextron-urp6000',
   defaults: DEFAULTS_URP6000,
 
-  decodificar(regs: Uint16Array, cfg: ConfigOscilografia, meta?: MetaDecodificacao): OscilografiaNormalizada {
+  decodificar(bruto: Uint16Array, cfg: ConfigOscilografia, meta?: MetaDecodificacao): OscilografiaNormalizada {
+    // `bytes_invertidos` (catálogo): desinverte cada registrador antes de tudo (hora, amostras e bits).
+    const regs = cfg.bytes_invertidos ? bruto.map(troca16) : bruto;
     const lay: LayoutUrp6000 = { ...LAYOUT_PADRAO, ...((cfg.layout as Partial<LayoutUrp6000>) ?? {}) };
     const rpa = cfg.regs_por_amostra;
     const apc = cfg.amostras_por_ciclo;

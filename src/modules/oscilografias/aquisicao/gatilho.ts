@@ -1,8 +1,8 @@
 /**
  * Gatilho automático da oscilografia (NEXON-219): olha a telemetria do relé e acusa
- *  - bandeirola de proteção (f27…f86, fba — mesma tabela de equipamentos-cmd/intertravamento-rele.ts)
- *    passando de 0 para 1;
- *  - DJ passando de fechado para aberto (o service confere depois se houve comando).
+ *  - DJ passando de fechado para aberto (o service confere depois se houve comando) — este dispara;
+ *  - bandeirola de proteção (f27…f86, fba) passando de 0 para 1 — só para o service saber que a
+ *    abertura foi por proteção e deixar com a busca pós-evento do relé (não lista de novo).
  * Só memória: a primeira leitura de cada relé vira referência (reinício da API não dispara nada).
  */
 
