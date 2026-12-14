@@ -30,7 +30,17 @@ const os = require('os');
 
 const PORT = parseInt(process.env.PORT, 10) || 3211;
 const ARTIFACTS_PUBLIC_PATH = (process.env.ARTIFACTS_PUBLIC_PATH || '/iot-compile/artifacts').replace(/\/+$/, '');
-const TEMP_BASE = path.join(os.tmpdir(), 'nexon-firmware');
+const TEMP_BASE = path.join(process.env.FW_TMP_DIR || os.tmpdir(), 'nexon-firmware');
+// Em produção o `pio` roda com o usuário sem privilégio `fwbuild` (NEXON-209):
+// um #include que tente ler arquivo do servidor (.env, chaves) falha por permissão.
+// Como root, só compila com FW_ALLOW_ROOT=1 (máquina de dev).
+const RODANDO_COMO_ROOT = typeof process.getuid === 'function' && process.getuid() === 0;
+const PERMITE_ROOT = process.env.FW_ALLOW_ROOT === '1';
+// Ambiente do `pio`: sem o token do compilador nem nada além do necessário.
+function envDoPio() {
+    const { COMPILER_TOKEN, ...resto } = process.env;
+    return { ...resto, HOME: process.env.HOME || os.homedir() };
+}
 
 // Diretorio publico de artefatos (servido via Nginx em ARTIFACTS_PUBLIC_PATH)
 const ARTIFACTS_DIR = path.join(__dirname, 'artifacts');
@@ -116,7 +126,7 @@ function runBuild(files, name) {
         output = execSync(`cd "${buildDir}" && pio run 2>&1`, {
             timeout: 120000,
             maxBuffer: 10 * 1024 * 1024,
-            env: { ...process.env, HOME: '/root' },
+            env: envDoPio(),
         }).toString();
     } catch (e) {
         const stderr = e.stdout ? e.stdout.toString() : e.message;
@@ -286,9 +296,13 @@ const server = http.createServer((req, res) => {
         return sendJSON(res, 200, { status: 'ok', pio: true });
     }
 
-    // Compilar roda `pio` como root: só a API (com o token do .env) chega aqui (NEXON-204).
+    // Só a API (com o token do .env) chega aqui (NEXON-204).
     if (req.method === 'POST' && !tokenValido(req.headers['x-compiler-token'])) {
         return sendJSON(res, 401, { error: 'Não autorizado' });
+    }
+
+    if (req.method === 'POST' && RODANDO_COMO_ROOT && !PERMITE_ROOT) {
+        return sendJSON(res, 503, { error: 'Compilador rodando como root: compilação desligada (ver firmware-compiler/sandbox.sh)' });
     }
 
     if (req.method === 'POST' && req.url === '/compile') {
@@ -340,4 +354,6 @@ const server = http.createServer((req, res) => {
 server.listen(PORT, '127.0.0.1', () => {
     console.log(`[Firmware Compiler] Rodando em http://127.0.0.1:${PORT}`);
     console.log(`[Firmware Compiler] ARTIFACTS_PUBLIC_PATH=${ARTIFACTS_PUBLIC_PATH}`);
+    console.log(`[Firmware Compiler] usuario=${os.userInfo().username} HOME=${envDoPio().HOME} tmp=${TEMP_BASE}`);
+    if (RODANDO_COMO_ROOT && !PERMITE_ROOT) console.error('[Firmware Compiler] rodando como root: compilação desligada (rode firmware-compiler/sandbox.sh)');
 });
