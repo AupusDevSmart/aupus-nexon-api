@@ -422,6 +422,29 @@ export class ReleOscilografiaService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
+  /**
+   * comandoTon de osc com recuperação de job órfão: se a TON responde osc_ocupada e o backend não
+   * tem nada em curso que a justifique (ex.: API reiniciou no meio de um download — a TON segue
+   * lendo sozinha), manda "osc cancelar" e repete uma vez.
+   */
+  private async comandoOsc(
+    f: Fila,
+    p: { cmd: string; rotulo: string; ackOk: RegExp; silencioso?: boolean },
+    user: ScopedUser | undefined,
+    temJobMeu: () => boolean,
+  ) {
+    const base = { equipamentoId: f.rele.releId, tonId: f.rele.tonId };
+    try {
+      return await this.cmd.comandoTon({ ...base, ...p }, user as any);
+    } catch (e) {
+      const m = String((e as any)?.response?.message ?? (e as Error).message);
+      if (!/osc_ocupada/.test(m) || temJobMeu()) throw e;
+      this.logger.warn(`[osc] ${f.rele.nome}: TON ocupada com job órfão — cancelando e repetindo "${p.cmd}"`);
+      await this.cmd.comandoTon({ ...base, cmd: `osc cancelar ${f.rele.addr}`, rotulo: 'Oscilografia: cancelar leitura órfã', ackOk: /^osc_cancelada/, silencioso: true });
+      return this.cmd.comandoTon({ ...base, ...p }, user as any);
+    }
+  }
+
   /** Hora de Brasília (UTC−3, sem horário de verão) nos campos que o relé espera. */
   private horaBrasilia(agora = new Date()) {
     const t = new Date(agora.getTime() - 3 * 3600_000);
@@ -431,7 +454,7 @@ export class ReleOscilografiaService implements OnModuleInit, OnModuleDestroy {
   private async enviarRelogio(f: Fila, user?: ScopedUser) {
     const h = this.horaBrasilia();
     const cmd = `osc relogio ${f.rele.addr} ${h.aa} ${h.mm} ${h.dd} ${h.hh} ${h.mi} ${h.ss}`;
-    const r = await this.cmd.comandoTon({ equipamentoId: f.rele.releId, tonId: f.rele.tonId, cmd, rotulo: 'Oscilografia: acertar o relógio do relé (hora de Brasília)', ackOk: /^osc_relogio_ok/ }, user as any);
+    const r = await this.comandoOsc(f, { cmd, rotulo: 'Oscilografia: acertar o relógio do relé (hora de Brasília)', ackOk: /^osc_relogio_ok/ }, user, () => !!(f.atual || f.iniciando || f.listando));
     this.logger.log(`[osc] ${f.rele.nome}: relógio acertado (${cmd})`);
     return r;
   }
@@ -458,7 +481,7 @@ export class ReleOscilografiaService implements OnModuleInit, OnModuleDestroy {
     a.job = null;
     const cmd = off === 0 && n === a.regs ? `osc ler ${f.rele.addr} ${a.idx}` : `osc ler ${f.rele.addr} ${a.idx} ${off} ${n}`;
     try {
-      const r = await this.cmd.comandoTon({ equipamentoId: f.rele.releId, tonId: f.rele.tonId, cmd, rotulo: 'Oscilografia: baixar', ackOk: /^osc_ler_iniciada/, silencioso: true });
+      const r = await this.comandoOsc(f, { cmd, rotulo: 'Oscilografia: baixar', ackOk: /^osc_ler_iniciada/, silencioso: true }, undefined, () => !!f.listando);
       const m = /osc_ler_iniciada (\d+)/.exec(r.msg);
       if (m && f.atual === a) a.job = Number(m[1]);
     } catch (e) {
@@ -530,10 +553,10 @@ export class ReleOscilografiaService implements OnModuleInit, OnModuleDestroy {
     f.listando = lista;
     void espera.then(() => { if (f.listando === lista) f.listando = null; });
     try {
-      await this.cmd.comandoTon({ equipamentoId: f.rele.releId, tonId: f.rele.tonId, cmd: `osc lista ${f.rele.addr}`, rotulo: 'Oscilografia: ler a memória do relé', ackOk: /^osc_lista_iniciada/, silencioso }, user as any);
+      await this.comandoOsc(f, { cmd: `osc lista ${f.rele.addr}`, rotulo: 'Oscilografia: ler a memória do relé', ackOk: /^osc_lista_iniciada/, silencioso }, user, () => !!f.atual);
     } catch (e) {
       const m = (e as any)?.response?.message || (e as Error).message;
-      if (/unknown_cmd|sem suporte/i.test(String(m))) f.semSuporteAte = Date.now() + 6 * 3600_000;
+      if (/unknown_cmd/i.test(String(m)) && !/osc_ocupada/.test(String(m))) f.semSuporteAte = Date.now() + 6 * 3600_000;
       lista.falhou = true;
       const i = f.esperaLista.indexOf(fimEspera);
       if (i >= 0) f.esperaLista.splice(i, 1);
