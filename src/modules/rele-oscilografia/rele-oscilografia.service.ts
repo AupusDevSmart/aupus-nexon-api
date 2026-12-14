@@ -279,6 +279,14 @@ export class ReleOscilografiaService implements OnModuleInit, OnModuleDestroy {
         novas.push({ id: r.id, carimbo: it.carimbo });
       }
     }
+    // Lista cobriu a memória inteira: pendente que não aparece mais saiu do relé (posição reaproveitada).
+    const lidas = itens.filter((i) => i.ok && i.carimbo > 0 && i.carimbo < 0xffffffffffff);
+    if (Number(d.qtd) > 0 && lidas.length >= Number(d.qtd)) {
+      const vivos = lidas.map((i) => BigInt(i.carimbo));
+      await this.prisma.$executeRaw`
+        UPDATE rele_oscilografias SET status = 'erro', erro = 'Não está mais na memória do relé (posição reaproveitada por gravação nova)', updated_at = now()
+        WHERE rele_equipamento_id = ${f.rele.releId}::bpchar AND status = 'pendente' AND NOT (carimbo = ANY(${vivos}::bigint[]))`;
+    }
     // Mais nova primeiro (maior carimbo), na frente do que já estava na fila: o trip de agora chega antes.
     novas.sort((a, b) => b.carimbo - a.carimbo);
     f.pendentes.unshift(...novas.map((x) => x.id));
