@@ -266,8 +266,20 @@ export class ReleOscilografiaService implements OnModuleInit, OnModuleDestroy {
     // Grava a config de disparo e a quantidade (diagnóstico na tela/doc).
     this.ultimaLista.set(f.rele.releId, { em: new Date().toISOString(), qtd: Number(d.qtd), hab: Number(d.hab), trip: Number(d.trip), part: Number(d.part), itens });
     const novas: Array<{ id: string; carimbo: number }> = [];
+    // Marco "baixar a partir de" (rele_oscilografia_config): gravação mais antiga não vira linha nova.
+    const desde = (await this.prisma.$queryRaw<Array<{ d: Date | null }>>`
+      SELECT baixar_desde AS d FROM rele_oscilografia_config WHERE rele_equipamento_id = ${f.rele.releId}::bpchar`
+      .catch(() => []))[0]?.d ?? null;
     for (const it of itens) {
       if (!it.ok || it.carimbo === 0 || it.carimbo >= 0xffffffffffff) continue;
+      if (desde) {
+        const h = this.horaDe(f.rele, it.carimbo);
+        if (h && new Date(h).getTime() < desde.getTime()) {
+          const existe = await this.prisma.$queryRaw<Array<{ id: string }>>`
+            SELECT id FROM rele_oscilografias WHERE rele_equipamento_id = ${f.rele.releId}::bpchar AND carimbo = ${BigInt(it.carimbo)}`;
+          if (!existe.length) continue;
+        }
+      }
       const rows = await this.prisma.$queryRaw<Array<{ id: string; status: string; tentativas: number }>>`
         INSERT INTO rele_oscilografias (id, rele_equipamento_id, ton_equipamento_id, device, addr, catalog_id, carimbo, ts_inicio, idx, regs, status)
         VALUES (${randomBytes(13).toString('hex')}, ${f.rele.releId}, ${f.rele.tonId}, ${f.rele.dev}, ${f.rele.addr}, ${f.rele.catalogId},
