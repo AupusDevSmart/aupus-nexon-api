@@ -2727,7 +2727,11 @@ export class MqttService extends EventEmitter implements OnModuleInit, OnModuleD
     dados: any,
     qualidade: string,
   ) {
-    if (dados && typeof dados === 'object') this.ultimaMensagem.set(equipamentoId.trim(), { dados, em: new Date() });
+    // Mescla com a anterior: um frame parcial (só os campos que mudaram) não apaga a proteção atuada.
+    if (dados && typeof dados === 'object') {
+      const k = equipamentoId.trim();
+      this.ultimaMensagem.set(k, { dados: { ...(this.ultimaMensagem.get(k)?.dados ?? {}), ...dados }, em: new Date() });
+    }
     let buffer = this.buffers.get(equipamentoId);
 
     if (!buffer) {
