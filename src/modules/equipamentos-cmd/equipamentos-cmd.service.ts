@@ -402,7 +402,7 @@ export class EquipamentosCmdService {
     // 1c. Intertravamento do disjuntor/relé de proteção (NEXON-217): Reset remoto bloqueado até a
     // validação, reset nunca em saída de fechamento e Fechar só com o relé normal. Na bancada (sim)
     // só vale o mapeamento suspeito: é lá que o reset é validado com o relé em trip.
-    const trava = await this.verificarIntertravamento(eqId, codigoTipo, pId, ponto.nome, rele?.relayEquipId ?? null);
+    const trava = await this.verificarIntertravamento(eqId, codigoTipo, pId, ponto.nome, !!rele, rele?.relayEquipId ?? null);
     if (trava && (!sim || trava.code === 'RELE_MAPEAMENTO_SUSPEITO')) {
       this.logger.warn(`[acionar-ponto] ${equipamento.nome} · ${ponto.nome} BLOQUEADO ${trava.code} user=${user?.id ?? '-'}`);
       await this.registrarComando(
@@ -874,10 +874,12 @@ export class EquipamentosCmdService {
     codigoTipo: string,
     pontoId: string,
     nomePonto: string,
+    /** Ponto mapeado num relé (resolveReleBo), mesmo sem o equipamento do relé identificado. */
+    pontoNoRele: boolean,
     relayEquipIdDoPonto: string | null,
   ): Promise<BloqueioIntertravamento | null> {
     const ehDj = /DISJUNTOR/.test(codigoTipo);
-    if (!ehDj && !relayEquipIdDoPonto) return null;
+    if (!ehDj && !pontoNoRele) return null;
     // Só reset e fechar passam pelas travas (Abrir e outros só pelo mapeamento suspeito).
     let saidas: Array<{ ponto_id: string; nome: string; fonte_tipo: string; fonte: string; saida: string | null; bo_id: string | null }> = [];
     try {
@@ -905,10 +907,14 @@ export class EquipamentosCmdService {
       .filter((r) => r.ponto_id !== pontoId && (ehFechar(r.nome) || ehFechar(r.bo_id)))
       .map(saidaDe)
       .filter((x): x is string => !!x);
+    // Relé do próprio ponto; senão o único relé ligado ao DJ. Mais de um candidato = não sabe qual ler.
+    const candidatos = [...new Set(saidas.filter((r) => r.fonte_tipo.startsWith('modbus_')).map((r) => r.fonte))];
     const relayEquipId =
-      relayEquipIdDoPonto ?? saidas.find((r) => r.fonte_tipo.startsWith('modbus_'))?.fonte ?? null;
+      relayEquipIdDoPonto ?? (meu?.fonte_tipo === 'modbus_bo' ? meu.fonte : candidatos.length === 1 ? candidatos[0] : null);
+    const temRele = pontoNoRele || candidatos.length > 0;
 
-    let leitura: { dados: Record<string, unknown>; em: Date } | null | undefined;
+    // undefined = DJ sem relé nenhum (segue as travas de antes); null = tem relé mas não deu para ler → trava.
+    let leitura: { dados: Record<string, unknown>; em: Date } | null | undefined = temRele ? null : undefined;
     if (relayEquipId && ehFechar(nomePonto)) {
       const mem = this.mqtt.ultimaLeitura(relayEquipId);
       const rows = await this.prisma.$queryRaw<Array<{ dados: Record<string, unknown>; em: Date }>>`
