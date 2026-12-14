@@ -1,5 +1,6 @@
 import { BadRequestException, ForbiddenException, Injectable, Logger, NotFoundException, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { Interval } from '@nestjs/schedule';
+import { OnEvent } from '@nestjs/event-emitter';
 import { randomBytes } from 'crypto';
 import { PrismaService, PermissionScopeService, ScopedUser } from '@/core';
 import { isGlobal, papelCanonico } from '@/core/modules/auth/papeis';
@@ -53,7 +54,10 @@ interface Fila {
 
 const ESPERA_LISTA_MS = 90_000;
 const PARADO_MS = 120_000;
-const AUTO_MS = 15 * 60_000;
+// Busca é por EVENTO (proteção atuou → baixa ~1 min depois) ou pelo botão "Baixar do relé".
+// A varredura periódica só pega o que não vira alarme (partida sem trip, disparo pelo painel).
+const AUTO_MS = Math.max(1, Number(process.env.RELE_OSC_VARREDURA_H) || 6) * 3600_000;
+const POS_EVENTO_MS = 60_000; // o relé termina de gravar os ciclos pós-falta antes de listar
 const MAX_TENTATIVAS = 3;
 
 @Injectable()
@@ -62,6 +66,7 @@ export class ReleOscilografiaService implements OnModuleInit, OnModuleDestroy {
   private readonly filas = new Map<string, Fila>();             // releId → fila
   private readonly porTon = new Map<string, { em: number; rele: Rele | null }>(); // `${ton}|${dev}|${addr}`
   private ultimoAuto = 0;
+  private readonly aposEvento = new Map<string, NodeJS.Timeout>(); // releId → busca agendada
 
   constructor(
     private readonly prisma: PrismaService,
@@ -72,9 +77,38 @@ export class ReleOscilografiaService implements OnModuleInit, OnModuleDestroy {
 
   onModuleInit() {
     this.mqtt.setOscHook((tonId, dados) => this.receber(tonId, dados));
+    // Download interrompido por restart da API fica 'baixando' sem dono → volta para a fila.
+    this.prisma.$executeRaw`UPDATE rele_oscilografias SET status = 'pendente', updated_at = now() WHERE status = 'baixando'`
+      .catch((e: Error) => this.logger.warn(`[osc] boot: ${e.message}`));
   }
   onModuleDestroy() {
     for (const f of this.filas.values()) f.esperaLista.splice(0).forEach((r) => r(null));
+    for (const t of this.aposEvento.values()) clearTimeout(t);
+    this.aposEvento.clear();
+  }
+
+  /**
+   * Proteção do relé atuou (alarme aberto pelo ProtecaoReleAlarmeService) → lista a memória ~1 min
+   * depois e baixa o que for novo. Várias funções atuando juntas (59 A/B/C…) viram uma busca só.
+   */
+  @OnEvent('rele.protecao_atuada')
+  aoAtuarProtecao(ev: { releId?: string; codigo?: string }) {
+    const releId = String(ev?.releId ?? '').trim();
+    if (!releId || this.aposEvento.has(releId) || process.env.RELE_OSC_AUTO === 'off') return;
+    this.aposEvento.set(releId, setTimeout(() => {
+      this.aposEvento.delete(releId);
+      this.buscarAposEvento(releId).catch((e) => this.logger.warn(`[osc] busca pós-evento ${releId}: ${(e as Error).message}`));
+    }, POS_EVENTO_MS));
+  }
+
+  private async buscarAposEvento(releId: string) {
+    if (!this.mqtt.isConnected()) return;
+    const rele = await this.resolver(releId).catch(() => null);
+    if (!rele) return;                                   // relé sem oscilografia no catálogo
+    const f = this.fila(rele);
+    if (f.atual) return;                                 // já baixando: a fila segue sozinha
+    this.logger.log(`[osc] ${rele.nome}: proteção atuou — lendo a memória do relé`);
+    await this.listar(f, undefined, true);
   }
 
   // ------------------------------------------------------------------ resolução
@@ -335,9 +369,9 @@ export class ReleOscilografiaService implements OnModuleInit, OnModuleDestroy {
   }
 
   /**
-   * A cada 15 min, lista a memória dos relés com oscilografia e baixa o que for novo (trip de
-   * madrugada chega sozinho). TON sem o firmware novo responde unknown_cmd → 6 h sem tentar.
-   * Desliga com RELE_OSC_AUTO=off.
+   * Varredura de segurança (padrão 6 h, RELE_OSC_VARREDURA_H): lista a memória dos relés com
+   * oscilografia e baixa o que for novo — pega gravação que não abriu alarme (partida sem trip).
+   * TON sem o firmware novo responde unknown_cmd → 6 h sem tentar. Desliga com RELE_OSC_AUTO=off.
    */
   private async auto() {
     if (process.env.RELE_OSC_AUTO === 'off' || Date.now() - this.ultimoAuto < AUTO_MS || !this.mqtt.isConnected()) return;
@@ -434,6 +468,10 @@ export class ReleOscilografiaService implements OnModuleInit, OnModuleDestroy {
     const rele = await this.releDoUsuario(equipamentoId, user);
     const f = this.fila(rele);
     if (f.atual) return { iniciado: false, motivo: 'Já está baixando uma oscilografia deste relé.', baixando: f.atual.idx, na_fila: f.pendentes.length };
+    // Pedido explícito: o que tinha desistido (erro) ganha novas tentativas.
+    await this.prisma.$executeRaw`
+      UPDATE rele_oscilografias SET status = 'pendente', tentativas = 0, erro = NULL, updated_at = now()
+      WHERE TRIM(rele_equipamento_id) = ${rele.releId} AND status = 'erro'`;
     const antes = new Set(f.pendentes);
     const itens = await this.listar(f, user);
     if (!itens) throw new BadRequestException('A TON não devolveu a lista de oscilografias do relé (sem resposta em 90 s).');

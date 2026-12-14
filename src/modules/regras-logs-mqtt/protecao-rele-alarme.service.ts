@@ -1,4 +1,5 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable, Logger, Optional } from '@nestjs/common';
+import { EventEmitter2 } from '@nestjs/event-emitter';
 import { Interval } from '@nestjs/schedule';
 import { PrismaService } from '@/core';
 
@@ -70,7 +71,7 @@ export class ProtecaoReleAlarmeService {
   private readonly logger = new Logger('ProtecaoReleAlarme');
   private rodando = false;
 
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(private readonly prisma: PrismaService, @Optional() private readonly events?: EventEmitter2) {}
 
   @Interval(30_000)
   async tick() {
@@ -128,6 +129,8 @@ export class ProtecaoReleAlarmeService {
         },
       });
       this.logger.warn(`[protecao-rele] alarme aberto: ${nome} ${p.nome}${fases}`);
+      // Proteção atuou → o relé gravou oscilografia: avisa quem baixa (rele-oscilografia).
+      this.events?.emit('rele.protecao_atuada', { releId: id, codigo: p.codigo });
     }
     for (const [chave, a] of abertos) {
       const [eq, codigo] = chave.split('|');

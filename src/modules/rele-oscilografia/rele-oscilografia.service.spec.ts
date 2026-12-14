@@ -42,7 +42,8 @@ function montar() {
     }),
     $executeRaw: jest.fn(async (s: TemplateStringsArray, ...v: any[]) => {
       const q = s.join('?');
-      if (q.includes("SET status = 'baixando'")) { const r = linhas.get(v[0]); r.status = 'baixando'; r.tentativas++; }
+      if (q.includes("AND status = 'erro'")) { for (const r of linhas.values()) if (r.status === 'erro') Object.assign(r, { status: 'pendente', tentativas: 0 }); }
+      else if (q.includes("SET status = 'baixando'")) { const r = linhas.get(v[0]); r.status = 'baixando'; r.tentativas++; }
       else if (q.includes("SET status = 'completa', dados")) { const r = linhas.get(v[2]); r.status = 'completa'; r.dados = v[0]; }
       else if (q.includes("SET status = 'pendente'") && q.includes("status = 'baixando'")) { const r = linhas.get(v[0]); if (r?.status === 'baixando') r.status = 'pendente'; }
       else if (q.includes('INSERT INTO rele_oscilografias')) {
@@ -140,9 +141,35 @@ describe('oscilografia — fluxo do download', () => {
     try {
       const m = montar();
       const p = m.svc.baixarDoRele('dj-1');
-      await Promise.resolve(); await Promise.resolve();
+      for (let i = 0; i < 10; i++) await Promise.resolve();
       jest.advanceTimersByTime(91_000);
       await expect(p).rejects.toThrow(/não devolveu a lista/);
+    } finally { jest.useRealTimers(); }
+  });
+
+  it('"Baixar do relé" dá nova chance ao que tinha desistido (erro)', async () => {
+    const m = montar();
+    m.linhas.set('osX', { id: 'osX', carimbo: CAR_A, idx: 0, regs: REGS, status: 'erro', tentativas: 3 });
+    const p = m.svc.baixarDoRele('dj-1');
+    await m.tick();
+    await m.enviar({ osc: 'lista', itens: [itemDe(0, CAR_A)] });
+    await p; await m.tick();
+    expect(m.linhas.get('osX').status).toBe('baixando');
+    expect(m.comandos[1]).toBe('osc ler 1 0');
+  });
+
+  it('proteção atuou: lista a memória 1 min depois, uma vez só por relé', async () => {
+    jest.useFakeTimers();
+    try {
+      const m = montar();
+      m.svc.aoAtuarProtecao({ releId: 'rele-1', codigo: '59' });
+      m.svc.aoAtuarProtecao({ releId: 'rele-1', codigo: '59a' });
+      jest.advanceTimersByTime(59_000);
+      expect(m.comandos).toEqual([]);
+      jest.advanceTimersByTime(2_000);
+      for (let i = 0; i < 10; i++) await Promise.resolve();
+      expect(m.comandos).toEqual(['osc lista 1']);
+      m.svc.onModuleDestroy();
     } finally { jest.useRealTimers(); }
   });
 });
