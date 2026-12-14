@@ -174,7 +174,7 @@ describe('cabine (disjuntor)', () => {
       [], ctx,
     );
     const desl = evs.find((e) => e.categoria === 'parada_automatica')!;
-    expect(desl.titulo).toBe('Desligamento automático · Salto vetorial (oscilação da rede)');
+    expect(desl.titulo).toBe('Desligamento automático · Oscilação de potência (78)');
     expect(desl.origem).toBe('Proteção do relé');
     expect(desl.etiqueta?.tom).toBe('ok');
     const rearme = evs.find((e) => e.id === 'dj:r1')!;
@@ -195,6 +195,10 @@ describe('cabine (disjuntor)', () => {
   });
 
   it('código sem tradução: texto genérico', () => {
+    // NEXON-212: proteção atuada leva o número ANSI; texto do driver com o número não duplica
+    expect(motivoProtecoes([{ id: 'p', em: t('10:00:00'), codigo: '59', fases: ['A', 'B'], normalizado_em: null }], null).texto).toBe('Sobretensão (59) nas fases A e B');
+    expect(motivoProtecoes([{ id: 'p', em: t('10:00:00'), codigo: '78', fases: [], normalizado_em: null }], null).texto).toBe('Oscilação de potência (78)');
+    expect(motivoProtecoes([{ id: 'p', em: t('10:00:00'), codigo: '59', fases: [], normalizado_em: null }], { '59': { texto: 'Tensão alta (59)' } }).texto).toBe('Tensão alta (59)');
     expect(motivoProtecoes([{ id: 'x', em: t('10:00:00'), codigo: 'zz9', fases: [], normalizado_em: null }], null)).toEqual({ texto: 'Evento do relé sem descrição', semTraducao: true, painel: false });
   });
 });
