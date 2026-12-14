@@ -14,8 +14,9 @@
  *
  * Ordem de decisão (o que não está no manual vem do decodificador do relé, osc-decoder.ts):
  *  - formato dos 12 bits: `formato_amostra` → `escala.formato` do catálogo → o que deixa a onda contínua;
- *  - escala por canal: `escala.fatores` do catálogo → 1/128 × RTC/RTP (RTC/RTP conhecidos) →
- *    estimada pela leitura do relé no mesmo minuto → 1/128 × 1;
+ *  - escala por canal: `escala.fatores` do catálogo → estimada pela leitura do relé no mesmo minuto
+ *    (levada ao primário com RTC/RTP se a leitura era secundária) → 1/128 × RTC/RTP (`escala: manual`,
+ *    não confere com a gravação real de 12/12/2026 — ver o comentário em `fator`);
  *  - relógio: carimbos plausíveis e crescentes (hora de parede do relé, Brasília; `relogio_utc: true`
  *    se o relé estiver em UTC); senão `inicio` = disparo − início da falta;
  *  - nome dos bits: `bits` do catálogo → tabela do objeto 01 abaixo;
@@ -151,6 +152,7 @@ export const DEFAULTS_URP6000: ConfigOscilografia = {
   relacoes_conhecidas: false,
   formato_amostra: 'auto',
   canal_terra: false,
+  canal_vs: false,
   validado_em_bancada: false,
   relogio_utc: false,
   bit_52: 6,
@@ -205,38 +207,50 @@ export const pextronUrp6000: DriverOscilografia = {
     const fmt = formatoEfetivo(cfg, brutos);
     const contagens = (off: number) => Array.from({ length: n }, (_, i) => amostra12(regs[i * rpa + off], fmt));
 
-    // Escala por canal: catálogo → 1/128 × RTC/RTP → leitura do relé → 1/128 × 1.
+    // Escala por canal: catálogo → leitura do relé no mesmo minuto → 1/128 × RTC/RTP (manual DNP3).
+    // A leitura vem antes do 1/128: na 1ª gravação real (DJ-MED, 12/12/2026) VA tinha 355 contagens
+    // RMS com o relé lendo 126,6 V secundários (0,357 V/contagem), e 1/128 daria 2,8 V. O 1/128 fica
+    // como último recurso, marcado `manual` (o COMTRADE leva contagens nesses canais).
     const tel = meta?.telemetria ?? {};
-    const fator = (id: string, cont: number[], manual: number): number => {
+    const telSecundaria = meta?.telemetria_primaria === false;
+    const fator = (id: string, cont: number[], manual: number, relacao: number): { k: number; escala: 'catalogo' | 'telemetria' | 'manual' } => {
       const cat = Number(cfg.escala?.fatores?.[id]);
-      if (Number.isFinite(cat) && cat > 0) return cat;
-      if (cfg.relacoes_conhecidas) return manual;
+      if (Number.isFinite(cat) && cat > 0) return { k: cat, escala: 'catalogo' };
       const t = Number(tel[id]);
       const r = rms(cont.slice(0, apc));
-      if (Number.isFinite(t) && t > 0 && r >= 20) return t / r;
-      return manual;
+      // Leitura referida ao secundário (sem `_rel`): × RTC/RTP para chegar ao primário.
+      if (Number.isFinite(t) && t > 0 && r >= 20) return { k: (t * (telSecundaria ? relacao : 1)) / r, escala: 'telemetria' };
+      return { k: manual, escala: 'manual' };
     };
-    const canal = (id: string, off: number, manual: number, div = 1) => {
+    const canal = (id: string, nome: string, fase: string, unidade: string, off: number, manual: number, relacao: number, div = 1): CanalAnalogico => {
       const cont = contagens(off);
-      const k = fator(id, cont, manual) / div;
-      return cont.map((x) => arred(x * k));
+      const { k, escala } = fator(id, cont, manual, relacao);
+      const kk = k / div;
+      return { id: nome, fase, unidade, amostras: cont.map((x) => arred(x * kk)), escala, fator: kk, contagens: cont };
     };
     const kI = cfg.escala_corrente * cfg.rtc;
     const kIg = cfg.escala_corrente * cfg.rtc_terra;
     const kV = cfg.escala_tensao * cfg.rtp;
-    const va = canal('va', lay.VA, kV, 1000), vb = canal('vb', lay.VB, kV, 1000), vc = canal('vc', lay.VC, kV, 1000);
-    const ia = canal('ia', lay.IA, kI), ib = canal('ib', lay.IB, kI), ic = canal('ic', lay.IC, kI);
-    const iN = ia.map((x, i) => arred(x + ib[i] + ic[i]));
-    const analogicos: CanalAnalogico[] = [
-      { id: 'VA', fase: 'A', unidade: 'kV', amostras: va },
-      { id: 'VB', fase: 'B', unidade: 'kV', amostras: vb },
-      { id: 'VC', fase: 'C', unidade: 'kV', amostras: vc },
-      { id: 'IA', fase: 'A', unidade: 'A', amostras: ia },
-      { id: 'IB', fase: 'B', unidade: 'A', amostras: ib },
-      { id: 'IC', fase: 'C', unidade: 'A', amostras: ic },
-      { id: 'IN', fase: 'N', unidade: 'A', amostras: iN, calculado: true },
-    ];
-    if (cfg.canal_terra) analogicos.push({ id: 'IG', fase: 'N', unidade: 'A', amostras: canal('id', lay.ID, kIg) });
+    const va = canal('va', 'VA', 'A', 'kV', lay.VA, kV, cfg.rtp, 1000);
+    const vb = canal('vb', 'VB', 'B', 'kV', lay.VB, kV, cfg.rtp, 1000);
+    const vc = canal('vc', 'VC', 'C', 'kV', lay.VC, kV, cfg.rtp, 1000);
+    const ia = canal('ia', 'IA', 'A', 'A', lay.IA, kI, cfg.rtc);
+    const ib = canal('ib', 'IB', 'B', 'A', lay.IB, kI, cfg.rtc);
+    const ic = canal('ic', 'IC', 'C', 'A', lay.IC, kI, cfg.rtc);
+    const fases = [ia, ib, ic];
+    // IN = IA + IB + IC. Contagens somadas só fazem sentido com o mesmo fator nas três fases.
+    const mesmoFator = fases.every((c) => c.fator === ia.fator);
+    const iN: CanalAnalogico = {
+      id: 'IN', fase: 'N', unidade: 'A', calculado: true,
+      amostras: ia.amostras.map((x, i) => arred(x + ib.amostras[i] + ic.amostras[i])),
+      escala: fases.some((c) => c.escala === 'manual') ? 'manual' : fases.some((c) => c.escala === 'telemetria') ? 'telemetria' : 'catalogo',
+      ...(mesmoFator ? { fator: ia.fator, contagens: ia.contagens!.map((x, i) => x + ib.contagens![i] + ic.contagens![i]) } : {}),
+    };
+    const analogicos: CanalAnalogico[] = [va, vb, vc, ia, ib, ic, iN];
+    if (cfg.canal_terra) analogicos.push(canal('id', 'IG', 'N', 'A', lay.ID, kIg, cfg.rtc_terra));
+    // VS (tensão de sincronismo, REG VAS): só quando há sinal (RMS ≥ 20 contagens) ou o catálogo pede.
+    const vsCont = contagens(lay.VAS);
+    if (cfg.canal_vs === true || rms(vsCont) >= 20) analogicos.push(canal('vs', 'VS', '', 'kV', lay.VAS, kV, cfg.rtp, 1000));
 
     // Digitais: 52 sempre; trip/partida que acenderam; demais (inclusive pontos fora da tabela) só se
     // mudaram no registro. Nome do catálogo (`bits`) ganha da tabela.
@@ -271,7 +285,7 @@ export const pextronUrp6000: DriverOscilografia = {
     // a 1ª mudança de bit (regra do decodificador do relé).
     if (inicioFalta === null) {
       let melhor: number | null = null;
-      for (const fase of [ia, ib, ic]) {
+      for (const { amostras: fase } of fases) {
         const ref = rms(fase.slice(0, apc));
         const maxAbs = fase.reduce((m, x) => Math.max(m, Math.abs(x)), 0);
         const lim = ref > 1e-9 ? 2 * ref : 0.1 * maxAbs;

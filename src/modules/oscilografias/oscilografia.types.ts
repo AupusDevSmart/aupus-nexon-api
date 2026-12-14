@@ -20,6 +20,16 @@ export interface CanalAnalogico {
   amostras: number[];
   /** true = calculado pela API (ex.: IN = IA + IB + IC), não medido pelo relé. */
   calculado?: boolean;
+  /**
+   * De onde veio a escala contagem → unidade: `catalogo` (fatores do catálogo), `telemetria` (RMS do
+   * 1º ciclo × leitura do relé no mesmo minuto) ou `manual` (1/128 × RTC/RTP do DNP3, ainda não
+   * conferido contra a oscilografia). Sem o campo = escala confiável (canal montado à mão/teste).
+   */
+  escala?: 'catalogo' | 'telemetria' | 'manual';
+  /** Unidade do canal por contagem do relé (`amostras[i] ≈ contagens[i] × fator`). */
+  fator?: number;
+  /** Contagens do relé (inteiros com sinal). Uso interno (COMTRADE); fora da resposta de /dados. */
+  contagens?: number[];
 }
 
 /** Canal digital: 0/1 por amostra. */

@@ -29,6 +29,8 @@ export interface ConfigOscilografia {
   formato_amostra: FormatoAmostra12;
   /** Inclui o canal medido do sensor de terra (corrente D) como `IG`. */
   canal_terra: boolean;
+  /** Inclui a tensão de sincronismo (VAS) como `VS` mesmo sem sinal (com sinal ela entra sozinha). */
+  canal_vs?: boolean;
   validado_em_bancada: boolean;
   /** Relé grava cada registrador da janela com os bytes trocados (URP6000, conferido em campo). */
   bytes_invertidos?: boolean;
@@ -44,6 +46,11 @@ export interface MetaDecodificacao {
   disparoEm?: Date | null;
   /** Leitura do relé perto da gravação ({ia, va, …} no primário): estimativa de escala sem RTC/RTP. */
   telemetria?: Record<string, number | null | undefined>;
+  /**
+   * false = a leitura está no SECUNDÁRIO (sem o marcador `_rel` de aplicarRelacoesRele: firmware sem
+   * RTC/RTP ou leitura anterior a 14/12/2026); o driver multiplica por RTC/RTP. Omitido = primário.
+   */
+  telemetria_primaria?: boolean;
 }
 
 export interface DriverOscilografia {

@@ -3,7 +3,7 @@ import { PrismaModule } from '@/core';
 import { MqttModule } from '../../shared/mqtt/mqtt.module';
 import { ReleOscilografiaModule } from '../rele-oscilografia/rele-oscilografia.module';
 import { OscilografiaAquisicaoService } from './aquisicao/aquisicao.service';
-import { OscilografiasController } from './oscilografias.controller';
+import { OscilografiasController, ReleOscilografiaComtradeController } from './oscilografias.controller';
 import { OscilografiasService } from './oscilografias.service';
 
 /**
@@ -14,7 +14,7 @@ import { OscilografiasService } from './oscilografias.service';
  */
 @Module({
   imports: [PrismaModule, MqttModule, ReleOscilografiaModule],
-  controllers: [OscilografiasController],
+  controllers: [OscilografiasController, ReleOscilografiaComtradeController],
   providers: [OscilografiasService, OscilografiaAquisicaoService],
   exports: [OscilografiasService, OscilografiaAquisicaoService],
 })

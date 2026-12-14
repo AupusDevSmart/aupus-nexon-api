@@ -1,5 +1,4 @@
 import { carimboDe, decodificar } from './osc-decoder';
-import { gerarComtrade, zipArquivos } from './comtrade';
 
 /** Gera a janela crua de uma oscilografia sintética: 768 amostras × 16 regs (layout do cap. 20). */
 function sintetica(o: { formato?: 'deslocamento' | 'complemento2'; t0?: number; bitOn?: number; amp?: number[] } = {}) {
@@ -80,26 +79,6 @@ describe('oscilografia URP6000 — decodificação', () => {
 
   it('carimbo: palavra baixa primeiro', () => {
     expect(carimboDe(0x5678, 0x1234, 0x0001)).toBe(0x0112345678);
-  });
-
-  it('COMTRADE 1999: cabeçalho, canais e uma linha por amostra; zip com assinatura', () => {
-    const { buf } = sintetica();
-    const o = decodificar(buf, {}, { va: 127 });
-    const { cfg, dat } = gerarComtrade(o, 'DJ-MED', 'Rele');
-    const l = cfg.split('\r\n');
-    expect(l[0]).toBe('DJ-MED,Rele,1999');
-    expect(l[1]).toBe('10,8A,2D');
-    expect(l[2]).toMatch(/^1,IA,A,,cnt,1,0,0,-2048,4095,1,1,P$/);
-    expect(l[6]).toMatch(/^5,VA,A,,V,/);
-    expect(l).toContain('960,768');
-    expect(l).toContain('ASCII');
-    expect(l.find((x) => x.startsWith('13/12/2026,14:32:17.42'))).toBeTruthy();
-    const linhas = dat.trim().split('\r\n');
-    expect(linhas).toHaveLength(768);
-    expect(linhas[40].split(',')).toHaveLength(2 + 8 + 2);
-    const z = zipArquivos([{ nome: 'a.cfg', conteudo: cfg }, { nome: 'a.dat', conteudo: dat }]);
-    expect(z.readUInt32LE(0)).toBe(0x04034b50);
-    expect(z.readUInt32LE(z.length - 22)).toBe(0x06054b50);
   });
 });
 

@@ -140,17 +140,28 @@ describe('driver Pextron URP6000', () => {
     expect(forcado[4]).not.toBeCloseTo(a[4], 2);
   });
 
-  it('escala: fatores do catálogo > RTC/RTP > leitura do relé', () => {
+  it('escala: fatores do catálogo > leitura do relé > 1/128 × RTC/RTP (manual)', () => {
     const regs = sintetico({});
     const semRel = mesclarConfig(pextronUrp6000, {});
     expect(semRel.relacoes_conhecidas).toBe(false);
     // RMS do 1º ciclo de IA = 100/√2 contagens; leitura do relé 50 A → 50 / 70,71 A por contagem
-    const tel = pextronUrp6000.decodificar(regs, semRel, { telemetria: { ia: 50 } }).analogicos[3].amostras;
-    expect(tel[4]).toBeCloseTo((100 * 50) / (100 / Math.SQRT2), 0); // amostras inteiras: RMS ≈ 70,6
-    const comRel = pextronUrp6000.decodificar(regs, mesclarConfig(pextronUrp6000, {}, { rtc: 40 }), { telemetria: { ia: 50 } }).analogicos[3].amostras;
-    expect(comRel[4]).toBeCloseTo((100 * 40) / 128, 3);
-    const cat = pextronUrp6000.decodificar(regs, mesclarConfig(pextronUrp6000, { escala: { fatores: { ia: 0.5 } } }, { rtc: 40 })).analogicos[3].amostras;
-    expect(cat[4]).toBeCloseTo(50, 3);
+    const tel = pextronUrp6000.decodificar(regs, semRel, { telemetria: { ia: 50 } }).analogicos[3];
+    expect(tel.amostras[4]).toBeCloseTo((100 * 50) / (100 / Math.SQRT2), 0); // amostras inteiras: RMS ≈ 70,6
+    expect(tel.escala).toBe('telemetria');
+    const comRel = mesclarConfig(pextronUrp6000, {}, { rtc: 40 });
+    // RTC conhecido não passa na frente da leitura (o 1/128 não confere com a gravação real de 12/12)
+    const ambos = pextronUrp6000.decodificar(regs, comRel, { telemetria: { ia: 50 } }).analogicos[3];
+    expect(ambos.amostras[4]).toBeCloseTo(tel.amostras[4], 3);
+    // leitura no secundário (sem `_rel`): × RTC
+    const sec = pextronUrp6000.decodificar(regs, comRel, { telemetria: { ia: 50 }, telemetria_primaria: false }).analogicos[3];
+    expect(sec.amostras[4]).toBeCloseTo(tel.amostras[4] * 40, 1);
+    const manual = pextronUrp6000.decodificar(regs, comRel).analogicos[3];
+    expect(manual.amostras[4]).toBeCloseTo((100 * 40) / 128, 3);
+    expect(manual.escala).toBe('manual');
+    expect(manual.contagens![4]).toBe(100);
+    const cat = pextronUrp6000.decodificar(regs, mesclarConfig(pextronUrp6000, { escala: { fatores: { ia: 0.5 } } }, { rtc: 40 }), { telemetria: { ia: 50 } }).analogicos[3];
+    expect(cat.amostras[4]).toBeCloseTo(50, 3);
+    expect(cat.escala).toBe('catalogo');
   });
 
   it('nome do bit do catálogo ganha; bit fora da tabela só entra se mudou', () => {
