@@ -25,7 +25,13 @@ function montar(opts: { topico?: string | null; linha?: any; env?: Record<string
   let linha: any = opts.linha ? { revogada: false, ...opts.linha } : null;
   const executeRaw = jest.fn().mockImplementation((sql: TemplateStringsArray, ...v: any[]) => {
     const q = sql.join('?');
-    if (q.includes('INSERT')) {
+    if (q.includes('pendente_usuario = ?')) {
+      if (linha && !linha.pendente_usuario && linha.troca_pedida) {
+        linha = { ...linha, pendente_usuario: v[0], pendente_senha_cifrada: v[1], pendente_hash: v[2] };
+        return Promise.resolve(1);
+      }
+      return Promise.resolve(0);
+    } else if (q.includes('INSERT')) {
       if (!linha) linha = { usuario: v[1], senha_cifrada: v[2], topico_base: v[4], topico_anterior: null, revogada: false };
     } else if (q.includes('senha_cifrada =')) {
       if (linha && linha.senha_cifrada === v[v.length - 1]) linha = { ...linha, senha_cifrada: v[1], topico_base: v[5], revogada: false };
@@ -195,6 +201,63 @@ describe('MqttCredenciaisService.injetar', () => {
     const { svc } = montar({ topico: 'AUPUS/GO/SEDE RELE' });
     const r = await svc.injetar('T1aaaaaa', { 'include/config.h': CONFIG_H.replace('SEDE/RELE', 'SEDE RELE') });
     expect(r.credencial.status).toBe('topico_invalido');
+  });
+});
+
+describe('MqttCredenciaisService troca de senha (NEXON-222)', () => {
+  const files = { 'include/config.h': CONFIG_H };
+  async function credencialAtual() {
+    const p = montar();
+    const r = await p.svc.injetar('T1aaaaaa', files);
+    return { senha: r.credencial.senha!, cifrada: valores(p.executeRaw)[2] };
+  }
+
+  it('troca pedida: firmware sai com usuário e senha novos (pendente), a atual segue no banco', async () => {
+    const { senha, cifrada } = await credencialAtual();
+    const { svc, linhaAtual } = montar({ linha: {
+      usuario: 'ton-t1aaaaaa', senha_cifrada: cifrada, topico_base: 'AUPUS/GO/SEDE/RELE', topico_anterior: null, geracao: 1, troca_pedida: true,
+    } });
+    const r = await svc.injetar('T1aaaaaa', files);
+    expect(r.credencial).toMatchObject({ status: 'ok', usuario: 'ton-t1aaaaaag2', pendente: true, mudanca: 'senha_pendente' });
+    expect(r.credencial.senha).not.toBe(senha);
+    expect(r.files['include/config.h']).toContain('"ton-t1aaaaaag2"');
+    expect(linhaAtual().usuario).toBe('ton-t1aaaaaa');
+    expect(linhaAtual().pendente_hash).toMatch(/^\$7\$101\$/);
+  });
+
+  it('pendente já existe (OTA anterior não confirmou): reaproveita, não gera outra', async () => {
+    const { cifrada } = await credencialAtual();
+    const p1 = montar({ linha: { usuario: 'ton-t1aaaaaa', senha_cifrada: cifrada, topico_base: 'AUPUS/GO/SEDE/RELE', geracao: 1, troca_pedida: true } });
+    const r1 = await p1.svc.injetar('T1aaaaaa', files);
+    const { svc, executeRaw } = montar({ linha: { ...p1.linhaAtual() } });
+    const r2 = await svc.injetar('T1aaaaaa', files);
+    expect(r2.credencial).toMatchObject({ usuario: 'ton-t1aaaaaag2', senha: r1.credencial.senha, pendente: true });
+    expect(r2.credencial.mudanca).toBeUndefined();
+    expect(executeRaw).not.toHaveBeenCalled();
+  });
+
+  it('sem troca pedida: segue com a atual', async () => {
+    const { senha, cifrada } = await credencialAtual();
+    const { svc } = montar({ linha: { usuario: 'ton-t1aaaaaa', senha_cifrada: cifrada, topico_base: 'AUPUS/GO/SEDE/RELE', geracao: 1, troca_pedida: false } });
+    const r = await svc.injetar('T1aaaaaa', files);
+    expect(r.credencial).toMatchObject({ usuario: 'ton-t1aaaaaa', senha });
+    expect(r.credencial.pendente).toBeUndefined();
+  });
+
+  it('broker: pendente entra junto da atual, com os mesmos tópicos', async () => {
+    const { svc } = montar({ creds: [{
+      id: 'T1aaaaaa', usuario: 'ton-t1aaaaaa', senha_hash: '$7$101$YQ==$Yg==', topico_base: 'AUPUS/GO/SEDE/RELE', topico_anterior: null,
+      pendente_usuario: 'ton-t1aaaaaag2', pendente_hash: '$7$101$Yw==$ZA==',
+    }] });
+    expect(await svc.listarParaBroker()).toEqual([
+      { usuario: 'ton-t1aaaaaa', hash: '$7$101$YQ==$Yg==', topicos: ['AUPUS/GO/SEDE/RELE'] },
+      { usuario: 'ton-t1aaaaaag2', hash: '$7$101$Yw==$ZA==', topicos: ['AUPUS/GO/SEDE/RELE'] },
+    ]);
+  });
+
+  it('usuário da geração n: ton-<id>g<n>', () => {
+    expect(usuarioMqttDaTon('T1aaaaaa', 1)).toBe('ton-t1aaaaaa');
+    expect(usuarioMqttDaTon('T1aaaaaa', 3)).toBe('ton-t1aaaaaag3');
   });
 });
 
