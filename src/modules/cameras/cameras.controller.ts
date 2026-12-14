@@ -352,6 +352,12 @@ export class CamerasController {
     return this.cameras.criar(dto, user, cliente);
   }
 
+  @Get('do-equipamento/:equipamentoId')
+  @ApiOperation({ summary: 'NEXON-219: câmeras que mostram o equipamento [{ id, nome, online }] (escopo do equipamento)' })
+  doEquipamento(@Param('equipamentoId') equipamentoId: string, @CurrentUser() user?: Usuario) {
+    return this.cameras.doEquipamento(equipamentoId, user);
+  }
+
   @Get(':id/senha')
   @ApiOperation({ summary: 'Só admin: senha da câmera (para entrar na página dela na rede local). Audit camera_senha_vista' })
   senha(@Param('id') id: string, @CurrentUser() user?: Usuario, @Cliente() cliente?: ClienteInfo) {
@@ -382,7 +388,7 @@ export class CamerasController {
   }
 
   @Get(':id/stream')
-  @ApiOperation({ summary: 'Pede o vídeo ao vivo (HLS com ?token=); repetir a cada 60 s enquanto assiste' })
+  @ApiOperation({ summary: 'Pede o vídeo ao vivo (HLS com ?token=; webrtc_url com CAMERAS_WEBRTC=1); repetir a cada 60 s enquanto assiste' })
   stream(@Param('id') id: string, @CurrentUser() user?: Usuario) {
     return this.cameras.stream(id, user);
   }

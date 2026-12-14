@@ -27,9 +27,11 @@ monorepo mas nunca modeladas.
 | `auth_sessoes` | idem, sessões por aparelho | `.../2026-09-28_3-auth-sessoes.sql` |
 | `usuario_convites`, `usuario_unidade_permissoes` | idem, operadores | `.../2026-09-28_4-operadores-convites.sql` |
 | `pivo_config`, `pivo_programacoes` | idem, pivô | `.../2026-09-28_5-pivos.sql` |
-| `equipamentos_dados_dia`, `equipamentos_dados_dia_marca` | AupusNexOn — resumo diário dos gráficos de mês/ano (NEXON-28) | `.../2026-10-20d_equipamentos_dados_dia.sql` |
+| `equipamentos_dados_dia`, `equipamentos_dados_dia_marca` | AupusNexOn — resumo diário dos gráficos de mês/ano (NEXON-28); colunas `consumida_kwh`, `injetada_kwh`, `fluxo_leituras` do gráfico do DJ de semana/mês (NEXON-219) | `.../2026-10-20d_equipamentos_dados_dia.sql` e `2026-12-14d_equipamentos_dados_dia_fluxo.sql` |
 | `contas`, `conta_usuarios`, `conta_admin_plantas` | AupusNexOn — conta do cliente, membros e plantas do Administrador da conta (NEXON-152, ADR 0008) | `.../2026-11-30a_contas_usuarios.sql` |
 | `mqtt_credenciais` | AupusNexOn — usuário MQTT por TON (NEXON-208) | `.../2026-12-14_mqtt_credenciais.sql` |
+| `oscilografias` | AupusNexOn — oscilografias do relé ligadas ao trip do DJ (NEXON-219); acesso só por `$queryRaw`, JSON em `OSCILOGRAFIAS_STORAGE_DIR` | `.../2026-12-14b_oscilografias.sql` |
+| `cameras_equipamentos` | AupusNexOn — equipamentos que cada câmera mostra (câmera no comando do DJ, NEXON-219); acesso só por `$queryRaw`/`$executeRaw` | `.../2026-12-14c_cameras_equipamentos.sql` |
 | `iot_*` (7 tabelas) | `/var/www/iot_nexon/` — outro sistema | fora deste monorepo |
 
 Total: **28 tabelas** que o diff nao reconhece (15 levantadas em 2026-08-26 + 8 do AUPU-70 + 2 do NEXON-28 + 3 do NEXON-152).

@@ -1,8 +1,8 @@
 import { montarEventosPivo, tituloIrrigacao, type SeqPivo } from './montar-pivo';
-import { montarEventosDisjuntor, motivoProtecoes, type CmdDisjuntor } from './montar-disjuntor';
+import { montarEventosDisjuntor, motivoProtecoes, tituloTrip, type CmdDisjuntor } from './montar-disjuntor';
 import { montarEventosInversor, partesAjuste } from './montar-inversor';
 import { montarEventosAlertas } from './montar-alertas';
-import { motivoPivo, nomeDoAtor, passoPivo, polirLinhaDoTempo, semJargao, traduzirCodigoRele } from './traducao';
+import { completarMarcador, motivoPivo, nomeDoAtor, passoPivo, polirLinhaDoTempo, semJargao, traduzirCodigoRele } from './traducao';
 import { validateMapeamento } from '../iot-catalog/mapping-validation';
 import type { EventoHistorico } from './historico-eventos.types';
 
@@ -162,7 +162,7 @@ describe('cabine (disjuntor)', () => {
     expect(e.etiqueta?.texto).toBe('Disjuntor não mudou de posição');
   });
 
-  it('abertura com proteção = Desligamento automático com motivo traduzido, sem código', () => {
+  it('abertura com proteção = TRIP com motivo traduzido (NEXON-219)', () => {
     const evs = montarEventosDisjuntor(
       [cmd('r1', '12:14:43', 'DJ-MED · Reset')],
       [{ em: t('10:24:02'), fechado: false }],
@@ -174,7 +174,8 @@ describe('cabine (disjuntor)', () => {
       [], ctx,
     );
     const desl = evs.find((e) => e.categoria === 'parada_automatica')!;
-    expect(desl.titulo).toBe('Desligamento automático · Oscilação de potência (78)');
+    expect(desl.titulo).toBe('TRIP · Oscilação de potência (78)');
+    expect(desl.marcador).toBe('erro');
     expect(desl.origem).toBe('Proteção do relé');
     expect(desl.etiqueta?.tom).toBe('ok');
     const rearme = evs.find((e) => e.id === 'dj:r1')!;
@@ -192,6 +193,76 @@ describe('cabine (disjuntor)', () => {
     expect(falta.etiqueta?.texto).toBe('Energia voltou · 42 min');
     expect(falta.linha_do_tempo.some((p) => p.texto === 'Disjuntor abriu')).toBe(true);
     expect(evs.filter((e) => e.categoria === 'painel')).toHaveLength(1);
+  });
+
+  it('marcador: fechou = ok, trip = erro, falta de energia = alerta, abertura no painel = neutro', () => {
+    const evs = montarEventosDisjuntor(
+      [cmd('c1', '12:16:00', 'DJ-MED · Fechar'), cmd('c2', '13:00:00', 'DJ-MED · Abrir')],
+      [{ em: t('12:16:10'), fechado: true }, { em: t('13:00:05'), fechado: false }, { em: t('14:00:00'), fechado: false }, { em: t('14:30:00'), fechado: true }],
+      [],
+      [{ id: 'f1', inicio: t('15:58:00'), fim: null, protocolo: '987654', chamado: { id: 'ch1', numero: 7, titulo: null, status: 'ABERTO', protocolo: null } }],
+      ctx,
+    );
+    expect(evs.find((e) => e.id === 'dj:c1')!.marcador).toBe('ok');
+    expect(evs.find((e) => e.id === 'dj:c2')!.marcador).toBe('neutro');
+    expect(evs.find((e) => e.titulo === 'Disjuntor fechado no painel')!.marcador).toBe('ok');
+    expect(evs.find((e) => e.titulo === 'Disjuntor aberto no painel')!.marcador).toBe('neutro');
+    const falta = evs.find((e) => e.id === 'falta:f1')!;
+    expect(falta.marcador).toBe('alerta');
+    expect(falta.chamado?.protocolo).toBe('987654');
+    // sem leitura de posição: Fechar confirmado pelo relé também é verde
+    const [semPos] = montarEventosDisjuntor([cmd('c3', '12:00:00', 'DJ-MED · Fechar')], [], [], [], { ...ctx, temPosicao: false });
+    expect(semPos.marcador).toBe('ok');
+  });
+
+  it('título do trip: primeira proteção + «+N»; sem proteção traduzida = «TRIP»', () => {
+    const p = (codigo: string, fases: string[] = []) => ({ id: codigo, em: t('10:00:00'), codigo, fases, normalizado_em: null });
+    expect(tituloTrip([p('59', ['A'])], null)).toBe('TRIP · Sobretensão (59)');
+    expect(tituloTrip([p('59'), p('27'), p('86_painel')], null)).toBe('TRIP · Sobretensão (59) +1');
+    expect(tituloTrip([p('zz9')], null)).toBe('TRIP');
+  });
+
+  it('trip do SOE: abertura sem proteção vira «TRIP»; proteção sem abertura + trip vira trip; sobra vira evento', () => {
+    const evs = montarEventosDisjuntor(
+      [],
+      [{ em: t('10:00:05'), fechado: false }],
+      [{ id: 'pr1', em: t('11:00:00'), codigo: '59', fases: ['A'], normalizado_em: null }],
+      [],
+      { ...ctx, tripsSoe: [{ id: 's1', em: t('10:00:00') }, { id: 's2', em: t('11:00:02') }, { id: 's3', em: t('12:00:00') }] },
+    );
+    expect(evs.find((e) => e.id === 'trip:s1')!.titulo).toBe('TRIP');
+    const prot = evs.find((e) => e.id === 'prot:pr1')!;
+    expect(prot.titulo).toBe('TRIP · Sobretensão (59)');
+    expect(prot.categoria).toBe('parada_automatica');
+    expect(evs.find((e) => e.id === 'trip:s3')!.marcador).toBe('erro');
+    expect(evs.filter((e) => e.categoria === 'parada_automatica')).toHaveLength(3);
+    expect(semJargaoEm(evs)).toEqual([]);
+  });
+
+  it('oscilografia: pelo log do trip, senão a do DJ a ±2 min; proteção sem trip continua «Proteção do relé atuou»', () => {
+    const evs = montarEventosDisjuntor(
+      [],
+      [{ em: t('10:00:05'), fechado: false }, { em: t('12:00:00'), fechado: false }],
+      [
+        { id: 'pr1', em: t('10:00:00'), codigo: '59', fases: [], normalizado_em: null },
+        { id: 'pr2', em: t('15:00:00'), codigo: '27', fases: [], normalizado_em: null },
+      ],
+      [],
+      {
+        ...ctx,
+        oscilografias: [
+          { id: 'o-hora', log_mqtt_id: null, disparo_em: t('12:01:30') },
+          { id: 'o-log', log_mqtt_id: 'pr1', disparo_em: t('09:30:00') },
+          { id: 'o-longe', log_mqtt_id: null, disparo_em: t('15:10:00') },
+        ],
+      },
+    );
+    expect(evs.find((e) => e.id === 'prot:pr1')!.oscilografia_id).toBe('o-log');
+    expect(evs.find((e) => e.titulo === 'Disjuntor aberto no painel')!.oscilografia_id).toBe('o-hora');
+    const alarme = evs.find((e) => e.id === 'prot:pr2')!;
+    expect(alarme.titulo).toBe('Proteção do relé atuou · Subtensão (27)');
+    expect(alarme.marcador).toBe('erro');
+    expect(alarme.oscilografia_id).toBeNull();
   });
 
   it('código sem tradução: texto genérico', () => {
@@ -216,7 +287,7 @@ describe('inversor', () => {
   });
 
   it('falha mostra criticidade e chamado', () => {
-    const [e] = montarEventosInversor([], [{ ini: t('10:00:00'), fim: t('11:30:00'), tipo: 'falha', perdaKwh: null, perdaReais: null, chamado: { id: 'ch', numero: 42, titulo: null, status: null } }], { equipamento: eqInv, viewerAupus: false });
+    const [e] = montarEventosInversor([], [{ ini: t('10:00:00'), fim: t('11:30:00'), tipo: 'falha', perdaKwh: null, perdaReais: null, chamado: { id: 'ch', numero: 42, titulo: null, status: null, protocolo: null } }], { equipamento: eqInv, viewerAupus: false });
     expect(e.titulo).toBe('Falha no inversor');
     expect(e.criticidade).toBe('alta');
     expect(e.origem).toBe('Alarme do inversor');
@@ -241,6 +312,18 @@ describe('validação do dicionário no driver', () => {
     expect(validateMapeamento({ eventos_rele: { '59': { texto: 'Sobretensão', tipo: 'protecao', mostrar: true } } })).toEqual([]);
     expect(validateMapeamento({ eventos_rele: { '59': { tipo: 'outro' } } }).length).toBe(1);
     expect(validateMapeamento({ eventos_rele: [] }).length).toBe(1);
+  });
+});
+
+describe('marcador padrão', () => {
+  it('parada automática = erro, energia = alerta, selo de erro = erro (menos comando recusado), resto neutro', () => {
+    const ev = (categoria: string, tom: string | null, marcador: 'erro' | 'ok' | 'alerta' | 'neutro' = 'neutro') => ({ categoria, marcador, etiqueta: tom ? { tom } : null });
+    expect(completarMarcador(ev('parada_automatica', null)).marcador).toBe('erro');
+    expect(completarMarcador(ev('energia', 'ok')).marcador).toBe('alerta');
+    expect(completarMarcador(ev('comando', 'erro')).marcador).toBe('neutro');
+    expect(completarMarcador(ev('alarme', 'erro')).marcador).toBe('erro');
+    expect(completarMarcador(ev('comunicacao', 'alerta')).marcador).toBe('neutro');
+    expect(completarMarcador(ev('comando', 'erro', 'ok')).marcador).toBe('ok');
   });
 });
 

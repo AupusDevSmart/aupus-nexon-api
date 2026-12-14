@@ -89,6 +89,8 @@ export function montarEventosInversor(cmds: CmdInversor[], falhas: FalhaInversor
       linha_do_tempo: [{ em: iso(p.created_at), texto: valor ? `Comando enviado: ${rot} = ${valor}` : 'Comando enviado', quem }],
       resumo: null,
       chamado: null,
+      marcador: 'neutro',
+      oscilografia_id: null,
     };
     for (const r of g.slice(1)) ev.linha_do_tempo.push({ em: iso(r.created_at), texto: 'Sem resposta · comando reenviado', tom: 'alerta' });
     if (ult.status === 'bloqueado') {
@@ -123,6 +125,8 @@ export function montarEventosInversor(cmds: CmdInversor[], falhas: FalhaInversor
       linha_do_tempo: [{ em: iso(f.ini), texto: falha ? 'Inversor parou de gerar por falha' : 'Inversor gerando com alarme', tom: falha ? 'erro' : 'alerta' }],
       resumo: null,
       chamado: f.chamado,
+      marcador: 'neutro',
+      oscilografia_id: null,
     };
     if (f.chamado) ev.linha_do_tempo.push({ em: iso(f.ini), texto: `Chamado aberto${f.chamado.numero ? ` nº ${f.chamado.numero}` : ''}` });
     if (f.fim) {

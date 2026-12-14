@@ -315,3 +315,77 @@ describe('CamerasService · comandos', () => {
     ).rejects.toBeInstanceOf(BadRequestException);
   });
 });
+
+describe('CamerasService · câmera no comando (NEXON-219)', () => {
+  const eqRow = (id: string, unidade_id: string | null, planta_id: string | null, nome = id.toUpperCase()) => ({ id, nome, unidade_id, planta_id });
+
+  function comVinculos(vinculos: Array<{ camera_id: string; id: string; nome: string }> = []) {
+    const m = montar();
+    const sqls: string[] = [];
+    m.prisma.$queryRaw = jest.fn().mockImplementation(async (strings: TemplateStringsArray) => {
+      const sql = strings.join('?');
+      sqls.push(sql);
+      if (sql.includes('FROM cameras_equipamentos ce') && sql.includes('JOIN equipamentos')) return vinculos;
+      if (sql.includes('FROM equipamentos e')) return [eqRow('dj1', 'u1', 'p1', 'DJ-MED'), eqRow('pm1', null, 'p1', 'PM-01'), eqRow('fora', 'u9', 'p9')];
+      if (sql.includes('JOIN cameras c')) return [
+        { id: 'c1', nome: 'Cabine', unidade_id: 'u1', status: 'online', ativa: true },
+        { id: 'c2', nome: 'Pátio', unidade_id: 'u1', status: 'offline', ativa: true },
+        { id: 'c3', nome: 'Outra usina', unidade_id: 'u2', status: 'online', ativa: true },
+      ];
+      return [];
+    });
+    m.prisma.$executeRaw = jest.fn().mockResolvedValue(1);
+    return { ...m, sqls };
+  }
+
+  it('detalhe traz equipamentos_vigiados', async () => {
+    const { service } = comVinculos([{ camera_id: 'c1', id: 'dj1', nome: 'DJ-MED' }]);
+    expect((await service.detalhe('c1', admin)).equipamentos_vigiados).toEqual(['dj1']);
+  });
+
+  it('editar troca a lista, valida unidade/planta e audita camera_vinculo_alterado com antes e depois', async () => {
+    const { service, prisma, auditoria } = comVinculos([{ camera_id: 'c1', id: 'dj1', nome: 'DJ-MED' }]);
+    const r = await service.editar('c1', { equipamentos_vigiados: ['dj1', 'pm1'] }, admin, cliente);
+    expect(r.equipamentos_vigiados).toEqual(['dj1', 'pm1']);
+    expect(prisma.$transaction).toHaveBeenCalled();
+    expect(prisma.$executeRaw).toHaveBeenCalledTimes(3); // apaga + 2 inserts
+    const reg = auditoria.registrar.mock.calls.find((c: any[]) => c[0] === 'camera_vinculo_alterado');
+    expect(reg[1].mensagem).toBe('Equipamentos mostrados pela câmera "Cabine / SSU" (192.168.0.108): DJ-MED → DJ-MED, PM-01 — UFV Boa Vista (Fazenda)');
+    expect(reg[1].extra).toEqual({ antes: [{ id: 'dj1', nome: 'DJ-MED' }], depois: [{ id: 'dj1', nome: 'DJ-MED' }, { id: 'pm1', nome: 'PM-01' }] });
+  });
+
+  it('equipamento de outra unidade/planta é 400; sem mudança não audita', async () => {
+    const { service, auditoria } = comVinculos([{ camera_id: 'c1', id: 'dj1', nome: 'DJ-MED' }]);
+    await expect(service.editar('c1', { equipamentos_vigiados: ['fora'] }, admin, cliente)).rejects.toBeInstanceOf(BadRequestException);
+    await service.editar('c1', { equipamentos_vigiados: ['dj1'] }, admin, cliente);
+    expect(auditoria.registrar.mock.calls.some((c: any[]) => c[0] === 'camera_vinculo_alterado')).toBe(false);
+  });
+
+  it('do-equipamento: escopo do equipamento, só câmeras de unidades visíveis, online pelo status', async () => {
+    const { service, scope } = comVinculos();
+    scope.assertEntityInScope.mockImplementation(async (tipo: string, id: string) => {
+      if (tipo === 'unidade' && id === 'u2') throw new ForbiddenException('fora');
+      if (tipo === 'equipamento' && id === 'x') throw new ForbiddenException('fora');
+    });
+    expect(await service.doEquipamento('dj1 ', operador)).toEqual([
+      { id: 'c1', nome: 'Cabine', online: true },
+      { id: 'c2', nome: 'Pátio', online: false },
+    ]);
+    expect(scope.assertEntityInScope).toHaveBeenCalledWith('equipamento', 'dj1', operador);
+    await expect(service.doEquipamento('x', operador)).rejects.toBeInstanceOf(ForbiddenException);
+  });
+
+  it('stream: webrtc_url só com CAMERAS_WEBRTC=1, com o mesmo token do HLS', async () => {
+    const { service, midia } = montar();
+    midia.webrtcUrl = jest.fn().mockImplementation((caminho: string, token: string) => `https://m/webrtc/${caminho}/whep?token=${token}`);
+    expect((await service.stream('c1', admin)).webrtc_url).toBeUndefined();
+    process.env.CAMERAS_WEBRTC = '1';
+    try {
+      const r = await service.stream('c1', admin);
+      expect(r.webrtc_url).toBe('https://m/webrtc/cam-c1/whep?token=tok.en');
+      expect(r.hls_url).toBe('https://m/hls/cam-c1/index.m3u8?token=tok.en');
+    } finally {
+      delete process.env.CAMERAS_WEBRTC;
+    }
+  });
+});

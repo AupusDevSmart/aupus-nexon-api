@@ -16,6 +16,7 @@ import {
   type MedidasEnergiaDia,
 } from './agregado-diario';
 import { CATEGORIA_FLUXO, type FluxoEnergia } from '@/shared/util/categoria-fluxo.backend';
+import { KW_FLUXO_SQL, LACUNA_MAX_S, completarDias, fluxoFaltante, type FluxoDiaMedido } from './fluxo-energia';
 
 /**
  * Resumo diário por equipamento (energia, potência média, leituras) para os gráficos
@@ -32,6 +33,8 @@ import { CATEGORIA_FLUXO, type FluxoEnergia } from '@/shared/util/categoria-flux
 export class AgregadoDiarioService {
   private readonly logger = new Logger(AgregadoDiarioService.name);
   private semTabela = false;
+  /** Colunas do fluxo (migração 2026-12-14d) ausentes: fluxo calculado na hora, sem guardar. */
+  private semColunasFluxo = false;
 
   constructor(private readonly prisma: PrismaService) {}
 
@@ -129,6 +132,131 @@ export class AgregadoDiarioService {
              integral_import::float8, integral_export::float8, pot_max_kw::float8
       FROM d ORDER BY dia`;
     return montarEnergiaPeriodo(diasEntre(inicio, fim), medidas, inv);
+  }
+
+  /**
+   * Energia consumida × injetada de cada dia local em [inicio, fim) de UM equipamento (gráfico do DJ de
+   * semana/mês, NEXON-219). Mesmas regras do `porDia` (ADR 0003): dia fechado vem de `equipamentos_dados_dia`
+   * (o que falta é calculado uma vez e guardado), ontem e hoje na hora, leitura atrasada apaga o dia na
+   * varredura de 5 min. Linha guardada antes da migração 2026-12-14d (`fluxo_leituras` NULL) recebe só o
+   * fluxo, sem mexer em `energia_kwh`.
+   */
+  async fluxoPorDia(id: string, inicio: string, fim: string): Promise<FluxoDiaMedido[]> {
+    if (!id || inicio >= fim) return [];
+    const { fechado, vivo } = dividirIntervalo(inicio, fim, diaLocal(new Date()));
+    const dias: FluxoDiaMedido[] = [];
+    if (fechado) dias.push(...(await this.fluxoFechados(id, fechado.inicio, fechado.fim)));
+    if (vivo) dias.push(...(await this.calcularFluxo(id, vivo.inicio, vivo.fim)));
+    return dias.sort((a, b) => a.dia.localeCompare(b.dia));
+  }
+
+  private async fluxoFechados(id: string, inicio: string, fim: string): Promise<FluxoDiaMedido[]> {
+    if (this.semTabela || this.semColunasFluxo) return this.calcularFluxo(id, inicio, fim);
+    let guardadas: FluxoDiaMedido[];
+    try {
+      guardadas = await this.prisma.$queryRaw<FluxoDiaMedido[]>`
+        SELECT dia::text AS dia, fluxo_leituras AS leituras,
+               consumida_kwh::float8 AS consumida_kwh, injetada_kwh::float8 AS injetada_kwh
+        FROM equipamentos_dados_dia
+        WHERE equipamento_id = ANY(${[id]}::bpchar[]) AND dia >= ${inicio}::date AND dia < ${fim}::date`;
+    } catch (e: any) {
+      const msg = String(e?.message ?? '');
+      // Coluna antes da tabela: "column ... does not exist" não cita a tabela, "relation ..." sim.
+      if (/consumida_kwh|injetada_kwh|fluxo_leituras/.test(msg)) this.semColunasFluxo = true;
+      else if (msg.includes('equipamentos_dados_dia')) this.semTabela = true;
+      this.logger.warn(`Fluxo no resumo diário indisponível, calculando na hora: ${e?.message ?? e}`);
+      return this.calcularFluxo(id, inicio, fim);
+    }
+
+    const { prontos, semLinha, semFluxo, intervalo } = fluxoFaltante(diasEntre(inicio, fim), guardadas);
+    if (!intervalo) return prontos;
+
+    const calculados = new Map(
+      completarDias(diasEntre(intervalo.inicio, intervalo.fim), await this.calcularFluxo(id, intervalo.inicio, intervalo.fim))
+        .map((c) => [c.dia, c]),
+    );
+    if (semLinha.length) {
+      // Linha nova também serve aos gráficos de mês/ano: vai completa, com a energia do `calcular`.
+      const fimSemLinha = somarDias(semLinha[semLinha.length - 1], 1);
+      const energia = new Map((await this.calcular([id], semLinha[0], fimSemLinha)).map((l) => [l.dia, l]));
+      await this.guardarComFluxo(
+        semLinha.map((dia) => ({
+          ...(energia.get(dia) ?? { dia, equipamento_id: id, energia_total: null, potencia_media: null, num_leituras: 0 }),
+          ...calculados.get(dia)!,
+        })),
+      );
+    }
+    if (semFluxo.length) await this.guardarFluxo(id, semFluxo.map((dia) => calculados.get(dia)!));
+    return [...prontos, ...[...semLinha, ...semFluxo].map((dia) => calculados.get(dia)!)];
+  }
+
+  /**
+   * Fluxo por dia direto das leituras, mesma conta do gráfico do dia (FluxoEnergiaService): potência de
+   * `KW_FLUXO_SQL`, positiva = consumida, negativa = injetada; cada leitura vale até a próxima, no máximo
+   * 5 min. Lê 5 min além de `fim` só para a última leitura do último dia ter a seguinte, assim o valor do
+   * dia não depende do intervalo pedido. Só devolve dias com leitura de potência.
+   */
+  private async calcularFluxo(id: string, inicio: string, fim: string): Promise<FluxoDiaMedido[]> {
+    const ate = inicioDoDiaUtcSql(fim);
+    const linhas = await this.prisma.$queryRaw<FluxoDiaMedido[]>`
+      WITH l AS (
+        SELECT timestamp_dados AS ts, ${KW_FLUXO_SQL} AS kw
+        FROM equipamentos_dados
+        WHERE equipamento_id = ANY(${[id]}::bpchar[])
+          AND timestamp_dados >= ${inicioDoDiaUtcSql(inicio)}::timestamp
+          AND timestamp_dados < ${ate}::timestamp + interval '5 minutes'
+          AND (potencia_ativa_kw IS NULL OR ABS(potencia_ativa_kw) < ${CAP_POTENCIA_GLITCH_KW})
+      ), h AS (
+        SELECT ts, kw,
+               LEAST(EXTRACT(EPOCH FROM (LEAD(ts) OVER (ORDER BY ts) - ts)), ${LACUNA_MAX_S}) / 3600.0 AS dt
+        FROM l WHERE kw IS NOT NULL
+      )
+      SELECT ((ts AT TIME ZONE 'UTC') AT TIME ZONE 'America/Sao_Paulo')::date::text AS dia,
+             COUNT(*)::int AS leituras,
+             COALESCE(SUM(GREATEST(kw, 0) * dt), 0)::float8 AS consumida_kwh,
+             COALESCE(SUM(GREATEST(-kw, 0) * dt), 0)::float8 AS injetada_kwh
+      FROM h
+      WHERE ts < ${ate}::timestamp
+      GROUP BY 1
+      ORDER BY 1`;
+    return linhas.map((l) => ({ ...l, leituras: Number(l.leituras) || 0 }));
+  }
+
+  /** Dia fechado sem linha: insere completo; se a linha apareceu no meio tempo, grava só o fluxo. */
+  private async guardarComFluxo(linhas: Array<LinhaDia & FluxoDiaMedido>): Promise<void> {
+    if (!linhas.length) return;
+    try {
+      await this.prisma.$executeRaw`
+        INSERT INTO equipamentos_dados_dia
+          (equipamento_id, dia, energia_kwh, potencia_media_kw, num_leituras, consumida_kwh, injetada_kwh, fluxo_leituras)
+        SELECT equipamento_id, dia, energia_total, potencia_media, num_leituras, consumida_kwh, injetada_kwh, leituras
+        FROM jsonb_to_recordset(${JSON.stringify(linhas)}::jsonb)
+          AS x(equipamento_id char(26), dia date, energia_total float8, potencia_media float8, num_leituras int,
+               consumida_kwh numeric, injetada_kwh numeric, leituras int)
+        ON CONFLICT (equipamento_id, dia) DO UPDATE SET
+          consumida_kwh = EXCLUDED.consumida_kwh,
+          injetada_kwh = EXCLUDED.injetada_kwh,
+          fluxo_leituras = EXCLUDED.fluxo_leituras`;
+    } catch (e: any) {
+      this.logger.warn(`Falha ao guardar fluxo no resumo diário: ${e?.message ?? e}`);
+    }
+  }
+
+  /** Linha guardada antes da migração 2026-12-14d: grava só o fluxo (energia_kwh fica como está). */
+  private async guardarFluxo(id: string, dias: FluxoDiaMedido[]): Promise<void> {
+    if (!dias.length) return;
+    try {
+      await this.prisma.$executeRaw`
+        UPDATE equipamentos_dados_dia d SET
+          consumida_kwh = x.consumida_kwh,
+          injetada_kwh = x.injetada_kwh,
+          fluxo_leituras = x.leituras
+        FROM jsonb_to_recordset(${JSON.stringify(dias)}::jsonb)
+          AS x(dia date, consumida_kwh numeric, injetada_kwh numeric, leituras int)
+        WHERE d.equipamento_id = ANY(${[id]}::bpchar[]) AND d.dia = x.dia`;
+    } catch (e: any) {
+      this.logger.warn(`Falha ao guardar fluxo no resumo diário: ${e?.message ?? e}`);
+    }
   }
 
   /** Fluxo de energia do equipamento pela categoria (CONSUMO = carga; BIDIRECIONAL = importa e exporta). */

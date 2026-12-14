@@ -45,10 +45,14 @@ import type {
   PontoComandoDto,
 } from './dto/cameras.dto';
 
+type EquipVigiado = { id: string; nome: string };
+
 type Capacidade = Extract<keyof Capacidades, 'cadastroTecnico' | 'comandar' | 'configOperacional'>;
 type Estatistica = { nao_lidos: number; ultimo_alerta_em: Date | null } | undefined;
 
 const t = (v: string | null | undefined) => (v ? v.trim() : null);
+/** NEXON-219: `CAMERAS_WEBRTC=1` liga o `webrtc_url` no /stream (MediaMTX com webrtc: true). */
+const webrtcLigado = () => (process.env.CAMERAS_WEBRTC ?? '').trim() === '1';
 const ROTULO_DISPOSITIVO = { refletor: 'Refletor', sirene: 'Sirene' } as const;
 
 /**
@@ -91,23 +95,54 @@ export class CamerasService {
       }),
       this.eventos.estatisticasPorCamera(unidadeId),
     ]);
-    return cameras.map((c) => this.apresentar(c, stats.get(c.id)));
+    const vig = await this.vigiados(cameras.map((c) => c.id));
+    return cameras.map((c) => this.apresentar(c, stats.get(c.id), vig.get(c.id)));
   }
 
   async detalhe(id: string, user?: Usuario) {
     const c = await this.buscar(id, user);
-    const stats = await this.eventos.estatisticasPorCamera(c.unidade_id);
-    return this.apresentar(c, stats.get(c.id));
+    const [stats, vig] = await Promise.all([this.eventos.estatisticasPorCamera(c.unidade_id), this.vigiados([c.id])]);
+    return this.apresentar(c, stats.get(c.id), vig.get(c.id));
+  }
+
+  /**
+   * NEXON-219: câmeras que mostram o equipamento (modal do disjuntor, câmera no comando).
+   * Só as câmeras de unidades que a pessoa vê; `online` = mesmo status da lista (heartbeat do agente).
+   */
+  async doEquipamento(equipamentoId: string, user?: Usuario): Promise<Array<{ id: string; nome: string; online: boolean }>> {
+    const eqId = (equipamentoId ?? '').trim();
+    if (user) await this.scope.assertEntityInScope('equipamento', eqId, user);
+    let rows: Array<{ id: string; nome: string; unidade_id: string; status: string | null; ativa: boolean }> = [];
+    try {
+      rows = await this.prisma.$queryRaw<typeof rows>`
+        SELECT c.id, c.nome, c.unidade_id, c.status, c.ativa
+        FROM cameras_equipamentos ce
+        JOIN cameras c ON c.id = ce.camera_id AND c.deleted_at IS NULL
+        WHERE TRIM(ce.equipamento_id) = ${eqId}
+        ORDER BY c.ordem, c.nome`;
+    } catch (e) {
+      this.logger.warn(`[cameras] vínculo câmera↔equipamento indisponível: ${(e as Error).message}`);
+      return [];
+    }
+    const visiveis = new Map<string, boolean>();
+    for (const u of [...new Set(rows.map((r) => r.unidade_id.trim()))]) {
+      visiveis.set(u, !user || (await this.scope.assertEntityInScope('unidade', u, user).then(() => true, () => false)));
+    }
+    return rows
+      .filter((r) => visiveis.get(r.unidade_id.trim()))
+      .map((r) => ({ id: r.id.trim(), nome: r.nome, online: r.ativa && r.status === 'online' }));
   }
 
   /** Objeto "Camera" do contrato. Senha nunca sai. */
-  apresentar(c: cameras, s?: Estatistica) {
+  apresentar(c: cameras, s?: Estatistica, vigiados?: EquipVigiado[]) {
     return {
       id: c.id,
       unidade_id: c.unidade_id,
       planta_id: c.planta_id,
       agente_id: c.agente_id,
       equipamento_id: c.equipamento_id,
+      /** NEXON-219: ids dos equipamentos que a câmera mostra (câmera no comando). */
+      equipamentos_vigiados: (vigiados ?? []).map((e) => e.id),
       nome: c.nome,
       fabricante: c.fabricante,
       modelo: c.modelo,
@@ -152,6 +187,7 @@ export class CamerasService {
     if (!ctx.unidade || !ctx.planta) throw new NotFoundException('Unidade não encontrada');
     const agenteId = await this.validarAgente(dto.agente_id ?? null, unidadeId);
     const equipamentoId = await this.validarEquipamento(dto.equipamento_id ?? null, user);
+    const vigiados = dto.equipamentos_vigiados ? await this.validarVigiados(dto.equipamentos_vigiados, unidadeId, ctx.planta.id, user) : null;
 
     const c = await this.prisma.cameras.create({
       data: {
@@ -191,7 +227,8 @@ export class CamerasService {
       camera: { id: c.id, nome: c.nome, ip: c.ip, unidade_id: c.unidade_id },
       extra: { camera_dados: this.semSenha(c), senha_de_fabrica_criada_pelo_aparelho: deFabrica },
     });
-    return this.apresentar(c);
+    if (vigiados) await this.gravarVigiados(c, [], vigiados, ctx, user, cliente);
+    return this.apresentar(c, undefined, vigiados ?? []);
   }
 
   async editar(id: string, dto: EditarCameraDto, user?: Usuario, cliente?: ClienteInfo) {
@@ -215,6 +252,14 @@ export class CamerasService {
       agenteId = await this.validarAgente(atual.agente_id, unidadeId).catch(() => null);
     }
     const equipamentoId = dto.equipamento_id === undefined ? atual.equipamento_id : await this.validarEquipamento(dto.equipamento_id, user);
+    const vigiadosAntes = (await this.vigiados([atual.id])).get(atual.id) ?? [];
+    // mudou de unidade sem mandar a lista: revalida os vínculos que já existem na unidade nova
+    // (fica só o que continua valendo; lista enviada é estrita: equipamento inválido = 400)
+    const vigiadosNovos = dto.equipamentos_vigiados
+      ? await this.validarVigiados(dto.equipamentos_vigiados, unidadeId, plantaId, user)
+      : unidadeId !== atual.unidade_id && vigiadosAntes.length
+        ? await this.validarVigiados(vigiadosAntes.map((e) => e.id), unidadeId, plantaId, user, false)
+        : null;
 
     const dados: Prisma.camerasUncheckedUpdateInput = {
       unidade_id: unidadeId,
@@ -261,8 +306,9 @@ export class CamerasService {
       camera: { id: c.id, nome: c.nome, ip: c.ip, unidade_id: c.unidade_id },
       extra: { alteracoes },
     });
+    if (vigiadosNovos) await this.gravarVigiados(c, vigiadosAntes, vigiadosNovos, ctx, user, cliente);
     const stats = await this.eventos.estatisticasPorCamera(c.unidade_id);
-    return this.apresentar(c, stats.get(c.id));
+    return this.apresentar(c, stats.get(c.id), vigiadosNovos ?? vigiadosAntes);
   }
 
   async excluir(id: string, user?: Usuario, cliente?: ClienteInfo) {
@@ -336,6 +382,8 @@ export class CamerasService {
     const { token } = this.midia.gerarTokenMidia(user ?? {}, agora);
     return {
       hls_url: this.midia.hlsUrl(caminhoStream(c.id), token),
+      // NEXON-219: WebRTC (WHEP, < 1 s) quando ligado no servidor; o cliente cai para o HLS se falhar
+      ...(webrtcLigado() ? { webrtc_url: this.midia.webrtcUrl(caminhoStream(c.id), token) } : {}),
       estado,
       valido_ate: new Date(agora.getTime() + STREAM_PEDIDO_S * 1000).toISOString(),
     };
@@ -571,6 +619,92 @@ export class CamerasService {
     if (!e) throw new NotFoundException('Equipamento não encontrado');
     if (user) await this.scope.assertEntityInScope('equipamento', id, user);
     return e.id.trim();
+  }
+
+  /** Equipamentos que cada câmera mostra (id + nome). Banco sem a tabela (SQL manual) → vazio. */
+  private async vigiados(cameraIds: string[]): Promise<Map<string, EquipVigiado[]>> {
+    const out = new Map<string, EquipVigiado[]>();
+    if (!cameraIds.length) return out;
+    try {
+      const rows = await this.prisma.$queryRaw<Array<{ camera_id: string; id: string; nome: string | null }>>`
+        SELECT TRIM(ce.camera_id) AS camera_id, TRIM(e.id) AS id, e.nome
+        FROM cameras_equipamentos ce
+        JOIN equipamentos e ON e.id = ce.equipamento_id AND e.deleted_at IS NULL
+        WHERE TRIM(ce.camera_id) = ANY(${cameraIds.map((x) => x.trim())}::text[])
+        ORDER BY e.nome`;
+      for (const r of rows) {
+        const l = out.get(r.camera_id) ?? [];
+        l.push({ id: r.id, nome: (r.nome ?? '').trim() || r.id });
+        out.set(r.camera_id, l);
+      }
+    } catch (e) {
+      this.logger.warn(`[cameras] vínculo câmera↔equipamento indisponível: ${(e as Error).message}`);
+    }
+    return out;
+  }
+
+  /**
+   * Lista de equipamentos vigiados: cada um existe, é da mesma unidade da câmera (ou da mesma planta) e
+   * está no escopo de quem edita. Devolve sem repetição, na ordem pedida.
+   */
+  private async validarVigiados(ids: string[], unidadeId: string, plantaId: string, user?: Usuario, estrito = true): Promise<EquipVigiado[]> {
+    const pedidos = [...new Set(ids.map((x) => (x ?? '').trim()).filter(Boolean))];
+    if (!pedidos.length) return [];
+    const rows = await this.prisma.$queryRaw<Array<{ id: string; nome: string | null; unidade_id: string | null; planta_id: string | null }>>`
+      SELECT TRIM(e.id) AS id, e.nome, TRIM(e.unidade_id) AS unidade_id, TRIM(COALESCE(un.planta_id, e.planta_id)) AS planta_id
+      FROM equipamentos e
+      LEFT JOIN unidades un ON un.id = e.unidade_id
+      WHERE TRIM(e.id) = ANY(${pedidos}::text[]) AND e.deleted_at IS NULL`;
+    const out: EquipVigiado[] = [];
+    for (const id of pedidos) {
+      try {
+        const e = rows.find((r) => r.id === id);
+        if (!e) throw new NotFoundException(`Equipamento ${id} não encontrado`);
+        const nome = (e.nome ?? '').trim() || id;
+        if (e.unidade_id !== unidadeId.trim() && e.planta_id !== plantaId.trim()) {
+          throw new BadRequestException(`O equipamento "${nome}" não é da mesma unidade da câmera`);
+        }
+        if (user) await this.scope.assertEntityInScope('equipamento', id, user);
+        out.push({ id, nome });
+      } catch (err) {
+        if (estrito) throw err;
+      }
+    }
+    return out;
+  }
+
+  /** Troca a lista de equipamentos da câmera e grava camera_vinculo_alterado (antes → depois). Sem mudança, nada. */
+  private async gravarVigiados(
+    c: cameras,
+    antes: EquipVigiado[],
+    depois: EquipVigiado[],
+    ctx: Awaited<ReturnType<CamerasAuditoriaService['contextoUnidade']>>,
+    user?: Usuario,
+    cliente?: ClienteInfo,
+  ) {
+    const a = antes.map((e) => e.id).sort();
+    const d = depois.map((e) => e.id).sort();
+    if (JSON.stringify(a) === JSON.stringify(d)) return;
+    try {
+      await this.prisma.$transaction([
+        this.prisma.$executeRaw`DELETE FROM cameras_equipamentos WHERE camera_id = ${c.id}`,
+        ...depois.map((e) => this.prisma.$executeRaw`
+          INSERT INTO cameras_equipamentos (camera_id, equipamento_id) VALUES (${c.id}, ${e.id}::bpchar) ON CONFLICT DO NOTHING`),
+      ]);
+    } catch (e) {
+      this.logger.error(`[cameras] vínculo câmera↔equipamento não gravado: ${(e as Error).message}`);
+      throw new BadRequestException('Não foi possível gravar os equipamentos da câmera (tabela cameras_equipamentos ausente?)');
+    }
+    const nomes = (l: EquipVigiado[]) => (l.length ? l.map((e) => e.nome).join(', ') : 'nenhum');
+    await this.auditoria.registrar('camera_vinculo_alterado', {
+      mensagem: `Equipamentos mostrados pela câmera "${c.nome}" (${c.ip}${c.canal > 1 ? ` canal ${c.canal}` : ''}): ${nomes(antes)} → ${nomes(depois)} — ${ctx.unidade?.nome ?? c.unidade_id}${ctx.planta ? ` (${ctx.planta.nome})` : ''}`,
+      user,
+      cliente,
+      unidade: ctx.unidade,
+      planta: ctx.planta,
+      camera: { id: c.id, nome: c.nome, ip: c.ip, unidade_id: c.unidade_id },
+      extra: { antes, depois },
+    });
   }
 
   /** Refletor/sirene: ponto de comando ativo do equipamento, dentro do escopo. */

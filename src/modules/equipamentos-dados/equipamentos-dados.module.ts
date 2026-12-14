@@ -10,6 +10,7 @@ import { GatewayGraficosService } from './services/gateway-graficos.service';
 import { GatewayDashboardService } from './services/gateway-dashboard.service';
 import { MedidorResumoService } from './services/medidor-resumo.service';
 import { AgregadoDiarioService } from './services/agregado-diario.service';
+import { FluxoEnergiaService } from './services/fluxo-energia.service';
 import { PrismaModule } from '@/core';
 
 @Module({
@@ -26,6 +27,7 @@ import { PrismaModule } from '@/core';
     GatewayDashboardService,
     MedidorResumoService,
     AgregadoDiarioService,
+    FluxoEnergiaService,
   ],
   exports: [
     EquipamentosDadosService,
