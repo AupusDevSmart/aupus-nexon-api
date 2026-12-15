@@ -607,6 +607,8 @@ export class IoTService {
         const d = porId.get(fonteDe.get(e.equipamento_id) ?? e.equipamento_id);
         return {
           equipamento_id: e.equipamento_id,
+          // Quem publica a leitura (PM/SSU associado ou relé IED); = o próprio quando publica direto.
+          fonte_id: fonteDe.get(e.equipamento_id) ?? e.equipamento_id,
           rotulo: e.tag?.trim() || e.nome?.trim() || e.equipamento_id,
           tipo: e.tipo ?? null,
           comando: !!e.scs_comando,
