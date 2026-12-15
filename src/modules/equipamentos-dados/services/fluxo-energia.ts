@@ -54,9 +54,13 @@ export interface FluxoDiaMedido {
   injetada_kwh: number | null;
 }
 
-/** Potência do fluxo em kW: `potencia_ativa_kw`, senão `dados.Pt` (W) / 1000. Mesma expressão no dia e no resumo diário. */
+/**
+ * Potência do fluxo em kW: `potencia_ativa_kw`, senão `dados.Pt` (W, medidor) ou `dados.pa_total`
+ * (W, relé de proteção) / 1000. Mesma expressão no dia e no resumo diário.
+ */
 export const KW_FLUXO_SQL = Prisma.sql`COALESCE(potencia_ativa_kw,
-  CASE WHEN dados->>'Pt' ~ '^-?[0-9]+([.][0-9]+)?$' THEN (dados->>'Pt')::numeric / 1000.0 END)`;
+  CASE WHEN dados->>'Pt' ~ '^-?[0-9]+([.][0-9]+)?$' THEN (dados->>'Pt')::numeric / 1000.0 END,
+  CASE WHEN dados->>'pa_total' ~ '^-?[0-9]+([.][0-9]+)?$' THEN (dados->>'pa_total')::numeric / 1000.0 END)`;
 
 /** Dias locais do período (fim incluso): dia = o próprio; semana = segunda a domingo; mês = dia 1 ao último. */
 export function diasDoPeriodo(periodo: PeriodoFluxo, data: string): { inicio: string; fim: string } {
