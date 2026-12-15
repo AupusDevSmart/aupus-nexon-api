@@ -13,7 +13,9 @@ import { FeriadosNacionaisService } from './feriados-nacionais.service';
  *
  * ✅ NOVOS HORÁRIOS (GDD v2.0):
  * - Fora Ponta: 06:00-18:00 + 21:00-21:30
- * - Ponta: 18:00-21:00 (todos os dias)
+ * - Ponta: 18:00-21:00 só em dias úteis (seg-sex fora de feriado nacional/ANEEL,
+ *   Carnaval, Sexta-feira Santa e Corpus Christi — CUSD cláusula 11.3, NEXON-227).
+ *   Sábado, domingo e feriado: a janela de ponta vira Fora Ponta.
  * - Horário Reservado: 21:30-06:00 (todos os dias)
  *
  * Prioridade de classificação:
@@ -76,8 +78,8 @@ export class ClassificacaoHorariosService {
       }
     }
 
-    // ✅ PRIORIDADE 3: Ponta (18:00-21:00 por default) - TODOS OS DIAS
-    if (hora >= config.hora_inicio_ponta && hora < config.hora_fim_ponta) {
+    // ✅ PRIORIDADE 3: Ponta (18:00-21:00 por default) - só em dia útil
+    if (!isFeriado && !isFimDeSemana && hora >= config.hora_inicio_ponta && hora < config.hora_fim_ponta) {
       return this.criarClassificacaoPonta(unidade, tarifas);
     }
 

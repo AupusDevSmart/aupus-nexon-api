@@ -740,7 +740,7 @@ export class EquipamentosDadosController {
           tarifa_total: tarifas.tusd_p + tarifas.te_p,
           horario_inicio: '18:00', // ✅ ATUALIZADO de 17:00 para 18:00
           horario_fim: '21:00',    // ✅ ATUALIZADO de 20:00 para 21:00
-          dias_aplicacao: 'Todos', // ✅ ATUALIZADO: ponta agora é todos os dias
+          dias_aplicacao: 'Dias úteis (exceto sábado, domingo e feriados nacionais)',
         },
         {
           tipo_horario: 'FORA_PONTA',

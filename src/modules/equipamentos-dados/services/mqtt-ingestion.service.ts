@@ -1,4 +1,5 @@
 import { Injectable, Logger } from '@nestjs/common';
+import { diaComPonta } from '../../../shared/util/feriados-ponta';
 import { PrismaService } from '@/core';
 import { ClassificacaoHorariosService } from './classificacao-horarios.service';
 import { Prisma } from '@/core';
@@ -306,8 +307,9 @@ export class MqttIngestionService {
         return 'HORARIO_RESERVADO';
       }
 
-      // PRIORIDADE 3: Ponta (18:00-21:00)
-      if (hora >= 18 && hora < 21) {
+      // PRIORIDADE 3: Ponta (18:00-21:00) só em dia útil, fora de feriado (NEXON-227)
+      const dia = `${timestamp.getFullYear()}-${String(timestamp.getMonth() + 1).padStart(2, '0')}-${String(timestamp.getDate()).padStart(2, '0')}`;
+      if (hora >= 18 && hora < 21 && diaComPonta(dia)) {
         return 'PONTA';
       }
 
