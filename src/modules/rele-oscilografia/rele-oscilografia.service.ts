@@ -272,13 +272,14 @@ export class ReleOscilografiaService implements OnModuleInit, OnModuleDestroy {
       .catch(() => []))[0]?.d ?? null;
     for (const it of itens) {
       if (!it.ok || it.carimbo === 0 || it.carimbo >= 0xffffffffffff) continue;
-      if (desde) {
+      // Linha nova só para gravação de TRIP: depois do marco "baixar a partir de" e com alerta de
+      // proteção do relé perto da hora dela. Registro avulso (partida, teste) não vira linha.
+      const existe = await this.prisma.$queryRaw<Array<{ id: string }>>`
+        SELECT id FROM rele_oscilografias WHERE rele_equipamento_id = ${f.rele.releId}::bpchar AND carimbo = ${BigInt(it.carimbo)}`;
+      if (!existe.length) {
         const h = this.horaDe(f.rele, it.carimbo);
-        if (h && new Date(h).getTime() < desde.getTime()) {
-          const existe = await this.prisma.$queryRaw<Array<{ id: string }>>`
-            SELECT id FROM rele_oscilografias WHERE rele_equipamento_id = ${f.rele.releId}::bpchar AND carimbo = ${BigInt(it.carimbo)}`;
-          if (!existe.length) continue;
-        }
+        if (desde && h && h.getTime() < desde.getTime()) continue;
+        if (!(await this.temTripPerto(f.rele, h))) continue;
       }
       const rows = await this.prisma.$queryRaw<Array<{ id: string; status: string; tentativas: number }>>`
         INSERT INTO rele_oscilografias (id, rele_equipamento_id, ton_equipamento_id, device, addr, catalog_id, carimbo, ts_inicio, idx, regs, status)
@@ -578,6 +579,21 @@ export class ReleOscilografiaService implements OnModuleInit, OnModuleDestroy {
       throw e;
     }
     return comPrazo(espera, esperaMs);
+  }
+
+  /**
+   * Há alerta de proteção do relé (trip) perto da hora da gravação? Hora do relé é de parede (local);
+   * o alerta é UTC e chega com atraso (leitura das bandeirolas): janela de −5 a +15 min.
+   */
+  private async temTripPerto(rele: Rele, hora: Date | null): Promise<boolean> {
+    if (!hora) return false;
+    const utc = hora.getTime() + 3 * 3600_000;
+    const al = await this.prisma.$queryRaw<Array<{ n: number }>>`
+      SELECT 1 AS n FROM logs_mqtt
+      WHERE TRIM(equipamento_id) = ${rele.releId} AND tipo = 'alerta' AND dados_snapshot->>'kind' = 'protecao_rele'
+        AND created_at BETWEEN ${new Date(utc - 5 * 60_000)} AND ${new Date(utc + 15 * 60_000)}
+      LIMIT 1`.catch(() => []);
+    return al.length > 0;
   }
 
   /** Hora do relé (sem fuso) de um carimbo bruto, ou null se o relógio do relé não é plausível. */

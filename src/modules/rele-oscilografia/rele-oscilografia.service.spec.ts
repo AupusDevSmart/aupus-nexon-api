@@ -27,6 +27,7 @@ function montar() {
   const prisma: any = {
     $queryRaw: jest.fn(async (s: TemplateStringsArray, ...v: any[]) => {
       const q = s.join('?');
+      if (q.includes('SELECT 1 AS n FROM logs_mqtt')) return prisma.semTrip ? [] : [{ n: 1 }];
       if (q.includes('INSERT INTO rele_oscilografias')) {
         const car = Number(v[6]);
         let r = [...linhas.values()].find((x) => x.carimbo === car);
@@ -69,7 +70,7 @@ function montar() {
   jest.spyOn(svc as any, 'releDaMensagem').mockResolvedValue(rele);
   const tick = () => new Promise((r) => setImmediate(r));
   const enviar = (d: any) => svc.receber('ton-1', { dev: 'Rele', addr: 1, ...d });
-  return { svc, linhas, comandos, enviar, tick, ultimoJob: () => job, cmd, rele };
+  return { svc, linhas, comandos, enviar, tick, ultimoJob: () => job, cmd, rele, prisma };
 }
 
 const itemDe = (idx: number, c: number) => [idx, 1, c % 0x10000, Math.floor(c / 0x10000) % 0x10000, Math.floor(c / 0x100000000)];
@@ -108,6 +109,17 @@ describe('oscilografia — fluxo do download', () => {
     expect(lb.status).toBe('completa');
     expect(Buffer.compare(lb.dados, B)).toBe(0);
     expect(m.comandos).toHaveLength(4);
+  });
+
+  it('gravação sem trip por perto (partida, teste) não vira linha nem download', async () => {
+    const m = montar();
+    m.prisma.semTrip = true;
+    const p = m.svc.baixarDoRele('dj-1');
+    await m.tick();
+    await m.enviar({ osc: 'lista', job: 1, qtd: 2, hab: 256, trip: 0, part: 0, itens: [itemDe(0, CAR_A), itemDe(1, CAR_B)] });
+    await p.catch(() => undefined); await m.tick();
+    expect(m.linhas.size).toBe(0);
+    expect(m.comandos).toEqual(['osc lista 1']);
   });
 
   it('soma errada: descarta a faixa e pede de novo', async () => {
