@@ -2357,6 +2357,8 @@ model configuracao_demanda {
   fator_perdas          Decimal  @default(3.0) @db.Decimal(5, 2)
   valor_contratado      Decimal? @db.Decimal(10, 2)
   percentual_adicional  Decimal? @default(10.0) @db.Decimal(5, 2)
+  /// Fontes do painel Demanda/Fluxo: {geracao, carga, rede} (ids). NULL = regra automática.
+  fluxo_fontes          Json?
   created_at            DateTime @default(now()) @db.Timestamp(0)
   updated_at            DateTime @updatedAt @db.Timestamp(0)
   created_by            String?  @db.Char(26)

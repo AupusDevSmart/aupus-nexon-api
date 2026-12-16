@@ -37,6 +37,7 @@ export class ConfiguracaoDemandaService {
           c.fator_perdas,
           c.valor_contratado,
           c.percentual_adicional,
+          c.fluxo_fontes,
           c.created_at,
           c.updated_at,
           u.nome as unidade_nome
@@ -67,6 +68,12 @@ export class ConfiguracaoDemandaService {
       }
       const eqScope = user ? await this.scopeService.getEquipamentosScope(user) : null;
       if (eqScope) config.equipamentos_ids = recortarEquipamentosIds(config.equipamentos_ids, eqScope);
+      if (config.fluxo_fontes && eqScope) {
+        const f = config.fluxo_fontes as Record<string, string[]>;
+        config.fluxo_fontes = Object.fromEntries(
+          Object.entries(f).map(([k, v]) => [k, recortarEquipamentosIds(v, eqScope)]),
+        );
+      }
 
       console.log(`📊 Configuração encontrada para unidade ${unidadeId}:`, config.id);
       return config;
@@ -305,6 +312,11 @@ export class ConfiguracaoDemandaService {
         values.push(data.percentual_adicional);
       }
 
+      if (data.fluxo_fontes !== undefined) {
+        updates.push('fluxo_fontes = $' + (values.length + 1) + '::jsonb');
+        values.push(data.fluxo_fontes === null ? null : JSON.stringify(data.fluxo_fontes));
+      }
+
       // Sempre atualizar updated_at e updated_by
       updates.push('updated_at = $' + (values.length + 1));
       values.push(now);
@@ -372,6 +384,9 @@ export class ConfiguracaoDemandaService {
       throw new ForbiddenException('Sem permissão para alterar a demanda contratada da unidade');
     }
 
+    if (dataConfig.fluxo_fontes !== undefined) {
+      dataConfig.fluxo_fontes = await this.sanitizarFluxoFontes(uid, dataConfig.fluxo_fontes);
+    }
     const resultado = await this.salvarPorUnidade(uid, dataConfig, userId);
 
     // Demandas contratadas moram na unidade (o medidor do card e o gráfico leem de lá).
@@ -481,6 +496,7 @@ export class ConfiguracaoDemandaService {
             fator_perdas,
             valor_contratado,
             percentual_adicional,
+            fluxo_fontes,
             created_at,
             updated_at,
             created_by
@@ -499,6 +515,7 @@ export class ConfiguracaoDemandaService {
             ${data.fator_perdas || 3.0},
             ${data.valor_contratado || null},
             ${data.percentual_adicional || 10.0},
+            ${data.fluxo_fontes ? JSON.stringify(data.fluxo_fontes) : null}::jsonb,
             ${now},
             ${now},
             ${userId || null}
@@ -532,6 +549,33 @@ export class ConfiguracaoDemandaService {
       // Erro genérico
       throw new BadRequestException('Erro ao salvar configuração de demanda');
     }
+  }
+
+  /**
+   * Fontes do painel Demanda/Fluxo: só as chaves geracao/carga/rede, ids aparados, sem repetição
+   * e só equipamentos DESTA unidade (um id de outra instalação nunca entra — isolamento por dono).
+   */
+  private async sanitizarFluxoFontes(
+    unidadeId: string,
+    f: { geracao?: string[]; carga?: string[]; rede?: string[] } | null | undefined,
+  ): Promise<{ geracao: string[]; carga: string[]; rede: string[] } | null> {
+    if (f === null || f === undefined) return null;
+    const lista = (v: unknown) =>
+      Array.isArray(v) ? [...new Set(v.map((x) => String(x ?? '').trim()).filter(Boolean))] : [];
+    const bruto = { geracao: lista(f.geracao), carga: lista(f.carga), rede: lista(f.rede) };
+    const todos = [...new Set([...bruto.geracao, ...bruto.carga, ...bruto.rede])];
+    const daUnidade = todos.length
+      ? await this.prisma.equipamentos.findMany({
+          where: { id: { in: todos }, unidade_id: unidadeId, deleted_at: null },
+          select: { id: true },
+        })
+      : [];
+    const ok = new Set(daUnidade.map((e) => e.id.trim()));
+    return {
+      geracao: bruto.geracao.filter((id) => ok.has(id)),
+      carga: bruto.carga.filter((id) => ok.has(id)),
+      rede: bruto.rede.filter((id) => ok.has(id)),
+    };
   }
 
   /**

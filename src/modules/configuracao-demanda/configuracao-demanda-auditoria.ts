@@ -59,6 +59,18 @@ export function diffConfiguracaoDemanda(
     if (a !== d) campos.push({ campo, rotulo, antes: a, depois: d });
   }
 
+  // Fontes do painel Demanda/Fluxo: compara por grupo (ordem não importa).
+  if (depois.fluxo_fontes !== undefined) {
+    const txt = (v: unknown) => {
+      const f = (typeof v === 'string' ? JSON.parse(v) : v) as Record<string, unknown> | null;
+      if (!f) return null;
+      return ['geracao', 'carga', 'rede'].map((k) => `${k}: ${ids(f[k]).sort().join(',') || '—'}`).join(' | ');
+    };
+    const a = txt(antes.fluxo_fontes);
+    const d = txt(depois.fluxo_fontes);
+    if (a !== d) campos.push({ campo: 'fluxo_fontes', rotulo: 'Fontes do Demanda/Fluxo', antes: a, depois: d });
+  }
+
   let adicionados: string[] = [];
   let removidos: string[] = [];
   if (depois.equipamentos_ids !== undefined) {

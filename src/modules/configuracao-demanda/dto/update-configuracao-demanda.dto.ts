@@ -1,4 +1,4 @@
-import { IsString, IsBoolean, IsNumber, IsOptional, IsArray, Min, Max } from 'class-validator';
+import { IsString, IsBoolean, IsNumber, IsOptional, IsArray, IsObject, Min, Max } from 'class-validator';
 
 export class UpdateConfiguracaoDemandaDto {
   @IsString()
@@ -55,4 +55,13 @@ export class UpdateConfiguracaoDemandaDto {
   @IsOptional()
   @Min(0)
   demanda_carga?: number | null;
+
+  /**
+   * Fontes do painel Demanda/Fluxo (independe de equipamentos_ids, que é do gráfico):
+   * { geracao: ids[], carga: ids[], rede: ids[] }. null = volta à regra automática.
+   * Ids fora da unidade são descartados no service.
+   */
+  @IsObject()
+  @IsOptional()
+  fluxo_fontes?: { geracao?: string[]; carga?: string[]; rede?: string[] } | null;
 }
