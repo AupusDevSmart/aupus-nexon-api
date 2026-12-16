@@ -155,6 +155,20 @@ describe('cabine (disjuntor)', () => {
     expect(evs.find((e) => e.id === 'dj:b1')?.linha_do_tempo.some((p) => /reenviado/.test(p.texto))).toBe(false);
   });
 
+  it('troca da chave Local/Remoto vira evento com a hora da troca', () => {
+    const evs = montarEventosDisjuntor([], [], [], [], {
+      ...ctx,
+      modos: [
+        { em: t('16:15:56'), modo: 'Local', anterior: 'Remoto' },
+        { em: t('16:16:20'), modo: 'Remoto', anterior: 'Local' },
+      ],
+    });
+    expect(evs.map((e) => e.titulo)).toEqual(['Comando passou para Remoto', 'Comando passou para Local']);
+    expect(evs[1].em).toBe(t('16:15:56').toISOString());
+    expect(evs[1].marcador).toBe('alerta');
+    expect(evs[1].linha_do_tempo[0].texto).toContain('Remoto → Local');
+  });
+
   it('ack sem mudar de posição = "Disjuntor não mudou de posição"', () => {
     const evs = montarEventosDisjuntor([cmd('c1', '12:00:00', 'DJ-MED · Fechar')], [{ em: t('11:00:00'), fechado: false }], [], [], ctx);
     const e = evs.find((x) => x.id === 'dj:c1')!;

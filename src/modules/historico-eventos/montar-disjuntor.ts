@@ -37,6 +37,14 @@ export interface TransicaoDisjuntor {
   fechado: boolean;
 }
 
+/** Troca da chave Local/Remoto do painel, lida do relé (sel_local/sel_remoto). */
+export type ModoComando = 'Local' | 'Remoto' | 'Desligado';
+export interface TransicaoModo {
+  em: Date;
+  modo: ModoComando;
+  anterior: ModoComando;
+}
+
 export interface ProtecaoRele {
   id: string;
   em: Date;
@@ -74,6 +82,8 @@ export interface CtxDisjuntor {
   dicionario: DicionarioRele | null;
   tripsSoe?: TripSoe[];
   oscilografias?: OscilografiaRef[];
+  /** Trocas da chave Local/Remoto do painel. */
+  modos?: TransicaoModo[];
 }
 
 const iso = (d: Date | string) => new Date(d).toISOString();
@@ -395,6 +405,19 @@ export function montarEventosDisjuntor(
   });
 
   ligarOscilografias(paraOscilografia, ctx.oscilografias ?? []);
+
+  // ── chave Local/Remoto do painel ──
+  for (const m of ctx.modos ?? []) {
+    const titulo = m.modo === 'Desligado' ? 'Chave de comando em Desligado' : `Comando passou para ${m.modo}`;
+    const ev = base(`modo:${ctx.equipamento.id}:${ms(m.em)}`, m.em, titulo, 'Painel local', 'painel');
+    ev.marcador = m.modo === 'Remoto' ? 'ok' : 'alerta';
+    ev.linha_do_tempo.push({
+      em: iso(m.em),
+      texto: `Chave do painel: ${m.anterior} → ${m.modo}${m.modo === 'Local' ? ' (comando remoto bloqueado)' : m.modo === 'Desligado' ? ' (fechamento bloqueado)' : ''}`,
+      tom: m.modo === 'Remoto' ? 'ok' : 'alerta',
+    });
+    out.push(ev);
+  }
 
   for (const e of out) e.linha_do_tempo.sort((a, b) => ms(a.em) - ms(b.em));
   return out.sort((a, b) => ms(b.em) - ms(a.em));

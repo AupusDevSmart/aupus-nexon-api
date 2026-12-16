@@ -22,6 +22,8 @@ import {
   type OscilografiaRef,
   type ProtecaoRele,
   type TransicaoDisjuntor,
+  type TransicaoModo,
+  type ModoComando,
   type TripSoe,
 } from './montar-disjuntor';
 import { montarEventosInversor, type CmdInversor, type FalhaInversor } from './montar-inversor';
@@ -251,7 +253,7 @@ export class HistoricoEventosService {
     const porDj = await emLotes(djs, 8, async (dj) => {
       const fonte = await this.iot.statusFonteDoDisjuntor(dj.id).catch(() => null);
       const releId = fonte?.rele_equipamento_id?.trim() ?? null;
-      const [[transicoes, protecoes, dicionario, tripsSoe], oscilografias] = await Promise.all([
+      const [[transicoes, protecoes, dicionario, tripsSoe], oscilografias, modos] = await Promise.all([
         releId
           ? Promise.all([
               this.transicoesPosicao(releId, fonte!.campo_fechado, fonte!.campo_aberto, desde, ate),
@@ -261,6 +263,7 @@ export class HistoricoEventosService {
             ])
           : this.tripsSoe([dj.id], desde, ate).then((t) => [[] as TransicaoDisjuntor[], [] as ProtecaoRele[], null, t] as const),
         this.oscilografiasDoDisjuntor(dj.id, releId, desde, ate),
+        releId ? this.modosDoRele(releId, desde, ate) : Promise.resolve([] as TransicaoModo[]),
       ]);
       const temPosicao = !!releId && !!(fonte?.campo_fechado || fonte?.campo_aberto);
       const c: CmdDisjuntor[] = cmds.filter((x) => x.equipamento_id === dj.id).map((x) => ({ ...x, usuario: atores.get(x.usuario_id) }));
@@ -282,6 +285,7 @@ export class HistoricoEventosService {
         dicionario,
         tripsSoe,
         oscilografias,
+        modos,
       });
       if (!viewerAupus) for (const e of eventos) e.linha_do_tempo = e.linha_do_tempo.filter((p) => !p.texto.startsWith('Aviso Aupus'));
       return eventos;
@@ -305,6 +309,28 @@ export class HistoricoEventosService {
       WHERE ant IS NOT NULL AND v IS DISTINCT FROM ant`.catch(() => []);
     const lig = (v: string | null) => v === '1' || v === 'true';
     return rows.filter((r) => r.v != null).map((r) => ({ em: r.t, fechado: inverte ? !lig(r.v) : lig(r.v) }));
+  }
+
+  /**
+   * Trocas da chave Local/Remoto lidas do relé: `sel_local`/`sel_remoto` (URP6000) ou `local`/`remoto`.
+   * Nenhuma das duas ligada (com o campo presente) = Desligado. Sem a primeira leitura da janela.
+   */
+  private async modosDoRele(releId: string, desde: Date, ate: Date): Promise<TransicaoModo[]> {
+    const de = new Date(desde.getTime() - 3600_000);
+    const rows = await this.prisma.$queryRaw<Array<{ t: Date; modo: ModoComando; ant: ModoComando }>>`
+      SELECT t, modo, ant FROM (
+        SELECT t, modo, LAG(modo) OVER (ORDER BY t) AS ant FROM (
+          SELECT timestamp_dados AS t,
+                 CASE WHEN COALESCE(dados->>'sel_local', dados->>'local') IN ('1', 'true') THEN 'Local'
+                      WHEN COALESCE(dados->>'sel_remoto', dados->>'remoto') IN ('1', 'true') THEN 'Remoto'
+                      ELSE 'Desligado' END AS modo
+          FROM equipamentos_dados
+          WHERE equipamento_id = ${releId}::bpchar AND timestamp_dados >= ${de} AND timestamp_dados < ${ate}
+            AND (dados ? 'sel_local' OR dados ? 'local')
+        ) m
+      ) x
+      WHERE ant IS NOT NULL AND modo IS DISTINCT FROM ant AND t >= ${desde}`.catch(() => []);
+    return rows.map((r) => ({ em: r.t, modo: r.modo, anterior: r.ant }));
   }
 
   private async protecoesDoRele(releId: string, desde: Date, ate: Date): Promise<ProtecaoRele[]> {
