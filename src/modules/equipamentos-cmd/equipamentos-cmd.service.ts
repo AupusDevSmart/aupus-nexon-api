@@ -755,7 +755,12 @@ export class EquipamentosCmdService {
    * (erro) ou algo diferente — sem casar, é falha (não segue achando que a TON aplicou).
    */
   async comandoTon(
-    p: { equipamentoId: string; tonId: string; cmd: string; rotulo: string; ackOk?: RegExp; silencioso?: boolean },
+    p: {
+      equipamentoId: string; tonId: string; cmd: string; rotulo: string; ackOk?: RegExp; silencioso?: boolean;
+      /** Satélite LoRa: `tentativas` envios a cada `intervaloMs` + `esperaFinalMs` antes de dar "sem resposta"; e
+       *  aceita o estado publicado pela TON (`confirmar`) como confirmação mesmo sem o ack (16/12, Pivô 11). */
+      janela?: { tentativas?: number; intervaloMs?: number; esperaFinalMs?: number; confirmar?: () => boolean };
+    },
     user?: Autor,
     cliente?: ClienteInfo,
   ): Promise<{ status: string; msg: string; latency_ms: number }> {
@@ -780,9 +785,43 @@ export class EquipamentosCmdService {
     let ack: CmdAckResult;
     try {
       ack = await this.mqtt.publishCommand(topico, p.cmd, opcoes);
-      // Satélite LoRa: o ack não voltou (rádio ocupado com o relatório das entradas).
-      // Comandos de texto (perc) são idempotentes — repetir uma vez é seguro.
-      if (ack.status === 'error' && String(ack.msg ?? '') === 'lora_no_ack') {
+      const semAck = (a: CmdAckResult) => a.status === 'error' && String(a.msg ?? '') === 'lora_no_ack';
+      if (p.janela && topico.includes('/satellite/') && semAck(ack)) {
+        // Janela longa (16/12, pedido do dono): reenvia a cada 30 s até 3 envios (1 min 30) e depois espera
+        // mais 1 min olhando o estado publicado pela TON. Só então "sem resposta" (~2 min 30).
+        const inicio = t0;
+        const tentativas = p.janela.tentativas ?? 3;
+        const intervaloMs = p.janela.intervaloMs ?? 30_000;
+        const fimMs = inicio + tentativas * intervaloMs + (p.janela.esperaFinalMs ?? 60_000);
+        let tentativa = 1;
+        let envioEm = inicio;
+        while (semAck(ack)) {
+          const ultima = tentativa >= tentativas;
+          const limite = ultima ? fimMs : envioEm + intervaloMs;
+          if (!p.silencioso) await this.registrarComando(
+            { equipamentoId: eqId, mensagem: `${semantico}: sem ack pelo LoRa (${tentativa}ª tentativa)${ultima ? ', aguardando o estado da TON' : ', reenviando'}`, status: 'error', severidade: 'WARN', cmdId: ack.cmd_id, latencyMs: Date.now() - inicio, tonId: ton.id, comandoTecnico: p.cmd, comandoSemantico: semantico },
+            user, cliente,
+          );
+          let confirmado = false;
+          while (Date.now() < limite) {
+            if (p.janela.confirmar?.()) { confirmado = true; break; }
+            await new Promise((r) => setTimeout(r, 2000));
+          }
+          if (confirmado || p.janela.confirmar?.()) {
+            ack = { ...ack, status: 'ok', msg: 'confirmado_pelo_estado' } as CmdAckResult;
+            break;
+          }
+          if (ultima) break;
+          tentativa += 1;
+          envioEm = Date.now();
+          // Sem resposta nenhuma do gateway também é "sem ack": segue a janela em vez de abortar.
+          ack = await this.mqtt.publishCommand(topico, p.cmd, opcoes)
+            .catch(() => ({ ...ack, status: 'error', msg: 'lora_no_ack' }) as CmdAckResult);
+        }
+        t0 = inicio;
+      } else if (ack.status === 'error' && String(ack.msg ?? '') === 'lora_no_ack') {
+        // Satélite LoRa: o ack não voltou (rádio ocupado com o relatório das entradas).
+        // Comandos de texto (perc) são idempotentes — repetir uma vez é seguro.
         if (!p.silencioso) await this.registrarComando(
           { equipamentoId: eqId, mensagem: `${semantico}: sem ack pelo LoRa, repetindo`, status: 'error', severidade: 'WARN', cmdId: ack.cmd_id, latencyMs: Date.now() - t0, tonId: ton.id, comandoTecnico: p.cmd, comandoSemantico: semantico },
           user, cliente,
@@ -799,7 +838,8 @@ export class EquipamentosCmdService {
       throw new GatewayTimeoutException(`TON "${ton.nome}" nao respondeu ao comando ${p.cmd} dentro do timeout.`);
     }
     const latency_ms = Date.now() - t0;
-    const casou = ack.status === 'duplicate' || (ack.status !== 'error' && (!p.ackOk || p.ackOk.test(String(ack.msg ?? ''))));
+    const casou = ack.status === 'duplicate' || String(ack.msg ?? '') === 'confirmado_pelo_estado'
+      || (ack.status !== 'error' && (!p.ackOk || p.ackOk.test(String(ack.msg ?? ''))));
     if (!casou) {
       if (!p.silencioso) await this.registrarComando(
         { equipamentoId: eqId, mensagem: `${semantico}: TON não aplicou (${ack.msg || ack.status})`, status: 'error', severidade: 'ERROR', cmdId: ack.cmd_id, latencyMs: latency_ms, tonId: ton.id, comandoTecnico: p.cmd, comandoSemantico: semantico },
@@ -807,7 +847,7 @@ export class EquipamentosCmdService {
       );
       // lora_no_ack = rádio, não firmware: não manda regravar a TON à toa.
       const motivo = String(ack.msg ?? '') === 'lora_no_ack'
-        ? 'lora_no_ack (a TON satélite não respondeu pelo rádio LoRa, nem na 2ª tentativa)'
+        ? `lora_no_ack (a TON satélite não respondeu pelo rádio LoRa${p.janela ? ` em ${Math.round((Date.now() - t0) / 1000)} s de tentativas` : ', nem na 2ª tentativa'})`
         : `${ack.msg || ack.status} (firmware sem suporte? regrave a TON)`;
       throw new BadGatewayException({ message: `TON não aplicou "${p.cmd}": ${motivo}`, cmd_id: ack.cmd_id, latency_ms });
     }
