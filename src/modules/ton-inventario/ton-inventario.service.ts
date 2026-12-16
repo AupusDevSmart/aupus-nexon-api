@@ -30,7 +30,7 @@ const normMac = (m: string) => {
   if (h.length !== 12) throw new BadRequestException(`MAC inválido: ${m}`);
   return h.match(/.{2}/g)!.join(':');
 };
-const seq5 = (n: number) => String(n).padStart(5, '0');
+const seq6 = (n: number) => String(n).padStart(6, '0');
 const snEtiqueta = (tipo: number, versao: string, seq: number) =>
   `TS ${tipo}${versao === 'V2' ? '00' : ''}-${String(seq).padStart(6, '0')}`;
 
@@ -64,7 +64,7 @@ export class TonInventarioService {
     return rows.map((r) => ({
       seq: r.seq, tipo: r.tipo, versao: r.versao, mac: r.mac, observacao: r.observacao,
       criado_em: r.criado_em, impresso_em: r.impresso_em,
-      sn_completo: `${r.tipo} - ${r.versao} - ${seq5(r.seq)} - ${r.mac}`,
+      sn_completo: `${r.tipo} - ${r.versao} - ${seq6(r.seq)} - ${r.mac}`,
       sn_etiqueta: snEtiqueta(r.tipo, r.versao, r.seq),
       equipamento: r.eq_id ? { id: r.eq_id, nome: r.eq_nome, unidade: r.unidade?.trim() ?? null, planta: r.planta?.trim() ?? null } : null,
     }));
@@ -78,10 +78,10 @@ export class TonInventarioService {
   async criar(d: { tipo: number; versao: string; mac: string; seq?: number; observacao?: string }, user?: ScopedUser) {
     const mac = normMac(d.mac);
     const [jaMac] = await this.prisma.$queryRaw<any[]>`SELECT seq FROM ton_inventario WHERE mac = ${mac}`;
-    if (jaMac) throw new ConflictException(`Este MAC já está cadastrado (SN ${seq5(jaMac.seq)}).`);
+    if (jaMac) throw new ConflictException(`Este MAC já está cadastrado (SN ${seq6(jaMac.seq)}).`);
     if (d.seq != null) {
       const [jaSeq] = await this.prisma.$queryRaw<any[]>`SELECT mac FROM ton_inventario WHERE seq = ${d.seq}`;
-      if (jaSeq) throw new ConflictException(`O SN ${seq5(d.seq)} já é da TON ${jaSeq.mac}.`);
+      if (jaSeq) throw new ConflictException(`O SN ${seq6(d.seq)} já é da TON ${jaSeq.mac}.`);
     }
     // Sem seq: próximo da sequência. Corrida entre dois cadastros simultâneos cai na PK e tenta de novo.
     for (let tentativa = 0; tentativa < 3; tentativa++) {
@@ -120,8 +120,8 @@ export class TonInventarioService {
     for (const a of achados.values()) {
       const s = porSeq.get(a.seq), m = porMac.get(a.mac);
       if (s && s.mac === a.mac) { iguais.push(a.seq); continue; }
-      if (s) { conflitos.push(`SN ${seq5(a.seq)}: no NexON é ${s.mac}, no texto ${a.mac}`); continue; }
-      if (m) { conflitos.push(`MAC ${a.mac}: no NexON é SN ${seq5(m.seq)}, no texto ${seq5(a.seq)}`); continue; }
+      if (s) { conflitos.push(`SN ${seq6(a.seq)}: no NexON é ${s.mac}, no texto ${a.mac}`); continue; }
+      if (m) { conflitos.push(`MAC ${a.mac}: no NexON é SN ${seq6(m.seq)}, no texto ${seq6(a.seq)}`); continue; }
       await this.prisma.$executeRaw`
         INSERT INTO ton_inventario (seq, tipo, versao, mac, criado_por)
         VALUES (${a.seq}, ${a.tipo}, ${a.versao}, ${a.mac}, ${user?.id ?? null})`;
@@ -133,7 +133,7 @@ export class TonInventarioService {
 
   async remover(seq: number) {
     const n = await this.prisma.$executeRaw`DELETE FROM ton_inventario WHERE seq = ${seq}`;
-    if (!n) throw new NotFoundException(`SN ${seq5(seq)} não encontrado.`);
+    if (!n) throw new NotFoundException(`SN ${seq6(seq)} não encontrado.`);
     return { ok: true };
   }
 
@@ -144,7 +144,7 @@ export class TonInventarioService {
       SELECT seq, tipo, versao, mac FROM ton_inventario WHERE seq = ANY(${unicos}::int[])`;
     const porSeq = new Map(rows.map((r) => [r.seq, r]));
     const faltando = unicos.filter((s) => !porSeq.has(s));
-    if (faltando.length) throw new NotFoundException(`SN não cadastrado: ${faltando.map(seq5).join(', ')}`);
+    if (faltando.length) throw new NotFoundException(`SN não cadastrado: ${faltando.map(seq6).join(', ')}`);
     const itens = unicos.map((s) => porSeq.get(s)!); // na ordem pedida
 
     const dir = this.dirFerramenta();
