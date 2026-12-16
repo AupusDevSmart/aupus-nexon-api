@@ -44,6 +44,7 @@ import { PivosModule } from './modules/pivos/pivos.module';
 import { ControleMedModule } from './modules/controle-med/controle-med.module';
 import { InversorStringsModule } from './modules/inversor-strings/inversor-strings.module';
 import { TonBiModule } from './modules/ton-bi/ton-bi.module';
+import { TonInventarioModule } from './modules/ton-inventario/ton-inventario.module';
 import { TonAiModule } from './modules/ton-ai/ton-ai.module';
 import { MonitoramentoFvModule } from './modules/monitoramento-fv/monitoramento-fv.module';
 import { ReleEventosModule } from './modules/rele-eventos/rele-eventos.module';
@@ -128,6 +129,7 @@ import { IotCatalogModule } from './modules/iot-catalog/iot-catalog.module';
     ControleMedModule,
     InversorStringsModule,
     TonBiModule,
+    TonInventarioModule,
     TonAiModule,
     MonitoramentoFvModule,
     ReleEventosModule,
