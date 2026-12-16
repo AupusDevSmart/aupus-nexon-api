@@ -272,14 +272,16 @@ export class ReleOscilografiaService implements OnModuleInit, OnModuleDestroy {
       .catch(() => []))[0]?.d ?? null;
     for (const it of itens) {
       if (!it.ok || it.carimbo === 0 || it.carimbo >= 0xffffffffffff) continue;
-      // Linha nova só para gravação de TRIP: depois do marco "baixar a partir de" e com alerta de
-      // proteção do relé perto da hora dela. Registro avulso (partida, teste) não vira linha.
+      // Linha nova só para TRIP QUE ATUOU: depois do marco "baixar a partir de", com alerta de
+      // proteção do relé perto da hora dela E o DJ passando de fechado para aberto. Registro avulso
+      // (partida, teste) ou proteção atuando com o DJ já aberto não vira linha.
       const existe = await this.prisma.$queryRaw<Array<{ id: string }>>`
         SELECT id FROM rele_oscilografias WHERE rele_equipamento_id = ${f.rele.releId}::bpchar AND carimbo = ${BigInt(it.carimbo)}`;
       if (!existe.length) {
         const h = this.horaDe(f.rele, it.carimbo);
         if (desde && h && h.getTime() < desde.getTime()) continue;
         if (!(await this.temTripPerto(f.rele, h))) continue;
+        if (!(await this.djAbriuPerto(f.rele, h))) continue;
       }
       const rows = await this.prisma.$queryRaw<Array<{ id: string; status: string; tentativas: number }>>`
         INSERT INTO rele_oscilografias (id, rele_equipamento_id, ton_equipamento_id, device, addr, catalog_id, carimbo, ts_inicio, idx, regs, status)
@@ -594,6 +596,27 @@ export class ReleOscilografiaService implements OnModuleInit, OnModuleDestroy {
         AND created_at BETWEEN ${new Date(utc - 5 * 60_000)} AND ${new Date(utc + 15 * 60_000)}
       LIMIT 1`.catch(() => []);
     return al.length > 0;
+  }
+
+  /**
+   * O DJ estava fechado e abriu perto da hora da gravação? Pelas leituras do próprio relé
+   * (dj_fechado / dj_aberto, ~1 por minuto): uma leitura FECHADO e, depois dela, uma ABERTO,
+   * dentro de −10/+10 min (o relógio do relé anda ~1,5 min adiantado e a leitura é por minuto).
+   */
+  private async djAbriuPerto(rele: Rele, hora: Date | null): Promise<boolean> {
+    if (!hora) return false;
+    const utc = hora.getTime() + 3 * 3600_000;
+    const ini = new Date(utc - 10 * 60_000), fim = new Date(utc + 10 * 60_000);
+    const r = await this.prisma.$queryRaw<Array<{ n: number }>>`
+      SELECT 1 AS n FROM equipamentos_dados f
+      WHERE f.equipamento_id = ${rele.releId}::bpchar AND f.timestamp_dados BETWEEN ${ini} AND ${fim}
+        AND f.dados->>'dj_fechado' IN ('1', 'true')
+        AND EXISTS (
+          SELECT 1 FROM equipamentos_dados a
+          WHERE a.equipamento_id = f.equipamento_id AND a.timestamp_dados > f.timestamp_dados AND a.timestamp_dados <= ${fim}
+            AND a.dados->>'dj_aberto' IN ('1', 'true'))
+      LIMIT 1`.catch(() => []);
+    return r.length > 0;
   }
 
   /** Hora do relé (sem fuso) de um carimbo bruto, ou null se o relógio do relé não é plausível. */

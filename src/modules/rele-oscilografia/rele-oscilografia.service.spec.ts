@@ -28,6 +28,7 @@ function montar() {
     $queryRaw: jest.fn(async (s: TemplateStringsArray, ...v: any[]) => {
       const q = s.join('?');
       if (q.includes('SELECT 1 AS n FROM logs_mqtt')) return prisma.semTrip ? [] : [{ n: 1 }];
+      if (q.includes('SELECT 1 AS n FROM equipamentos_dados')) return prisma.djJaAberto ? [] : [{ n: 1 }];
       if (q.includes('INSERT INTO rele_oscilografias')) {
         const car = Number(v[6]);
         let r = [...linhas.values()].find((x) => x.carimbo === car);
@@ -114,6 +115,17 @@ describe('oscilografia — fluxo do download', () => {
   it('gravação sem trip por perto (partida, teste) não vira linha nem download', async () => {
     const m = montar();
     m.prisma.semTrip = true;
+    const p = m.svc.baixarDoRele('dj-1');
+    await m.tick();
+    await m.enviar({ osc: 'lista', job: 1, qtd: 2, hab: 256, trip: 0, part: 0, itens: [itemDe(0, CAR_A), itemDe(1, CAR_B)] });
+    await p.catch(() => undefined); await m.tick();
+    expect(m.linhas.size).toBe(0);
+    expect(m.comandos).toEqual(['osc lista 1']);
+  });
+
+  it('proteção atuando com o DJ já aberto (sem abertura real) não vira linha nem download', async () => {
+    const m = montar();
+    m.prisma.djJaAberto = true;
     const p = m.svc.baixarDoRele('dj-1');
     await m.tick();
     await m.enviar({ osc: 'lista', job: 1, qtd: 2, hab: 256, trip: 0, part: 0, itens: [itemDe(0, CAR_A), itemDe(1, CAR_B)] });
