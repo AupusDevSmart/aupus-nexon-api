@@ -599,9 +599,11 @@ export class OscilografiasService {
       .digest('hex')
       .slice(0, 16);
     if (meta.chave !== chave) {
-      const novo: Metadados = { ...meta, analise, chave, calculado_em: new Date().toISOString() };
+      // Só as chaves da análise (merge no topo): uma reescala gravada no meio do caminho não se perde.
+      const novo: Metadados = { analise, chave, calculado_em: new Date().toISOString() };
       await this.prisma.$executeRaw`
-        UPDATE rele_oscilografias SET metadados = ${JSON.stringify(novo)}::jsonb WHERE id = ${r.id}::bpchar`.catch((e: unknown) => {
+        UPDATE rele_oscilografias SET metadados = COALESCE(metadados, '{}'::jsonb) || ${JSON.stringify(novo)}::jsonb
+         WHERE id = ${r.id}::bpchar`.catch((e: unknown) => {
         if (!semColunas(e)) this.logger.warn(`[oscilografias] ${r.id}: metadados não gravados: ${(e as Error).message}`);
       });
     }
