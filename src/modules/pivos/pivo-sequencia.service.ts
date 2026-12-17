@@ -1270,7 +1270,10 @@ export class PivoSequenciaService implements OnModuleInit {
     if (this.ton?.ligadaNaTon(m.ton_id)) {
       if (permil === 'off') return { bo: m.bo, cicloS: 0 };   // a TON zera no Desligar
       const pmT = Math.max(0, Math.min(1000, Math.round(permil)));
-      await this.cmd.comandoTon({ equipamentoId: id, tonId: m.ton_id, cmd: `pivo perc ${pmT}`, rotulo: `Percentímetro ${fmtPercentual(pmT / 10)}%`, ackOk: new RegExp(`^pivo_perc_${pmT}$`) }, user, cliente);
+      const t0 = Date.now();
+      // LoRa: janela longa; o status da TON com o novo permil confirma sem o ack (17/12).
+      await this.cmd.comandoTon({ equipamentoId: id, tonId: m.ton_id, cmd: `pivo perc ${pmT}`, rotulo: `Percentímetro ${fmtPercentual(pmT / 10)}%`, ackOk: new RegExp(`^pivo_perc_${pmT}$`),
+        janela: { confirmar: () => { const st = this.ton?.statusDaTon(m.ton_id); return !!st && st.em.getTime() > t0 && st.pm === pmT; } } }, user, cliente);
       return { bo: m.bo, cicloS: (await this.parametrosPercentimetro(id)).cicloS };
     }
     if (permil === 'off') {
@@ -1347,7 +1350,10 @@ export class PivoSequenciaService implements OnModuleInit {
         cmd = comandoCanhao(ligar, faixas, faixas?.length ? await this.ton.encoderNaTon(id, mCan.ton_id, false) : null);
       } catch (e: any) { throw new BadRequestException(e?.message ?? 'Trechos sem irrigar inválidos.'); }
       try {
-        await this.cmd.comandoTon({ equipamentoId: id, tonId: mCan.ton_id, cmd, rotulo: ligar ? 'Canhão ligado' : 'Canhão desligado', ackOk: /^pivo_canhao_(on|off)$/ }, user, cliente);
+        const t0 = Date.now();
+        // LoRa: janela longa; a BO06 no status da TON confirma sem o ack (17/12).
+        await this.cmd.comandoTon({ equipamentoId: id, tonId: mCan.ton_id, cmd, rotulo: ligar ? 'Canhão ligado' : 'Canhão desligado', ackOk: /^pivo_canhao_(on|off)$/,
+          janela: { confirmar: () => { const st = this.ton?.statusDaTon(mCan.ton_id); return !!st && st.em.getTime() > t0 && !!(st.bo & 32) === ligar; } } }, user, cliente);
       } catch (e: any) {
         // "já ligado/desligado" na TON = o pedido já vale (firmware anterior a 12/11 recusava em vez de repetir)
         const m = String(e?.response?.message ?? e?.message ?? '');

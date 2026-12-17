@@ -81,6 +81,9 @@ export interface ExecutarNaTon {
 }
 
 const ESTADO = ['parado', 'aguardando_pressao', 'girando'] as const;
+/** Configuração (cfg/bomba) pelo LoRa: 3 envios a cada 30 s + 30 s de espera (~2 min). Não há estado
+ *  publicado que confirme a config, então a espera final é menor que a do Ligar/Desligar (17/12, Pivô 11). */
+const JANELA_CONFIG = { tentativas: 3, intervaloMs: 30_000, esperaFinalMs: 30_000 };
 
 /** Textos da trilha para os eventos da TON (t:x). */
 const TXT_PASSO: Record<string, string> = {
@@ -532,7 +535,7 @@ export class PivoTonService implements OnModuleInit {
     if (this.cfgNaTon.get(t) === crc16(args)) { this.cfgEnviada.set(t, args); return; }
     await x.passo('ton', 'Enviando a configuração do pivô para a TON', null);
     try {
-      const r = await this.cmd.comandoTon({ equipamentoId: x.pivoId, tonId: t, cmd: `pivo cfg ${args}`, rotulo: 'Configuração do pivô na TON', ackOk: /^pivo_cfg_ok/ }, x.user, x.cliente);
+      const r = await this.cmd.comandoTon({ equipamentoId: x.pivoId, tonId: t, cmd: `pivo cfg ${args}`, rotulo: 'Configuração do pivô na TON', ackOk: /^pivo_cfg_ok/, janela: JANELA_CONFIG }, x.user, x.cliente);
       const k = /k([0-9A-F]{4})/.exec(r.msg)?.[1];
       if (k) this.cfgNaTon.set(t, k);
     } catch (e) {
@@ -566,7 +569,7 @@ export class PivoTonService implements OnModuleInit {
     if (!b && !this.bombaEnviada.has(t) && !this.bombaRemotaNaTon.get(t)) return;
     await x.passo('ton', b ? `Configurando a bomba remota na TON (BO${b.liga} liga / BO${b.desliga} desliga na TON ${b.mac}, por LoRa)` : 'Removendo a bomba remota da TON', null);
     try {
-      await this.cmd.comandoTon({ equipamentoId: x.pivoId, tonId: t, cmd: `pivo bomba ${args}`, rotulo: 'Bomba remota do pivô na TON', ackOk: /^pivo_bomba_ok/ }, x.user, x.cliente);
+      await this.cmd.comandoTon({ equipamentoId: x.pivoId, tonId: t, cmd: `pivo bomba ${args}`, rotulo: 'Bomba remota do pivô na TON', ackOk: /^pivo_bomba_ok/, janela: JANELA_CONFIG }, x.user, x.cliente);
     } catch (e) {
       const m = String((e as any)?.response?.message ?? (e as any)?.message ?? e);
       if (/pivo_cmd_desconhecido|pivo_verbo|desconhecid/.test(m)) throw new Error('O firmware desta TON é anterior a 03/12/2026 (sem bomba remota): regrave a TON do pivô.');
