@@ -97,9 +97,11 @@ Status da revisão (o que as rotas `/oscilografias*` devolvem em `status`), calc
 | --- | --- | --- |
 | `GET /oscilografias?equipamento_id=` | lista do DJ, mais nova primeiro: `{ itens: [{id, disparo_em, rotulo, protecao_codigo, status, origem, progresso, analisada_em, analisada_por_nome}], nao_analisadas }` | — |
 | `GET /oscilografias/:id` | metadados + `comentario`, `equipamento {id,nome}`, `rotulo` («Sobretensão (59)») | — |
-| `GET /oscilografias/:id/dados` | formato normalizado; primeira abertura passa `nova` → `pendente` | `oscilografia_aberta` (só a primeira) |
-| `PATCH /oscilografias/:id` | `{ comentario?, analisada?: boolean }` | `oscilografia_analisada` / `oscilografia_comentada` |
-| `GET /oscilografias/:id/comtrade` | `.zip` com `.cfg` + `.dat` (C37.111-1999 ASCII) | `oscilografia_exportada` |
+| `GET /oscilografias/:id/dados` | formato normalizado + `analise` + `reescala` (NEXON-230, abaixo); primeira abertura passa `nova` → `pendente` | `oscilografia_aberta` (só a primeira) |
+| `PATCH /oscilografias/:id` | `{ comentario?, analisada?: boolean, reescalar?: boolean }` | `oscilografia_analisada` / `oscilografia_comentada` / `oscilografia_reescalada` |
+| `GET /oscilografias/:id/comtrade` | `.zip` com `.cfg` + `.dat` (C37.111-1999 ASCII); `?ajustado=1` = com a reescala aceita e o disparo no zero da análise (nome `_ajustado`) | `oscilografia_exportada` (`ajustado`) |
+| `GET /oscilografias/rele-config?equipamento_id=&oscilografia_id=` | cadastro do relé para a oscilografia: `canais` (vistos na gravação, com `origem` cadastro/template/sugestao e `sem_mapa`), `rtp_real`, `rtc_real`, `tensao_nominal_kv`, `ajuste_78_graus`, `relacoes_rele` | — |
+| `PUT /oscilografias/rele-config` | `{ equipamento_id, mapa?, rtp_real?, rtc_real?, tensao_nominal_kv?, ajuste_78_graus? }` — permission `equipamentos.manage` | `oscilografia_config_rele` (diff por campo e por canal) |
 | `GET /rele-oscilografia/:id/comtrade` | rota antiga da tela do relé: o **mesmo** arquivo (escopo no relé, não no DJ) | `oscilografia_exportada` |
 | `POST /oscilografias/baixar` | `{ equipamento_id }` — «Baixar nova do relé»: lista a memória do relé e põe a mais nova na frente da fila; devolve `{ id, status }` (`baixando`; se a mais nova já estava no NexON, o status dela). Mesmo papel que pode comandar o DJ. | `oscilografia_baixada_manual` |
 
@@ -119,6 +121,29 @@ o `motivo` sem «TRIP · », senão «Registro do relé»); código fora do dici
   relé: responde na hora com a linha que está baixando, ou espera no máximo 45 s (depois **503**).
   Auditoria leva `situacao`: `nova` · `em_andamento` · `ja_no_nexon`.
 - `GET /oscilografias` antes do SQL 14e aplicado devolve lista vazia (o modal não quebra).
+
+### Análise do trip (NEXON-230, `analise-trip.ts` + `mapa-canais.ts`)
+
+O bruto do relé não muda. A análise é calculada do normalizado e guardada em `rele_oscilografias.metadados`
+(`{analise, chave, calculado_em, reescala}`), refeita quando muda o algoritmo (`VERSAO_ANALISE`), a gravação,
+o cadastro do relé ou a reescala. Tempos em ms desde a 1ª amostra; a tela subtrai o zero.
+
+- **Mapa de canais** (`rele_oscilografia_config.mapa_digitais`): `{canal, ponto, descricao, tipo, funcao, fase, contato, nome_curto, cor}`,
+  tipo `TRIP | PARTIDA | ESTADO_DJ | COMANDO_ABRIR | COMANDO_FECHAR | BLOQUEIO_86 | OUTRO`. Efetivo = template do
+  modelo (URP-6000: tabela de pontos do driver) + o salvo (ganha canal a canal). Canal em nenhum dos dois = OUTRO
+  com aviso `canal_sem_mapa`; o nome só serve para a **sugestão** no cadastro (a lógica usa só o tipo).
+- **Zero**: 1ª borda 0→1 de canal TRIP → senão de PARTIDA → senão o disparo (`inicio_falta_ms`). `analise.zero = {tipo, rotulo, amostra, ms, funcao, canal}`.
+- **Eventos**: `disturbio`, `partida`, `trip`, `comando_abrir`, `abertura_real`, `dj_aberto` (52a 1→0 / 52b 0→1), `fim_trip`, `disparo`.
+- **Distúrbio**: 1ª amostra (2 seguidas) em que `|x[i] − x[i−N]|` passa de 10% do pico, nas tensões (corrente só com degrau ≤ 5% do pico).
+- **Abertura real**: 1ª amostra a partir da qual o RMS de 1 ciclo das 3 correntes fica < max(10% do RMS antes do evento, 1,2 degrau).
+- **Tempos**: distúrbio→TRIP, TRIP→abertura real (`disjuntor_lento` > 100 ms), abertura real→52.
+- **Salto (78)**: ângulo da DFT de 1 ciclo referida a 60 Hz, ciclo que termina antes do distúrbio × 1º ciclo inteiro depois;
+  ciclo alterado por cruzamentos ascendentes (interpolação, histerese de 30% do pico); frequência ciclo a ciclo depois.
+- **Avisos**: `salto_amostragem` (múltiplo exato de 360°/N sem transitório), `tensao_fora` (±30% da nominal FN ou FF),
+  `corrente_grosseira` (degrau > 10% do RMS de carga), `canal_sem_mapa`, `disjuntor_lento`, `corrente_baixa`, `relacao_diferente`.
+- **Reescala**: RTP/RTC real do cadastro ≠ a que escalou a gravação (`relacoes`) → `reescala.sugerida`
+  (`fator = real / usado`); `PATCH {reescalar:true}` grava em `metadados.reescala` e o `/dados` já sai reescalado.
+- Caso de teste: `__fixtures__/urp6000-dj-med-2026-12-14T15-20-13-522.bin.gz` (TRIP 78), `analise-trip.spec.ts`.
 
 ### COMTRADE (`oscilografias/comtrade.ts`)
 

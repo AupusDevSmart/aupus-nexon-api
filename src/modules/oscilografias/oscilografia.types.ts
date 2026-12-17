@@ -58,4 +58,6 @@ export interface OscilografiaNormalizada {
   digitais: CanalDigital[];
   /** false enquanto os parâmetros do driver não forem conferidos em bancada (a tela avisa). */
   validado_em_bancada: boolean;
+  /** RTP/RTC que o relé (ou o diagrama) informou e que escalaram esta gravação; null = não informada. */
+  relacoes?: { rtp: number | null; rtc: number | null };
 }

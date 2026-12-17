@@ -118,7 +118,11 @@ export type AcaoAuditoria =
   | 'oscilografia_analisada'
   | 'oscilografia_comentada'
   | 'oscilografia_exportada'
-  | 'oscilografia_baixada_manual';
+  | 'oscilografia_baixada_manual'
+  // NEXON-230: cadastro do relé para a oscilografia (mapa de canais digitais, RTP/RTC real, tensão
+  // nominal, ajuste do 78; objeto_tipo 'rele_oscilografia_config') e reescala de uma oscilografia
+  | 'oscilografia_config_rele'
+  | 'oscilografia_reescalada';
 
 export interface RegistroAcesso {
   autorId: string | null;
