@@ -1,10 +1,17 @@
-import { Body, Controller, Get, HttpCode, HttpStatus, Param, Patch, Post, Query, Res, UseGuards } from '@nestjs/common';
+import { Body, Controller, Get, HttpCode, HttpStatus, Param, Patch, Post, Put, Query, Res, UseGuards } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import type { Response } from 'express';
 import { CurrentUser, JwtAuthGuard, Permissions } from '@/core';
 import { Cliente, type ClienteInfo } from '@/core/common/cliente-info';
 import { OscilografiaAquisicaoService } from './aquisicao/aquisicao.service';
-import { AtualizarOscilografiaDto, BaixarOscilografiaDto, ListarOscilografiasDto } from './dto/oscilografias.dto';
+import {
+  AtualizarOscilografiaDto,
+  BaixarOscilografiaDto,
+  ComtradeQueryDto,
+  ConfigReleQueryDto,
+  ListarOscilografiasDto,
+  SalvarConfigReleDto,
+} from './dto/oscilografias.dto';
 import { OscilografiasService, type UsuarioOscilografia } from './oscilografias.service';
 
 /**
@@ -36,6 +43,19 @@ export class OscilografiasController {
     );
   }
 
+  @Get('rele-config')
+  @ApiOperation({ summary: 'NEXON-230: cadastro do relé para a oscilografia (mapa de canais digitais, RTP/RTC real, tensão nominal, ajuste 78)' })
+  configRele(@Query() q: ConfigReleQueryDto, @CurrentUser() user?: UsuarioOscilografia) {
+    return this.oscilografias.obterConfigRele(q.equipamento_id, q.oscilografia_id, user);
+  }
+
+  @Put('rele-config')
+  @Permissions('equipamentos.manage')
+  @ApiOperation({ summary: 'NEXON-230: salva o cadastro do relé para a oscilografia (auditado)' })
+  salvarConfigRele(@Body() dto: SalvarConfigReleDto, @CurrentUser() user?: UsuarioOscilografia, @Cliente() cliente?: ClienteInfo) {
+    return this.oscilografias.salvarConfigRele(dto, user, cliente);
+  }
+
   @Get(':id')
   @ApiOperation({ summary: 'Metadados, comentário, equipamento e rótulo («Sobretensão (59)»)' })
   obter(@Param('id') id: string, @CurrentUser() user?: UsuarioOscilografia) {
@@ -60,14 +80,15 @@ export class OscilografiasController {
   }
 
   @Get(':id/comtrade')
-  @ApiOperation({ summary: '.zip com .cfg + .dat (COMTRADE IEEE C37.111-1999, ASCII)' })
+  @ApiOperation({ summary: '.zip com .cfg + .dat (COMTRADE IEEE C37.111-1999, ASCII); ?ajustado=1 com zero e reescala da análise' })
   async comtrade(
     @Param('id') id: string,
+    @Query() q: ComtradeQueryDto,
     @Res() res: Response,
     @CurrentUser() user?: UsuarioOscilografia,
     @Cliente() cliente?: ClienteInfo,
   ): Promise<void> {
-    enviarZip(res, await this.oscilografias.comtrade(id, user, cliente));
+    enviarZip(res, await this.oscilografias.comtrade(id, user, cliente, q.ajustado === true));
   }
 }
 

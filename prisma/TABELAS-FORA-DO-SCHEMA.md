@@ -30,7 +30,8 @@ monorepo mas nunca modeladas.
 | `equipamentos_dados_dia`, `equipamentos_dados_dia_marca` | AupusNexOn — resumo diário dos gráficos de mês/ano (NEXON-28); colunas `consumida_kwh`, `injetada_kwh`, `fluxo_leituras` do gráfico do DJ de semana/mês (NEXON-219) | `.../2026-10-20d_equipamentos_dados_dia.sql` e `2026-12-14d_equipamentos_dados_dia_fluxo.sql` |
 | `contas`, `conta_usuarios`, `conta_admin_plantas` | AupusNexOn — conta do cliente, membros e plantas do Administrador da conta (NEXON-152, ADR 0008) | `.../2026-11-30a_contas_usuarios.sql` |
 | `mqtt_credenciais` | AupusNexOn — usuário MQTT por TON (NEXON-208) | `.../2026-12-14_mqtt_credenciais.sql` |
-| `rele_oscilografias` | AupusNexOn — oscilografias do relé: bruto baixado pela TON (`osc lista/ler`) + revisão do trip do DJ (NEXON-219: DJ, origem, trip, progresso, quem abriu); acesso só por `$queryRaw` | `.../2026-12-14b_rele_oscilografia.sql` + `.../2026-12-14e_rele_oscilografias_revisao.sql` |
+| `rele_oscilografias` | AupusNexOn — oscilografias do relé: bruto baixado pela TON (`osc lista/ler`) + revisão do trip do DJ (NEXON-219: DJ, origem, trip, progresso, quem abriu; NEXON-230: `metadados` com a análise do trip e a reescala); acesso só por `$queryRaw` | `.../2026-12-14b_rele_oscilografia.sql` + `.../2026-12-14e_rele_oscilografias_revisao.sql` + `.../2026-12-17_rele_osc_mapa_canais_analise.sql` |
+| `rele_oscilografia_config` | AupusNexOn — cadastro do relé para a oscilografia: marco «baixar desde», mapa de canais digitais, RTP/RTC real, tensão nominal e ajuste do 78 (NEXON-230); acesso só por `$queryRaw` | `.../2026-12-14g_rele_osc_baixar_desde.sql` + `.../2026-12-17_rele_osc_mapa_canais_analise.sql` |
 | `cameras_equipamentos` | AupusNexOn — equipamentos que cada câmera mostra (câmera no comando do DJ, NEXON-219); acesso só por `$queryRaw`/`$executeRaw` | `.../2026-12-14c_cameras_equipamentos.sql` |
 | `iot_*` (7 tabelas) | `/var/www/iot_nexon/` — outro sistema | fora deste monorepo |
 
