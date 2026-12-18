@@ -79,6 +79,19 @@ export function resetRemotoLiberado(djId: string, releIds: Array<string | null |
   return ![djId, ...releIds].some((x) => !!x && bloqueados.has(String(x).trim()));
 }
 
+/**
+ * DJs com a trava de PROTEÇÃO ATUADA desligada para teste (o resto continua: leitura recente, 86,
+ * seletora Local/Desligado). 18/12/2026, pedido do usuário: GYN COMERCIO DJ-MED, para testar o Fechar
+ * com a 59 da fase C atuada. REMOVER o id depois do teste. Env RELE_FECHAR_PROTECAO_LIBERADO soma ids.
+ */
+const FECHAR_PROTECAO_LIBERADO_TESTE = ['cmx67pmse31jjjqrzqmu1wlbg'];
+
+export function fecharComProtecaoLiberado(djId: string): boolean {
+  const ids = idsLiberados(process.env.RELE_FECHAR_PROTECAO_LIBERADO);
+  FECHAR_PROTECAO_LIBERADO_TESTE.forEach((x) => ids.add(x));
+  return ids.has(String(djId ?? '').trim());
+}
+
 export interface ContextoIntertravamento {
   /** Nome do ponto acionado. */
   nomePonto: string;
@@ -91,6 +104,8 @@ export interface ContextoIntertravamento {
   ehDisjuntorOuRele: boolean;
   /** Reset remoto liberado para este DJ/relé (após validação). */
   resetLiberado: boolean;
+  /** Trava de proteção atuada desligada para este DJ (teste, ver FECHAR_PROTECAO_LIBERADO_TESTE). */
+  protecaoLiberada?: boolean;
   /** Última leitura do relé ligado ao DJ (null = nenhuma). `undefined` = DJ sem relé ligado. */
   leitura?: { dados: Record<string, unknown>; em: Date } | null;
   agora: Date;
@@ -132,7 +147,7 @@ export function avaliarIntertravamento(ctx: ContextoIntertravamento): BloqueioIn
   }
   const d = ctx.leitura.dados;
   const prot = protecoesAtuadas(d);
-  if (prot.length) {
+  if (prot.length && !ctx.protecaoLiberada) {
     return {
       code: 'FECHAR_PROTECAO_ATUADA',
       message: `Proteção atuada no relé (${prot.join(', ')}): fechamento bloqueado. Normalize a condição e faça o reset no painel antes de fechar.`,

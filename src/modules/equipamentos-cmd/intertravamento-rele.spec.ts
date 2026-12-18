@@ -25,6 +25,12 @@ describe('avaliarIntertravamento (NEXON-217)', () => {
     expect(r?.message).toContain('59');
   });
 
+  it('DJ com a trava de proteção liberada (teste 18/12): 59 atuada não trava, 86 continua travando', () => {
+    expect(avaliarIntertravamento({ ...base, leitura: leitura13dez, protecaoLiberada: true })?.code).not.toBe('FECHAR_PROTECAO_ATUADA');
+    const com86 = { ...leitura13dez, dados: { ...leitura13dez.dados, lib_86: 0 } };
+    expect(avaliarIntertravamento({ ...base, leitura: com86, protecaoLiberada: true })?.code).toBe('FECHAR_86_BLOQUEADO');
+  });
+
   it('Fechar com tudo normal e seletora em Remoto → libera', () => {
     expect(avaliarIntertravamento(base)).toBeNull();
   });

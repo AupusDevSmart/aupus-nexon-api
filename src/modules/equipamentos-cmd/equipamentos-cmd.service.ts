@@ -19,7 +19,7 @@ import { AcionarPontoResultDto } from './dto/acionar-ponto-result.dto';
 import { ClienteInfo } from '../../core/common/cliente-info';
 import { momentoEmSaoPaulo } from '../../shared/util/janela-horario';
 import { avaliarRestricoes, ehMedidor, sujeitoPermissaoPorUnidade } from './restricoes-comando';
-import { avaliarIntertravamento, BloqueioIntertravamento, ehFechar, ehReset, resetRemotoLiberado } from './intertravamento-rele';
+import { avaliarIntertravamento, BloqueioIntertravamento, ehFechar, ehReset, fecharComProtecaoLiberado, resetRemotoLiberado } from './intertravamento-rele';
 import { capacidades, MSG_SOMENTE_LEITURA, papelCanonico } from '../../core/modules/auth/papeis';
 
 /**
@@ -971,6 +971,7 @@ export class EquipamentosCmdService {
       coilsFechar,
       ehDisjuntorOuRele: true,
       resetLiberado: resetRemotoLiberado(eqId, [relayEquipId]),
+      protecaoLiberada: fecharComProtecaoLiberado(eqId),
       leitura,
       agora: new Date(),
     });
