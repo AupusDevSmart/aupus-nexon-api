@@ -565,8 +565,15 @@ export class PivoTonService implements OnModuleInit {
     const t = alvo.tonId.trim();
     const b = alvo.bomba;
     const args = b ? `${b.mac} ${b.liga} ${b.desliga} ${b.pulso}` : '0';
-    if (this.bombaEnviada.get(t) === args) return;
-    if (!b && !this.bombaEnviada.has(t) && !this.bombaRemotaNaTon.get(t)) return;
+    // Já enviada (persistida no banco: sobrevive ao restart da API, 17/12). Só reenvia se o cadastro
+    // mudou ou se a TON disse no "pivo status" que NÃO tem bomba (ex.: regravada).
+    if (!this.bombaEnviada.has(t)) {
+      const r = await this.prisma.$queryRaw<Array<{ args: string }>>`SELECT args FROM pivo_ton_bomba_enviada WHERE ton_id = ${t}::bpchar LIMIT 1`.catch(() => []);
+      if (r[0]?.args) this.bombaEnviada.set(t, r[0].args);
+    }
+    const naTon = this.bombaRemotaNaTon.get(t);
+    if (this.bombaEnviada.get(t) === args && (b ? naTon !== false : naTon !== true)) return;
+    if (!b && !this.bombaEnviada.has(t) && !naTon) return;
     await x.passo('ton', b ? `Configurando a bomba remota na TON (BO${b.liga} liga / BO${b.desliga} desliga na TON ${b.mac}, por LoRa)` : 'Removendo a bomba remota da TON', null);
     try {
       await this.cmd.comandoTon({ equipamentoId: x.pivoId, tonId: t, cmd: `pivo bomba ${args}`, rotulo: 'Bomba remota do pivô na TON', ackOk: /^pivo_bomba_ok/, janela: JANELA_CONFIG }, x.user, x.cliente);
@@ -578,6 +585,9 @@ export class PivoTonService implements OnModuleInit {
     }
     this.bombaEnviada.set(t, args);
     this.bombaRemotaNaTon.set(t, !!b);
+    await this.prisma.$executeRaw`
+      INSERT INTO pivo_ton_bomba_enviada (ton_id, args, enviado_em) VALUES (${t}::bpchar, ${args}, now())
+      ON CONFLICT (ton_id) DO UPDATE SET args = EXCLUDED.args, enviado_em = now()`.catch(() => undefined);
     await x.passo('ton', b ? 'Bomba remota configurada na TON' : 'Bomba remota removida da TON', true);
   }
 
@@ -589,6 +599,7 @@ export class PivoTonService implements OnModuleInit {
     this.cfgEnviada.delete(tonId.trim());
     this.bombaEnviada.delete(tonId.trim());
     this.cfgNaTon.delete(tonId.trim());
+    void this.prisma.$executeRaw`DELETE FROM pivo_ton_bomba_enviada WHERE ton_id = ${tonId.trim()}::bpchar`.catch(() => undefined);
   }
 
   /**
