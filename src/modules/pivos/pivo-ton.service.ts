@@ -700,11 +700,13 @@ export class PivoTonService implements OnModuleInit {
         if (m?.[1] === 'pivo_ja_ligado' && eAntes !== 1 && eAntes !== 2
             && (await this.confirmarPeloEstado(x, t, (st) => st.e !== 0))) {
           await x.passo('ton', 'O 1º envio do Ligar chegou (o ack se perdeu no rádio) — a TON está partindo', true);
-        } else if (m) { await x.fim('falhou', `A TON não ligou: ${TXT_RECUSA[m[1]] ?? m[1]}`); return; }
+        } else if (m && TXT_RECUSA[m[1]]) { await x.fim('falhou', `A TON não ligou: ${TXT_RECUSA[m[1]]}`); return; }
         else {
-          // Sem ack (rádio): a TON pode ter recebido e já estar partindo — pergunta o estado antes de dar falha.
+          // Sem ack (rádio) OU ack com código que não existe (texto corrompido pelo rádio: 17/12, Pivô 11,
+          // "pivo__jgQndo" = "pivo_ligando" embaralhado — o pivô ligou e o NexON dava falha).
+          // A TON pode ter recebido e já estar partindo — pergunta o estado antes de dar falha.
           if (!(await this.confirmarPeloEstado(x, t, (st) => st.e !== 0, 5_000))) throw e;
-          await x.passo('ton', 'Sem confirmação do rádio, mas a TON está partindo', true);
+          await x.passo('ton', m ? 'Resposta da TON chegou corrompida pelo rádio, mas a TON está partindo' : 'Sem confirmação do rádio, mas a TON está partindo', true);
         }
       }
       await this.prisma.$executeRaw`
@@ -733,7 +735,9 @@ export class PivoTonService implements OnModuleInit {
         janela: { confirmar: this.estadoNovo(alvo.tonId, this.n, (e) => e === 0) } }, x.user, x.cliente);
     } catch (e) {
       // Sem ack (rádio): se a TON já está parada, o Desligar valeu.
-      if (/não aplicou "[^"]*": pivo_/.test((e as any)?.response?.message || (e as Error)?.message || '')) throw e;
+      // Recusa conhecida da TON = falha de verdade; código desconhecido = ack corrompido pelo rádio → confere o estado.
+      const cod = /não aplicou "[^"]*": (pivo_\w+)/.exec((e as any)?.response?.message || (e as Error)?.message || '')?.[1];
+      if (cod && TXT_RECUSA[cod]) throw e;
       if (!(await this.confirmarPeloEstado(x, alvo.tonId, (st) => st.e === 0, 5_000))) throw e;
       r = { msg: 'pivo_parada_executada' };
       await x.passo('ton', 'Sem confirmação do rádio, mas a TON está parada', true);
