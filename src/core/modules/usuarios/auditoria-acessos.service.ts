@@ -49,6 +49,9 @@ export type AcaoAuditoria =
   | 'acesso_negado'
   // NEXON-25 (Configurações › Notificações)
   | 'regra_notificacao'
+  // NEXON-213 — Relatórios › Notificações (objeto_tipo 'equipamento')
+  | 'notificacao_equipamento'
+  | 'ton_nobreak'
   // NEXON-31 (unifilar: layout e agrupamentos)
   | 'diagrama_layout'
   // NEXON-37 (config "Usina" da análise de geração, inclusive a fonte da geração)
