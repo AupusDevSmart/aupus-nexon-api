@@ -60,3 +60,13 @@ SQL: `db/manual-migrations/2026-11-24b_falta_energia.sql` (depois do `2026-11-24
 Credencial do WhatsAupus: a mesma do envio de notificações (`bdo.configuracoes.whatsapp_api_key`),
 ou `WHATSAUPUS_URL`/`WHATSAUPUS_API_KEY`. Base do callback: `NEXON_API_PUBLIC_URL`
 (padrão `https://aupus-nexon-api.aupusenergia.com.br/api/v1`).
+
+## Nobreak e notificação (NEXON-213)
+
+- Aviso de falta só vale de TON com **nobreak marcado** (`equipamentos.tem_nobreak`, em Relatórios › Notificações
+  ao escolher a TON). Sem nobreak a TON não separa falta de rede de queda de internet: `receberDaTon` ignora a
+  falta (o retorno segue processado) e nada é aberto na distribuidora.
+- A mensagem às pessoas sai de `notificacoes-equipamento/notificacoes-disparo.service.ts`: uma por instalação, com o
+  protocolo; sem protocolo em 5 min (ou abertura com erro), sai sem o número. Se a falta foi avisada, o retorno é
+  sempre avisado aos mesmos destinatários. Durante a falta, sem comunicação/falha/proteção da instalação não geram
+  mensagem separada (entram na "Situação" da mensagem da falta).

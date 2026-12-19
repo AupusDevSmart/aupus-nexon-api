@@ -58,10 +58,15 @@ function montar() {
       })),
     },
     usuarios: { findFirst: jest.fn(async () => ({ id: 'd1', nome: 'João', cpf_cnpj: '12345678909', telefone: '62998765432' })) },
-    $queryRaw: jest.fn(async () => [
-      { chave: 'whatsapp_base_url', valor: 'https://wpp.teste' },
-      { chave: 'whatsapp_api_key', valor: 'chave' },
-    ]),
+    // NEXON-213: a TON do teste tem nobreak (sem ele o aviso de falta é ignorado).
+    $queryRaw: jest.fn(async (sql: TemplateStringsArray) =>
+      sql.join('').includes('tem_nobreak')
+        ? [{ ok: true }]
+        : [
+            { chave: 'whatsapp_base_url', valor: 'https://wpp.teste' },
+            { chave: 'whatsapp_api_key', valor: 'chave' },
+          ],
+    ),
   };
   const chamados: any = {
     abrir: jest.fn(async () => ({ id: 'c1', numero: 42 })),
@@ -73,7 +78,7 @@ function montar() {
   const scope: any = { assertPlantaInScope: jest.fn(), getScope: jest.fn(async () => null), isScoped: () => false };
   const mqtt: any = { setEnergiaHook: jest.fn() };
   const svc = new FaltaEnergiaService(prisma, chamados, auditoria, scope, mqtt);
-  return { svc, eventos, chamados, auditoria, mqtt };
+  return { svc, eventos, chamados, auditoria, mqtt, prisma };
 }
 
 const acoes = (auditoria: any) => auditoria.registrar.mock.calls.map((c: any[]) => c[0].acao);
@@ -96,6 +101,13 @@ describe('FaltaEnergiaService', () => {
     const { svc, mqtt } = montar();
     svc.onModuleInit();
     expect(mqtt.setEnergiaHook).toHaveBeenCalled();
+  });
+
+  it('TON sem nobreak no cadastro: aviso de falta ignorado (queda de internet não vira reclamação)', async () => {
+    const { svc, eventos, prisma } = montar();
+    prisma.$queryRaw.mockImplementation(async () => [{ ok: false }]);
+    await svc.receberDaTon('ton1', { evento: 'falta' });
+    expect(eventos.linhas).toHaveLength(0);
   });
 
   it('falta → chamado externo → robô → protocolo → energia volta: chamado resolvido', async () => {

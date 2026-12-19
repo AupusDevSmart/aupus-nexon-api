@@ -26,6 +26,7 @@ import { LogsMqttModule } from './modules/logs-mqtt/logs-mqtt.module';
 import { HistoricoEventosModule } from './modules/historico-eventos/historico-eventos.module';
 import { RegrasLogsMqttModule } from './modules/regras-logs-mqtt/regras-logs-mqtt.module';
 import { RegrasNotificacaoModule } from './modules/regras-notificacao/regras-notificacao.module';
+import { NotificacoesEquipamentoModule } from './modules/notificacoes-equipamento/notificacoes-equipamento.module';
 import { RelatoriosModule } from './modules/relatorios/relatorios.module';
 import { RelatoriosOperacaoModule } from './modules/relatorios-operacao/relatorios-operacao.module';
 import { BombaCombustivelModule } from './modules/bomba-combustivel/bomba-combustivel.module';
@@ -117,6 +118,7 @@ import { IotCatalogModule } from './modules/iot-catalog/iot-catalog.module';
     HistoricoEventosModule,
     RegrasLogsMqttModule,
     RegrasNotificacaoModule,
+    NotificacoesEquipamentoModule,
     UploadsModule,
     IoTModule,
     OtaModule,

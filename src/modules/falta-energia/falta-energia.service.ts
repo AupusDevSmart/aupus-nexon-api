@@ -79,6 +79,12 @@ export class FaltaEnergiaService implements OnModuleInit {
         this.logger.warn(`[falta-energia] TON ${tonId} sem planta: aviso ignorado`);
         return;
       }
+      // NEXON-213: sem nobreak a TON não distingue falta de rede de queda de internet; reclamação
+      // automática na distribuidora só para TON com nobreak marcado no cadastro.
+      if (aviso.tipo === 'falta' && !(await this.tonTemNobreak(tonId))) {
+        this.logger.warn(`[falta-energia] TON ${tonId} sem nobreak no cadastro: aviso de falta ignorado`);
+        return;
+      }
       if (aviso.tipo === 'falta') await this.registrarFalta(inst, aviso.em, 'TON', dados);
       else await this.registrarRetorno(inst, aviso.em, dados);
     } catch (e) {
@@ -501,6 +507,12 @@ export class FaltaEnergiaService implements OnModuleInit {
     });
     if (!e) return null;
     return this.montarInstalacao(t(e.unidade_id), t(e.planta_id), { id: e.id.trim(), nome: e.nome });
+  }
+
+  private async tonTemNobreak(tonId: string): Promise<boolean> {
+    const rows = await this.prisma.$queryRaw<Array<{ ok: boolean }>>`
+      SELECT COALESCE(tem_nobreak, false) AS ok FROM equipamentos WHERE TRIM(id) = ${tonId.trim()} LIMIT 1`;
+    return !!rows[0]?.ok;
   }
 
   private instalacaoDaUnidade(unidadeId: string) {
