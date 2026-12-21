@@ -975,6 +975,7 @@ export class EquipamentosService {
       semDiagrama,
       semPlano,
       ocultarVirtuais,
+      origem,
       tipo,
       mqtt_habilitado,
       orderBy = 'created_at',
@@ -1062,6 +1063,11 @@ export class EquipamentosService {
         ],
       });
     }
+
+    // NEXON-245: equipamento da Topologia (TON, Power Meter, relé...) só aparece na
+    // Topologia, e o do unifilar só fora dela. 'ambos' (inversor, pivô...) nos dois.
+    if (origem === 'unifilar') where.AND.push({ origem: { in: ['unifilar', 'ambos'] } });
+    if (origem === 'topologia') where.AND.push({ origem: { in: ['iot', 'ambos'] } });
 
     // Filtro semPlano - equipamentos sem plano de manutenção
     if (semPlano !== undefined) {

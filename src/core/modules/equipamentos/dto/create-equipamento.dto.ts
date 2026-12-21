@@ -1,4 +1,4 @@
-import { IsString, IsOptional, IsNotEmpty, IsEnum, IsInt, IsBoolean, IsDateString, IsArray, ValidateNested } from 'class-validator';
+import { IsString, IsOptional, IsNotEmpty, IsEnum, IsIn, IsInt, IsBoolean, IsDateString, IsArray, ValidateNested } from 'class-validator';
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { Type, Transform } from 'class-transformer';
 
@@ -281,6 +281,16 @@ export class CreateEquipamentoDto {
   @IsOptional()
   @IsBoolean()
   automacao?: boolean;
+
+  @ApiPropertyOptional({
+    description:
+      "NEXON-245: onde aparece. 'unifilar' (listagens e unifilar), 'iot' (só na Topologia) ou " +
+      "'ambos'. Omitido: o banco deriva do tipo do equipamento.",
+    enum: ['unifilar', 'iot', 'ambos'],
+  })
+  @IsOptional()
+  @IsIn(['unifilar', 'iot', 'ambos'])
+  origem?: 'unifilar' | 'iot' | 'ambos';
 
   @ApiPropertyOptional({
     description:

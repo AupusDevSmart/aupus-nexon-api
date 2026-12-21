@@ -1174,6 +1174,11 @@ model equipamentos {
   /// Indica que o equipamento expoe pontos (comando/status/medicao) para integracao com TONs.
   /// Equipamentos com automacao=true podem ser alvo de BO mapping em ton_bo.
   automacao              Boolean                          @default(false)
+  /// NEXON-245: onde o equipamento aparece. 'unifilar' (cadastro, listagens, unifilar),
+  /// 'iot' (só na Topologia: TON, Power Meter, relé...) ou 'ambos'. Trigger
+  /// trg_equipamentos_origem deriva do tipo (tipos_equipamentos.disp_unifilar/disp_iot)
+  /// ao criar ou trocar o tipo; o cadastro pode sobrescrever.
+  origem                 String                           @default("unifilar") @db.VarChar(12)
   label_position         String?                          @default("top") @db.VarChar(10)
   fabricante_custom      String?                          @db.VarChar(255)
   label_offset_x         Float?                           @db.Real
