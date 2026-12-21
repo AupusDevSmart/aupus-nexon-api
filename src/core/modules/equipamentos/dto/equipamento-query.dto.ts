@@ -120,6 +120,16 @@ export class EquipamentoQueryDto {
   ocultarVirtuais?: boolean;
 
   @ApiPropertyOptional({
+    description:
+      "NEXON-245: 'unifilar' = só o que aparece fora da Topologia (listagens, unifilar); " +
+      "'topologia' = só o que aparece na Topologia. 'ambos' entra nos dois. Sem o filtro, vem tudo.",
+    enum: ['unifilar', 'topologia'],
+  })
+  @IsOptional()
+  @IsIn(['unifilar', 'topologia'])
+  origem?: 'unifilar' | 'topologia';
+
+  @ApiPropertyOptional({
     example: 'nome',
     enum: ['nome', 'criticidade', 'created_at', 'fabricante', 'valor_contabil'],
     description: 'Campo para ordenação'
