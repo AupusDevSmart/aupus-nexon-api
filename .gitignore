@@ -24,3 +24,6 @@ firmware-compiler/prebuilt/*.bin
 firmware-compiler/prebuilt/*.bak*
 *.bak*
 tools/etiquetas-ton/.venv/
+
+# Cache do Python (tools/etiquetas-ton, gerado em produção; travava o deploy.sh)
+__pycache__/
