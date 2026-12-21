@@ -37,6 +37,7 @@ describe('catálogo de pontos (NEXON-248)', () => {
     expect(() => resolverAlarmes([{ nome: 'Porta' }], 'DISJUNTOR')).toThrow(/evento/);
     expect(() => resolverAlarmes([{ nome: 'Porta', evento: 'sem_comunicacao' }], 'DISJUNTOR')).toThrow(/evento/);
     expect(() => resolverAlarmes([{ nome: 'Porta', evento: 'falha' }, { nome: 'porta!', evento: 'falha' }], 'DISJUNTOR')).toThrow(/repetido/);
+    expect(() => resolverAlarmes('x' as any, 'DISJUNTOR')).toThrow(/até 80/);
     expect(codigoCustom('Óleo — nível')).toBe('custom_oleo_nivel');
   });
 });

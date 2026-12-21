@@ -173,12 +173,15 @@ export interface AlarmeEscolhido { nome: string; codigo: string; evento: EventoC
  * Confere e completa o que veio do cadastro: nome do catálogo ganha o código dele; o resto é custom.
  * O evento pode ser trocado pela pessoa. Lança texto pronto para a tela.
  */
+const MAX_ALARMES = 80;
+
 export function resolverAlarmes(
   itens: Array<{ nome?: unknown; evento?: unknown }>,
   codigoTipo: string | null | undefined,
   isolamento?: Isolamento | null,
 ): AlarmeEscolhido[] {
   const porNome = new Map(catalogoDoTipo(codigoTipo).alarmes.map((p) => [p.rotulo, p]));
+  if (!Array.isArray(itens) || itens.length > MAX_ALARMES) throw new Error(`Informe até ${MAX_ALARMES} pontos de alarme`);
   const out = new Map<string, AlarmeEscolhido>();
   for (const i of itens) {
     const nome = String(i?.nome ?? '').trim();
