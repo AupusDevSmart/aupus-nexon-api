@@ -9,5 +9,6 @@ import { HistoricoEventosService } from './historico-eventos.service';
   imports: [PrismaModule, IoTModule, EquipamentosDadosModule],
   controllers: [HistoricoEventosController],
   providers: [HistoricoEventosService],
+  exports: [HistoricoEventosService],
 })
 export class HistoricoEventosModule {}

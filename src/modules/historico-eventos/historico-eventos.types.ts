@@ -60,6 +60,13 @@ export interface EventoHistorico {
   marcador: MarcadorEvento;
   /** Oscilografia gravada pelo relé neste trip/abertura (NEXON-219), quando houver. */
   oscilografia_id: string | null;
+  /**
+   * Interno (NEXON-247): pontos de alarme que o evento representa, para o envio de notificações.
+   * Não sai na API (`listar` remove).
+   */
+  pontos?: string[];
+  /** Interno (NEXON-247): falta de energia, que vale para todos os equipamentos da instalação. */
+  da_unidade?: boolean;
 }
 
 export interface PaginaHistorico {

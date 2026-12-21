@@ -131,6 +131,29 @@ function agruparProtecoes(ps: ProtecaoRele[]): ProtecaoRele[][] {
   return out;
 }
 
+/**
+ * Pontos de alarme de um grupo de proteções (NEXON-247): 59 → trip_59; 50/51 só no neutro →
+ * trip_50n/trip_51n; falha da bobina → falha_rele. O bloqueio (86_painel) é o ponto
+ * trip_86 só junto de uma proteção: sozinho é alguém apertando o botão no painel, não uma falha.
+ */
+export function pontosDasProtecoes(grupo: ProtecaoRele[]): string[] {
+  const out = new Set<string>();
+  if (grupo.every((p) => p.codigo.toLowerCase() === '86_painel')) return [];
+  for (const p of grupo) {
+    const c = p.codigo.toLowerCase();
+    if (!c) continue;
+    if (c === '86_painel') out.add('trip_86');
+    else if (c === 'fba') out.add('falha_rele');
+    else if ((c === '50' || c === '51') && p.fases.includes('N')) {
+      out.add(`trip_${c}n`);
+      if (p.fases.some((f) => f !== 'N')) out.add(`trip_${c}`);
+    } else out.add(`trip_${c.replace(/[^a-z0-9]+/g, '_')}`);
+  }
+  // "Trip" genérico marcado = qualquer proteção que atuou
+  if (grupo.some((p) => !['86_painel', 'fba', ''].includes(p.codigo.toLowerCase()))) out.add('trip');
+  return [...out];
+}
+
 /** Motivo legível de um grupo de proteções. `semTraducao` = algum código não está no dicionário. */
 export function motivoProtecoes(grupo: ProtecaoRele[], dic: DicionarioRele | null): { texto: string | null; semTraducao: boolean; painel: boolean } {
   const textos: string[] = [];
@@ -291,6 +314,8 @@ export function montarEventosDisjuntor(
     const ev = base(`falta:${f.id}`, f.inicio, 'Sem energia da concessionária', 'Concessionária', 'energia');
     ev.criticidade = 'alta';
     ev.marcador = 'alerta';
+    ev.pontos = ['falta_energia'];
+    ev.da_unidade = true;
     ev.chamado = f.chamado ? { ...f.chamado, protocolo: f.chamado.protocolo ?? f.protocolo ?? null } : null;
     ev.linha_do_tempo.push({ em: iso(f.inicio), texto: 'Falta de energia detectada', tom: 'erro' });
     if (f.chamado) ev.linha_do_tempo.push({ em: iso(f.inicio), texto: `Chamado aberto${f.chamado.numero ? ` nº ${f.chamado.numero}` : ''}` });
@@ -325,6 +350,8 @@ export function montarEventosDisjuntor(
         ev.marcador = 'erro';
         ev.linha_do_tempo.push({ em: iso(g[0].em), texto: `Proteção atuou: ${motivo}`, tom: 'erro' });
         ev.linha_do_tempo.push({ em: iso(x.em), texto: 'Disjuntor abriu', tom: 'erro' });
+        const cods = pontosDasProtecoes(g);
+        ev.pontos = cods.includes('trip') ? cods : [...cods, 'trip'];
         fecharProtecao(ev, g, ctx.viewerAupus && m.semTraducao);
         const ti = tripPerto(t);
         const logs = g.map((p) => p.id);
@@ -345,6 +372,7 @@ export function montarEventosDisjuntor(
         ev.marcador = 'erro';
         ev.linha_do_tempo.push({ em: iso(tr.em), texto: 'Relé deu trip', tom: 'erro' });
         ev.linha_do_tempo.push({ em: iso(x.em), texto: 'Disjuntor abriu', tom: 'erro' });
+        ev.pontos = ['trip'];
         paraOscilografia.push({ ev, logs: [tr.id], em: t });
         out.push(ev);
         return;
@@ -357,6 +385,7 @@ export function montarEventosDisjuntor(
       }
       const ev = base(`pos:${ctx.equipamento.id}:${t}`, x.em, 'Disjuntor aberto no painel', 'Painel local', 'painel');
       ev.linha_do_tempo.push({ em: iso(x.em), texto: 'Disjuntor aberto sem comando do NexON' });
+      ev.pontos = ['abertura_sem_comando'];
       paraOscilografia.push({ ev, logs: [], em: t });
       out.push(ev);
       return;
@@ -388,6 +417,8 @@ export function montarEventosDisjuntor(
     if (!painel) ev.marcador = 'erro';
     ev.linha_do_tempo.push({ em: iso(g[0].em), texto: painel ? 'Bloqueio acionado no painel' : `Proteção atuou: ${m.texto}`, tom: painel ? 'alerta' : 'erro' });
     if (trip) ev.linha_do_tempo.push({ em: iso(trips[ti].em), texto: 'Relé deu trip', tom: 'erro' });
+    ev.pontos = pontosDasProtecoes(g);
+    if (trip && !ev.pontos.includes('trip')) ev.pontos.push('trip');
     fecharProtecao(ev, g, ctx.viewerAupus && m.semTraducao);
     if (!painel) paraOscilografia.push({ ev, logs: [...g.map((p) => p.id), ...(trip ? [trips[ti].id] : [])], em: ms(g[0].em) });
     out.push(ev);
@@ -400,6 +431,7 @@ export function montarEventosDisjuntor(
     ev.criticidade = 'alta';
     ev.marcador = 'erro';
     ev.linha_do_tempo.push({ em: iso(tr.em), texto: 'Relé deu trip', tom: 'erro' });
+    ev.pontos = ['trip'];
     paraOscilografia.push({ ev, logs: [tr.id], em: ms(tr.em) });
     out.push(ev);
   });
