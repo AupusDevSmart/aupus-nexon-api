@@ -252,6 +252,23 @@ def a_dados(c, d):
     texto(c, d['sn'], 2.0 + wl + 0.9, SN_Y, _sn_pt(), LEX7, PRETO)
     wm = LEX5.largura('MAC', 4.6)
     texto(c, d['mac'], 2.0 + wm + 0.7, MAC_Y, 8, MONO, PRETO)
+    if d.get('defeito'):
+        tarja_defeito(c, d['defeito'])
+
+# (21/12/2026) TON com defeito: tarja preta "DEFEITO: <texto>" no lugar da linha de alimentação.
+def tarja_defeito(c, txt):
+    x0, x1, y0, h = 1.5, QR_X - 1.0, 0.9, 3.4
+    c.setFillColor(BRANCO); c.rect(x0 - 0.2, y0 - 0.3, x1 - x0 + 0.4, h + 0.8, stroke=0, fill=1)  # apaga 5 Vcc / 5 A
+    c.setFillColor(PRETO); c.roundRect(x0, y0, x1 - x0, h, 0.5, stroke=0, fill=1)
+    disp = x1 - x0 - 1.4
+    rot = 'DEFEITO: '
+    t = ' '.join(str(txt).split()).upper()
+    pt = 6.5
+    while pt > 4.2 and LEX7.largura(rot + t, pt) > disp: pt -= 0.1
+    if LEX7.largura(rot + t, pt) > disp:
+        while t and LEX7.largura(rot + t + '…', pt) > disp: t = t[:-1]
+        t = t.rstrip() + '…'
+    texto(c, rot + t, x0 + 0.7, y0 + (h - pt * 0.3528 * 0.72) / 2, pt, LEX7, BRANCO)
 
 # ================================================================== MINI ETIQUETA SN (15 x 8 mm)
 SW, SH = 15.0, 8.0

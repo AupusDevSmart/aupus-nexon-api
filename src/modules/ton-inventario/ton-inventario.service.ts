@@ -157,14 +157,20 @@ export class TonInventarioService {
   }
 
   /** PDF 1 bit (203 dpi) das etiquetas A, folhas 72 x 210 mm da Elgin i8 — gerado pelos scripts de tools/etiquetas-ton. */
-  async gerarEtiquetas(seqs: number[], porFolha: 9 | 12 = 12): Promise<Buffer> {
+  async gerarEtiquetas(seqs: number[], porFolha: 9 | 12 = 12, defeitos?: Record<string, string>): Promise<Buffer> {
     const unicos = [...new Set(seqs)];
-    const rows = await this.prisma.$queryRaw<Array<{ seq: number; tipo: number; versao: string; mac: string }>>`
-      SELECT seq, tipo, versao, mac FROM ton_inventario WHERE seq = ANY(${unicos}::int[])`;
+    const rows = await this.prisma.$queryRaw<Array<{ seq: number; tipo: number; versao: string; mac: string; defeito: boolean; defeito_obs: string | null }>>`
+      SELECT seq, tipo, versao, mac, defeito, defeito_obs FROM ton_inventario WHERE seq = ANY(${unicos}::int[])`;
     const porSeq = new Map(rows.map((r) => [r.seq, r]));
     const faltando = unicos.filter((s) => !porSeq.has(s));
     if (faltando.length) throw new NotFoundException(`SN não cadastrado: ${faltando.map(seq6).join(', ')}`);
-    const itens = unicos.map((s) => porSeq.get(s)!); // na ordem pedida
+    // Tarja "DEFEITO:" na etiqueta: texto pedido na tela > observação do cadastro; vazio = sem tarja.
+    const itens = unicos.map((s) => {
+      const r = porSeq.get(s)!; // na ordem pedida
+      const pedido = defeitos && Object.prototype.hasOwnProperty.call(defeitos, String(s)) ? String(defeitos[String(s)] ?? '') : undefined;
+      const txt = (pedido ?? (r.defeito ? r.defeito_obs?.trim() || 'NÃO USAR' : '')).trim().slice(0, 80);
+      return { seq: r.seq, tipo: r.tipo, versao: r.versao, mac: r.mac, defeito: txt || null };
+    });
 
     const dir = this.dirFerramenta();
     const py = join(dir, '.venv', 'bin', 'python');

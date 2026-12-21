@@ -56,7 +56,7 @@ export class TonInventarioController {
   async etiquetas(@Body() body: EtiquetasDto, @Res() res: Response, @CurrentUser() user?: ScopedUser) {
     this.service.assertPode(user);
     const n = body.por_folha ?? 12;
-    const pdf = await this.service.gerarEtiquetas(body.seqs, n);
+    const pdf = await this.service.gerarEtiquetas(body.seqs, n, body.defeitos);
     res.setHeader('Content-Type', 'application/pdf');
     res.setHeader('Content-Disposition', `inline; filename="Etiquetas_TON_i8_${n}_por_folha_1bit.pdf"`);
     res.send(pdf);

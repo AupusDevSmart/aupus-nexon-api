@@ -1,5 +1,5 @@
 import { Type } from 'class-transformer';
-import { ArrayMaxSize, ArrayMinSize, IsArray, IsBoolean, IsIn, IsInt, IsOptional, IsString, Matches, Max, MaxLength, Min } from 'class-validator';
+import { ArrayMaxSize, ArrayMinSize, IsArray, IsBoolean, IsIn, IsInt, IsObject, IsOptional, IsString, Matches, Max, MaxLength, Min } from 'class-validator';
 
 const MAC = /^([0-9A-Fa-f]{2}[:-]?){5}[0-9A-Fa-f]{2}$/;
 
@@ -46,4 +46,8 @@ export class EtiquetasDto {
 
   @IsOptional() @Type(() => Number) @IsIn([9, 12])
   por_folha?: 9 | 12;
+
+  /** Texto da tarja "DEFEITO:" por SN (chave = seq). Ausente: usa o defeito do cadastro. Vazio: sem tarja. */
+  @IsOptional() @IsObject()
+  defeitos?: Record<string, string>;
 }
