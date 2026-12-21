@@ -3390,8 +3390,11 @@ model iot_firmwares {
 model equipamento_pontos {
   id             String    @id @default(cuid()) @db.Char(26)
   equipamento_id String    @db.Char(26)
-  /// 'comando' | 'status' | 'medicao'
+  /// 'comando' | 'status' | 'medicao' | 'alarme'
   tipo           String    @db.VarChar(20)
+  /// Só em tipo='alarme' (NEXON-248): código estável do catálogo e evento (falha | alerta | falta_energia).
+  codigo         String?   @db.VarChar(60)
+  evento         String?   @db.VarChar(20)
   /// Nome livre do ponto (ex: "abrir", "fechar", "posicao", "corrente_a").
   /// Unico por equipamento.
   nome           String    @db.VarChar(100)

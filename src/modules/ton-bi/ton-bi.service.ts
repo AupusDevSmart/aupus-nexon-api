@@ -29,7 +29,7 @@ import {
  * Invariantes (espelham ton_bo):
  *  - TON precisa existir (deleted_at IS NULL).
  *  - bi_numero eh UNIQUE por ton_id (banco garante). Conflito -> 409.
- *  - equipamento_ponto_id, se fornecido, precisa existir + ser tipo='status'
+ *  - equipamento_ponto_id, se fornecido, precisa existir + ser tipo='status' ou 'alarme'
  *    + estar ativo. BI representa estado/indicacao, nao comando.
  *  - Soft delete via deleted_at — preserva historico.
  *
@@ -299,9 +299,9 @@ export class TonBiService {
     if (!ponto) {
       throw new BadRequestException(`Ponto ${pontoId} nao encontrado ou foi deletado`);
     }
-    if (ponto.tipo !== 'status') {
+    if (ponto.tipo !== 'status' && ponto.tipo !== 'alarme') {
       throw new BadRequestException(
-        `Ponto ${pontoId} eh do tipo "${ponto.tipo}" — BIs so aceitam tipo "status".`,
+        `Ponto ${pontoId} eh do tipo "${ponto.tipo}" — BIs so aceitam tipo "status" ou "alarme".`,
       );
     }
     if (!ponto.ativo) {

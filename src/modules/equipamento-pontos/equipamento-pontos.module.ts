@@ -3,6 +3,9 @@ import { PrismaModule } from '@/core';
 
 import { EquipamentoPontosController } from './equipamento-pontos.controller';
 import { EquipamentoPontosService } from './equipamento-pontos.service';
+import { EquipamentosDadosModule } from '../equipamentos-dados/equipamentos-dados.module';
+import { PontosAlarmeService } from './pontos-alarme.service';
+import { PontosAlarmeDeteccaoService } from './pontos-alarme-deteccao.service';
 
 /**
  * Modulo de CRUD de pontos logicos por equipamento.
@@ -10,9 +13,9 @@ import { EquipamentoPontosService } from './equipamento-pontos.service';
  * Roteado sob /equipamentos/:id/pontos.
  */
 @Module({
-  imports: [PrismaModule],
+  imports: [PrismaModule, EquipamentosDadosModule],
   controllers: [EquipamentoPontosController],
-  providers: [EquipamentoPontosService],
-  exports: [EquipamentoPontosService],
+  providers: [EquipamentoPontosService, PontosAlarmeService, PontosAlarmeDeteccaoService],
+  exports: [EquipamentoPontosService, PontosAlarmeService],
 })
 export class EquipamentoPontosModule {}

@@ -233,6 +233,7 @@ export class EquipamentoPontosService {
     unidade: string | null;
     ordem: number;
     ativo: boolean;
+    evento?: string | null;
     created_at: Date;
     updated_at: Date;
   }): EquipamentoPontoResponseDto => ({
@@ -240,6 +241,7 @@ export class EquipamentoPontosService {
     equipamento_id: row.equipamento_id,
     tipo: row.tipo as EquipamentoPontoResponseDto['tipo'],
     nome: row.nome,
+    evento: row.evento ?? null,
     unidade: row.unidade,
     ordem: row.ordem,
     ativo: row.ativo,

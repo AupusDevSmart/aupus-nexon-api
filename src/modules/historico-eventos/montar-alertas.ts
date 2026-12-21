@@ -48,7 +48,7 @@ export function montarEventosAlertas(alertas: AlertaLog[], equipamento: EventoHi
     const s = a.snapshot ?? {};
     if (s.kind === 'protecao_rele' || s.kind === 'trip' || s.reinicio === true) continue;
     const desde = data(s.desde);
-    const chave = `${s.origem === 'comunicacao' ? 'com' : s.kind ?? a.regra_nome ?? a.mensagem}|${desde ? desde.toISOString() : a.id}`;
+    const chave = `${s.origem === 'comunicacao' ? 'com' : s.kind === 'ponto_alarme' ? `ponto:${s.codigo}` : s.kind ?? a.regra_nome ?? a.mensagem}|${desde ? desde.toISOString() : a.id}`;
     const lista = porFato.get(chave) ?? [];
     lista.push(a);
     porFato.set(chave, lista);

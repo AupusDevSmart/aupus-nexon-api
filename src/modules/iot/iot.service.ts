@@ -353,7 +353,7 @@ export class IoTService {
                v.params->>'invertido' AS invertido,
                io.inputs ->> ('d' || v.canal) AS valor_raw, io.updated_at
         FROM iot_vinculos v
-        JOIN equipamento_pontos ep ON ep.id = v.equipamento_ponto_id AND ep.deleted_at IS NULL AND ep.ativo = true
+        JOIN equipamento_pontos ep ON ep.id = v.equipamento_ponto_id AND ep.deleted_at IS NULL AND ep.ativo = true AND ep.tipo = 'status'
         LEFT JOIN equipamento_io_estado io ON io.equipamento_id = v.fonte_equipamento_id
         WHERE v.fonte_tipo = 'ton_bi' AND v.ativo = true AND v.deleted_at IS NULL
           AND ep.equipamento_id = ${disjuntorId}::bpchar
@@ -364,7 +364,7 @@ export class IoTService {
                  b.invertido::text AS invertido,
                  io.inputs ->> ('d' || b.bi_numero) AS valor_raw, io.updated_at
           FROM ton_bi b
-          JOIN equipamento_pontos ep ON ep.id = b.equipamento_ponto_id AND ep.deleted_at IS NULL AND ep.ativo = true
+          JOIN equipamento_pontos ep ON ep.id = b.equipamento_ponto_id AND ep.deleted_at IS NULL AND ep.ativo = true AND ep.tipo = 'status'
           LEFT JOIN equipamento_io_estado io ON io.equipamento_id = b.ton_id
           WHERE b.ativo = true AND b.deleted_at IS NULL AND ep.equipamento_id = ${disjuntorId}::bpchar
           ORDER BY ep.ordem NULLS LAST, ep.nome`;

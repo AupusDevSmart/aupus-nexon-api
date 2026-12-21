@@ -73,7 +73,8 @@ export class UpdateEquipamentoPontoDto extends PartialType(
 export class EquipamentoPontoResponseDto {
   @ApiProperty() id!: string;
   @ApiProperty() equipamento_id!: string;
-  @ApiProperty({ enum: PONTO_TIPOS }) tipo!: PontoTipo;
+  @ApiProperty({ enum: [...PONTO_TIPOS, 'alarme'] }) tipo!: PontoTipo | 'alarme';
+  @ApiProperty({ nullable: true, description: 'Só em alarme: falha | alerta | falta_energia' }) evento!: string | null;
   @ApiProperty() nome!: string;
   @ApiProperty({ nullable: true }) unidade!: string | null;
   @ApiProperty() ordem!: number;

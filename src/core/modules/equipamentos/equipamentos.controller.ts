@@ -324,15 +324,21 @@ export class EquipamentosController {
   @UsePlantaScope({ entity: 'equipamento' })
   @Permissions('equipamentos.manage')
   @ApiOperation({ summary: 'Editar cadastro simplificado do unifilar (tag, localização, tipo, checks SCS)' })
-  editarCadastroUnifilar(
+  async editarCadastroUnifilar(
     @Param('id') id: string,
     @Body() dto: {
       tag?: string; localizacao_especifica?: string; tipo_equipamento_id?: string;
       possui_medicao?: boolean; possui_scs?: boolean; scs_comando?: boolean; scs_status?: boolean;
       pontos_comando?: string[]; pontos_status?: string[];
+      pontos_alarme?: Array<{ nome: string; evento?: string }>; isolamento?: string | null;
     },
+    @CurrentUser() user?: any,
+    @Cliente() cliente?: ClienteInfo,
   ) {
-    return this.equipamentosService.editarCadastroUnifilar(id, dto ?? {});
+    const antes = await this.equipamentosService.retratoParaAuditoria(id).catch(() => null);
+    const resultado = await this.equipamentosService.editarCadastroUnifilar(id, dto ?? {});
+    await this.auditarEdicao(id, antes, user, cliente, 'cadastro-unifilar');
+    return resultado;
   }
 
   @Patch(':id')
@@ -363,7 +369,7 @@ export class EquipamentosController {
    * Grava só o que mudou (campos da linha e dados técnicos, ex.: "alimenta" do disjuntor), com
    * nome/tag, planta e unidade para a busca. Falha na trilha só loga: a edição já foi feita.
    */
-  private async auditarEdicao(id: string, antes: Awaited<ReturnType<EquipamentosService['retratoParaAuditoria']>>, user: any, cliente?: ClienteInfo) {
+  private async auditarEdicao(id: string, antes: Awaited<ReturnType<EquipamentosService['retratoParaAuditoria']>>, user: any, cliente?: ClienteInfo, sub = '') {
     if (!this.auditoria || !antes) return;
     try {
       const depois = await this.equipamentosService.retratoParaAuditoria(id);
@@ -400,7 +406,7 @@ export class EquipamentosController {
         objetoTipo: 'equipamento',
         objetoId: eqId,
         dispositivo: cliente?.dispositivo ?? null,
-        rota: `PATCH /equipamentos/${eqId}`,
+        rota: `PATCH /equipamentos/${eqId}${sub ? `/${sub}` : ''}`,
         resultado: 'ok',
         detalhes: {
           usuario: user
