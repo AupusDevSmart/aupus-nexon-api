@@ -2,37 +2,26 @@ import { BadRequestException, ForbiddenException, Injectable, Logger, NotFoundEx
 import { Prisma } from '@prisma/client';
 import { PrismaService, PermissionScopeService, ScopedUser } from '@/core';
 import { AuditoriaAcessosService } from '@/core/modules/usuarios/auditoria-acessos.service';
-import { isGlobal, papelCanonico, type Papel } from '@/core/modules/auth/papeis';
+import { isGlobal, papelCanonico, ROTULO_PAPEL, type Papel } from '@/core/modules/auth/papeis';
 import type { ClienteInfo } from '@/core/common/cliente-info';
-import {
-  CreateRegraNotificacaoDto,
-  QueryRegrasNotificacaoDto,
-  UpdateRegraNotificacaoDto,
-} from './dto/regra-notificacao.dto';
-import { ANTECEDENCIA_DIAS_PADRAO, LIMITE_MINUTOS_PADRAO } from './regras-notificacao.constants';
-import { diffRegra, resumirAlteracoes, rotuloCanais, rotuloEvento, type AlteracaoCampo } from './regras-notificacao-auditoria';
+import { CreateRegraNotificacaoDto, QueryRegrasNotificacaoDto, UpdateRegraNotificacaoDto } from './dto/regra-notificacao.dto';
+import { EVENTOS_NOTIFICACAO, GRUPOS_NOTIFICACAO, lerItens, type ItemNotificacao } from './regras-notificacao.constants';
+import { diffRegra, resumirAlteracoes, rotuloCanais, rotuloEvento, rotuloGrupos, type AlteracaoCampo } from './regras-notificacao-auditoria';
+import { PontosNotificacaoService, type PontoNotificacao } from './pontos-notificacao.service';
+import { PessoasAcessoService, type EquipamentoInfo } from './pessoas-acesso.service';
 
 type Autor = ScopedUser & { nome?: string | null; email?: string | null };
 type Regra = Prisma.regras_notificacaoGetPayload<object>;
 type DadosRegra = Partial<
-  Pick<Regra, 'nome' | 'evento' | 'canais' | 'papeis' | 'planta_ids' | 'usuario_ids' | 'ativo' | 'limite_minutos' | 'antecedencia_dias'>
->;
-
-/** Nomes da tabela `roles` de cada papel canônico (inverso de papelCanonico). */
-const ROLES_DO_PAPEL: Partial<Record<Papel, string[]>> = {
-  admin: ['super_admin', 'admin'],
-  analista_automacao: ['analista_automacao', 'analista'],
-  analista_operacao: ['analista_operacao', 'gerente'],
-  proprietario: ['proprietario', 'propietario'],
-  operador: ['operador'],
-};
+  Pick<Regra, 'nome' | 'canais' | 'papeis' | 'usuario_ids' | 'ativo' | 'eventos' | 'equipamento_ids' | 'planta_ids' | 'vale_desde'>
+> & { itens?: ItemNotificacao[] };
 
 const limpar = (ids?: string[] | null) => [...new Set((ids ?? []).map((i) => String(i).trim()).filter(Boolean))];
 
 /**
- * NEXON-25 — Regras de notificação: quem é avisado, de quê e por qual canal.
- * Só as regras (o disparo é fase 2). Criar, editar e excluir gravam na trilha de acesso
- * (auditoria_acessos, acao 'regra_notificacao'), que aparece em Logs › Acessos.
+ * NEXON-247 — Notificações: quais pontos de quais equipamentos avisam, por quais canais e para quem.
+ * O envio é do AvisosService. Criar, editar e excluir gravam na trilha de acesso
+ * (auditoria_acessos, acao 'regra_notificacao').
  */
 @Injectable()
 export class RegrasNotificacaoService {
@@ -42,14 +31,68 @@ export class RegrasNotificacaoService {
     private readonly prisma: PrismaService,
     private readonly scopeService: PermissionScopeService,
     private readonly auditoria: AuditoriaAcessosService,
+    private readonly pontos: PontosNotificacaoService,
+    private readonly acesso: PessoasAcessoService,
   ) {}
 
+  // ─────────────────────────────── opções do modal ───────────────────────────────
+
+  /**
+   * Equipamentos que a pessoa vê, com os pontos de alarme de cada um. Sem ponto marcado também vem
+   * (lista vazia): a tela diz onde marcar. `notificacaoId` traz junto os pontos já gravados nela.
+   */
+  async equipamentosPossiveis(user?: ScopedUser, notificacaoId?: string) {
+    const gravados = notificacaoId ? (await this.findOne(notificacaoId, user)).itens : [];
+    const [plantas, eqs] = await Promise.all([this.scopeService.getScope(user), this.scopeService.getEquipamentosScope(user)]);
+    const c: Prisma.Sql[] = [Prisma.sql`e.deleted_at IS NULL`, Prisma.sql`p.deleted_at IS NULL`];
+    if (this.scopeService.isScoped(plantas)) c.push(Prisma.sql`TRIM(p.id) = ANY(${plantas}::text[])`);
+    if (eqs) c.push(Prisma.sql`TRIM(e.id) = ANY(${eqs}::text[])`);
+    const rows = await this.prisma.$queryRaw<Array<{ id: string; nome: string; tipo: string | null; unidade: string | null; planta_id: string; planta: string }>>`
+      SELECT TRIM(e.id) AS id, TRIM(e.nome) AS nome, COALESCE(TRIM(t.nome), TRIM(e.tipo_equipamento)) AS tipo,
+             TRIM(u.nome) AS unidade, TRIM(p.id) AS planta_id, TRIM(p.nome) AS planta
+        FROM equipamentos e
+        LEFT JOIN unidades u ON u.id = e.unidade_id
+        JOIN plantas p ON p.id = COALESCE(e.planta_id, u.planta_id)
+        LEFT JOIN tipos_equipamentos t ON t.id = e.tipo_equipamento_id
+       WHERE ${Prisma.join(c, ' AND ')}
+       ORDER BY p.nome, u.nome, e.nome`;
+    const pontos = await this.pontos.porEquipamento(rows.map((r) => r.id), gravados);
+    return rows.map((r) => ({ ...r, pontos: pontos.get(r.id) ?? [] }));
+  }
+
+  /** Grupos e pessoas com acesso a algum dos equipamentos. Quem não é da Aupus não vê a equipe Aupus. */
+  async destinatariosPossiveis(equipamentoIds: string[], user?: ScopedUser) {
+    const ids = limpar(equipamentoIds);
+    const infos = await this.exigirAcesso(ids, user);
+    const porEquip = await this.acesso.porEquipamento([...infos.values()]);
+    const verEquipe = this.daAupus(user);
+    const pessoas = new Map<string, { id: string; nome: string; papel: Papel; rotulo_papel: string; equipamentos: number }>();
+    for (const lista of porEquip.values()) {
+      for (const p of lista) {
+        if (!verEquipe && isGlobal(p.papel)) continue;
+        const atual = pessoas.get(p.id);
+        if (atual) atual.equipamentos++;
+        else pessoas.set(p.id, { id: p.id, nome: p.nome, papel: p.papel, rotulo_papel: ROTULO_PAPEL[p.papel] ?? p.papel, equipamentos: 1 });
+      }
+    }
+    const lista = [...pessoas.values()].sort((a, b) => a.nome.localeCompare(b.nome, 'pt-BR'));
+    const grupos = GRUPOS_NOTIFICACAO.map((g) => ({
+      id: g.id,
+      rotulo: g.rotulo,
+      papeis: verEquipe ? g.papeis : g.papeis.filter((p) => !isGlobal(p)),
+      total: lista.filter((p) => g.papeis.includes(p.papel)).length,
+    })).filter((g) => g.papeis.length && g.total > 0);
+    return { grupos, pessoas: lista };
+  }
+
+  // ─────────────────────────────── cadastro ───────────────────────────────
+
   async create(dto: CreateRegraNotificacaoDto, user?: Autor, cliente?: ClienteInfo) {
-    const data = this.montar(dto);
-    await this.validarPlantas(data.planta_ids ?? [], user);
-    await this.validarUsuarios(data.usuario_ids ?? [], user);
+    const data = await this.montar(dto, undefined, user);
+    const { itens, ...resto } = data;
+    const autor = user?.id?.trim() ?? null;
     const regra = await this.prisma.regras_notificacao.create({
-      data: { ...(data as Prisma.regras_notificacaoCreateInput), created_by: user?.id?.trim() ?? null, updated_by: user?.id?.trim() ?? null },
+      data: { ...(resto as Prisma.regras_notificacaoCreateInput), itens: itens as unknown as Prisma.InputJsonValue, created_by: autor, updated_by: autor },
     });
     await this.auditar('criada', regra, diffRegra({}, regra as any), user, cliente);
     return this.enriquecer([regra]).then((r) => r[0]);
@@ -59,55 +102,45 @@ export class RegrasNotificacaoService {
     const page = query.page ?? 1;
     const limit = query.limit ?? 20;
     const where: Prisma.regras_notificacaoWhereInput = { deleted_at: null };
-    const AND: Prisma.regras_notificacaoWhereInput[] = [];
-
-    if (query.evento && query.evento !== 'all') where.evento = query.evento;
+    if (query.evento && query.evento !== 'all') where.eventos = { has: query.evento };
     if (query.canal && query.canal !== 'all') where.canais = { has: query.canal };
     if (query.ativo && query.ativo !== 'all') where.ativo = query.ativo === 'true';
-    if (query.plantaId && query.plantaId !== 'all') {
-      // Regra sem planta vale para todas: também aparece no filtro por planta.
-      AND.push({ OR: [{ planta_ids: { has: query.plantaId.trim() } }, { planta_ids: { isEmpty: true } }] });
-    }
     if (query.search?.trim()) where.nome = { contains: query.search.trim(), mode: 'insensitive' };
+    const AND: Prisma.regras_notificacaoWhereInput[] = [];
+    if (query.plantaId && query.plantaId !== 'all') AND.push({ planta_ids: { has: query.plantaId.trim() } });
 
-    const scope = await this.scopeService.getScope(user);
-    if (this.scopeService.isScoped(scope)) {
-      AND.push(scope.length === 0 ? { id: '__NEVER__' } : { planta_ids: { hasSome: scope } });
+    // Quem tem escopo só vê a notificação inteira dentro dele (a mesma regra de abrir e editar).
+    const [plantas, eqs] = await Promise.all([this.scopeService.getScope(user), this.scopeService.getEquipamentosScope(user)]);
+    if (this.scopeService.isScoped(plantas) || eqs) {
+      const candidatas = await this.prisma.regras_notificacao.findMany({ where: { deleted_at: null }, select: { id: true, planta_ids: true, equipamento_ids: true } });
+      AND.push({ id: { in: candidatas.filter((r) => this.dentro(r, plantas, eqs)).map((r) => r.id) } });
     }
     if (AND.length) where.AND = AND;
 
     const [data, total] = await Promise.all([
-      this.prisma.regras_notificacao.findMany({
-        where,
-        skip: (page - 1) * limit,
-        take: limit,
-        orderBy: [{ ativo: 'desc' }, { nome: 'asc' }],
-      }),
+      this.prisma.regras_notificacao.findMany({ where, skip: (page - 1) * limit, take: limit, orderBy: [{ ativo: 'desc' }, { nome: 'asc' }] }),
       this.prisma.regras_notificacao.count({ where }),
     ]);
-
-    return {
-      data: await this.enriquecer(data),
-      pagination: { page, limit, total, totalPages: Math.ceil(total / limit) },
-    };
+    return { data: await this.enriquecer(data), pagination: { page, limit, total, totalPages: Math.ceil(total / limit) } };
   }
 
   async findOne(id: string, user?: ScopedUser) {
-    const regra = await this.buscar(id, user);
-    return this.enriquecer([regra]).then((r) => r[0]);
+    return this.enriquecer([await this.buscar(id, user)]).then((r) => r[0]);
   }
 
   async update(id: string, dto: UpdateRegraNotificacaoDto, user?: Autor, cliente?: ClienteInfo) {
     const antes = await this.buscar(id, user);
-    const data = this.montar(dto, antes);
-    if (data.planta_ids) await this.validarPlantas(data.planta_ids, user);
-    if (data.usuario_ids) await this.validarUsuarios(data.usuario_ids, user);
+    const data = await this.montar(dto, antes, user);
     const alteracoes = diffRegra(antes as any, data as any);
     if (!alteracoes.length) return this.enriquecer([antes]).then((r) => r[0]);
 
+    // Religou ou trocou os pontos: o que já estava acontecendo antes não vira aviso agora.
+    const religou = data.ativo === true && !antes.ativo;
+    if (religou || alteracoes.some((a) => a.campo === 'itens')) data.vale_desde = new Date();
+    const { itens, ...resto } = data;
     const regra = await this.prisma.regras_notificacao.update({
       where: { id: antes.id },
-      data: { ...data, updated_by: user?.id?.trim() ?? null },
+      data: { ...resto, ...(itens ? { itens: itens as unknown as Prisma.InputJsonValue } : {}), updated_by: user?.id?.trim() ?? null },
     });
     await this.auditar('editada', regra, alteracoes, user, cliente);
     return this.enriquecer([regra]).then((r) => r[0]);
@@ -122,181 +155,154 @@ export class RegrasNotificacaoService {
     await this.auditar('excluida', regra, [], user, cliente);
   }
 
-  /**
-   * Quem recebe hoje, pela regra: papéis (operador pelas plantas que opera, proprietário
-   * pelas que tem; papéis administrativos valem para todas) + usuários escolhidos.
-   * É o que o disparo da fase 2 vai usar.
-   */
-  async destinatarios(id: string, user?: ScopedUser) {
-    const regra = await this.buscar(id, user);
-    const usuarios = await this.resolverDestinatarios(regra);
-    return { total: usuarios.length, usuarios };
+  // ─────────────────────────────── internos ───────────────────────────────
+
+  private daAupus(user?: ScopedUser): boolean {
+    return !user || isGlobal(papelCanonico(user.role));
   }
 
-  async resolverDestinatarios(regra: Pick<Regra, 'papeis' | 'planta_ids' | 'usuario_ids'>) {
-    const plantas = limpar(regra.planta_ids);
-    const papeis = new Set(limpar(regra.papeis).map((p) => papelCanonico(p)));
-    const OR: Prisma.usuariosWhereInput[] = [];
-
-    // Papéis globais valem para todas as plantas; nomes legados do banco entram junto.
-    const globais = [...papeis].filter((p) => isGlobal(p)).flatMap((p) => ROLES_DO_PAPEL[p] ?? []);
-    if (globais.length) OR.push({ role: { in: globais } });
-    if (papeis.has('operador')) {
-      OR.push(
-        plantas.length
-          ? { role: 'operador', id: { in: await this.operadoresDasPlantas(plantas) } }
-          : { role: 'operador' },
-      );
+  private dentro(r: { planta_ids: string[]; equipamento_ids: string[] }, plantas: string[] | null | undefined, eqs: string[] | null): boolean {
+    if (this.scopeService.isScoped(plantas as any)) {
+      const p = new Set(plantas as string[]);
+      if (!r.planta_ids.length || !r.planta_ids.every((x) => p.has(x.trim()))) return false;
     }
-    if (papeis.has('proprietario')) {
-      const roles = ROLES_DO_PAPEL.proprietario;
-      OR.push(
-        plantas.length
-          ? { role: { in: roles }, plantas_proprietario: { some: { id: { in: plantas }, deleted_at: null } } }
-          : { role: { in: roles } },
-      );
+    if (eqs) {
+      const e = new Set(eqs);
+      if (!r.equipamento_ids.length || !r.equipamento_ids.every((x) => e.has(x.trim()))) return false;
     }
-    const ids = limpar(regra.usuario_ids);
-    if (ids.length) OR.push({ id: { in: ids } });
-    if (!OR.length) return [];
-
-    const usuarios = await this.prisma.usuarios.findMany({
-      where: { deleted_at: null, OR },
-      select: { id: true, nome: true, email: true, telefone: true, role: true },
-      orderBy: { nome: 'asc' },
-      take: 1000,
-    });
-    return usuarios.map((u) => ({ ...u, id: u.id.trim(), role: papelCanonico(u.role) }));
+    return true;
   }
-
-  /** Operadores com vínculo ativo em algum equipamento das plantas (NEXON-20, ADR 0002). */
-  private async operadoresDasPlantas(plantas: string[]): Promise<string[]> {
-    const linhas = await this.prisma.$queryRaw<Array<{ id: string }>>`
-      SELECT DISTINCT TRIM(v.operador_id) AS id
-      FROM operador_vinculos v
-      JOIN operador_vinculo_equipamentos ve ON ve.vinculo_id = v.id
-      JOIN equipamentos e ON e.id = ve.equipamento_id
-      LEFT JOIN unidades u ON u.id = e.unidade_id
-      JOIN plantas p ON p.id = COALESCE(e.planta_id, u.planta_id) AND p.proprietario_id = v.proprietario_id
-      WHERE v.removido_em IS NULL
-        AND (v.validade IS NULL OR v.validade >= (now() AT TIME ZONE 'America/Sao_Paulo')::date)
-        AND TRIM(p.id) = ANY(${plantas}::text[])`;
-    return linhas.map((l) => l.id);
-  }
-
-  // ---------------------------------------------------------------------------
 
   private async buscar(id: string, user?: ScopedUser): Promise<Regra> {
     const regra = await this.prisma.regras_notificacao.findFirst({ where: { id: id.trim(), deleted_at: null } });
-    if (!regra) throw new NotFoundException('Regra não encontrada');
-    const scope = await this.scopeService.getScope(user);
-    if (this.scopeService.isScoped(scope)) {
-      const plantas = limpar(regra.planta_ids);
-      if (!plantas.length || !plantas.every((p) => scope.includes(p))) {
-        throw new ForbiddenException('Regra fora das suas plantas');
-      }
-    }
+    if (!regra) throw new NotFoundException('Notificação não encontrada');
+    const [plantas, eqs] = await Promise.all([this.scopeService.getScope(user), this.scopeService.getEquipamentosScope(user)]);
+    if (!this.dentro(regra, plantas, eqs)) throw new ForbiddenException('Notificação fora das suas plantas');
     return regra;
   }
 
-  /** Normaliza o DTO; o parâmetro do evento só fica no evento que o usa. */
-  private montar(dto: UpdateRegraNotificacaoDto, antes?: Regra): DadosRegra {
+  /** Equipamentos existentes e dentro do escopo de quem pede; senão recusa. */
+  private async exigirAcesso(ids: string[], user?: ScopedUser): Promise<Map<string, EquipamentoInfo>> {
+    const infos = await this.acesso.infos(ids);
+    const [plantas, eqs] = await Promise.all([this.scopeService.getScope(user), this.scopeService.getEquipamentosScope(user)]);
+    const p = this.scopeService.isScoped(plantas) ? new Set(plantas) : null;
+    const e = eqs ? new Set(eqs) : null;
+    const ok = ids.every((id) => {
+      const i = infos.get(id);
+      return !!i?.planta_id && (!p || p.has(i.planta_id)) && (!e || e.has(id));
+    });
+    if (!ok) throw new ForbiddenException('Escolha só equipamentos que você acompanha');
+    return infos;
+  }
+
+  private async montar(dto: UpdateRegraNotificacaoDto, antes: Regra | undefined, user?: Autor): Promise<DadosRegra> {
     const out: DadosRegra = {};
-    if (dto.nome !== undefined) out.nome = dto.nome.trim();
-    if (dto.evento !== undefined) out.evento = dto.evento;
+    if (dto.nome !== undefined) {
+      out.nome = dto.nome.trim();
+      if (!out.nome) throw new BadRequestException('Dê um nome para a notificação');
+    }
     if (dto.canais !== undefined) out.canais = limpar(dto.canais);
-    if (dto.papeis !== undefined) out.papeis = [...new Set(limpar(dto.papeis).map((p) => papelCanonico(p)))];
-    if (dto.planta_ids !== undefined) out.planta_ids = limpar(dto.planta_ids);
+    if (dto.papeis !== undefined) out.papeis = limpar(dto.papeis).map((p) => papelCanonico(p));
     if (dto.usuario_ids !== undefined) out.usuario_ids = limpar(dto.usuario_ids);
     if (dto.ativo !== undefined) out.ativo = dto.ativo;
 
-    const evento = out.evento ?? antes?.evento;
-    const limite = dto.limite_minutos !== undefined ? dto.limite_minutos : antes?.limite_minutos;
-    const antecedencia = dto.antecedencia_dias !== undefined ? dto.antecedencia_dias : antes?.antecedencia_dias;
-    out.limite_minutos = evento === 'sem_comunicacao' ? (limite ?? LIMITE_MINUTOS_PADRAO) : null;
-    out.antecedencia_dias = evento === 'vencimento_acesso_morador' ? (antecedencia ?? ANTECEDENCIA_DIAS_PADRAO) : null;
+    const itensAntes = lerItens(antes?.itens);
+    let infos: Map<string, EquipamentoInfo> | null = null;
+    if (dto.itens !== undefined) {
+      const itens = lerItens(dto.itens);
+      const ids = itens.map((i) => i.equipamento_id);
+      if (new Set(ids).size !== ids.length) throw new BadRequestException('Equipamento repetido na notificação');
+      infos = await this.exigirAcesso(ids, user);
+      const catalogo = await this.pontos.porEquipamento(ids, itensAntes);
+      const eventos = new Set<string>();
+      for (const i of itens) {
+        const doEquip = new Map((catalogo.get(i.equipamento_id) ?? []).map((p) => [p.codigo, p]));
+        const fora = i.pontos.filter((c) => !doEquip.has(c));
+        if (fora.length) throw new BadRequestException(`${infos.get(i.equipamento_id)?.nome}: ponto que não existe nesse equipamento (${fora.join(', ')})`);
+        const antigos = itensAntes.find((a) => a.equipamento_id === i.equipamento_id)?.pontos ?? [];
+        const semOrigem = i.pontos.filter((c) => !doEquip.get(c)!.disponivel && !antigos.includes(c)).map((c) => doEquip.get(c)!.rotulo);
+        if (semOrigem.length) throw new BadRequestException(`${infos.get(i.equipamento_id)?.nome}: sem origem na Topologia (${semOrigem.join(', ')})`);
+        i.pontos.forEach((c) => eventos.add(doEquip.get(c)!.evento));
+      }
+      out.itens = itens;
+      out.equipamento_ids = ids;
+      out.planta_ids = limpar([...infos.values()].map((i) => i.planta_id ?? ''));
+      out.eventos = EVENTOS_NOTIFICACAO.filter((e) => eventos.has(e));
+    }
 
     const papeis = out.papeis ?? antes?.papeis ?? [];
     const usuarios = out.usuario_ids ?? antes?.usuario_ids ?? [];
-    if (!papeis.length && !usuarios.length) {
-      throw new BadRequestException('Escolha quem recebe: ao menos um papel ou um usuário');
+    if (!papeis.length && !usuarios.length) throw new BadRequestException('Escolha quem recebe: ao menos um grupo ou uma pessoa');
+
+    // Quem não é da Aupus não inclui a equipe Aupus (o que já estava na notificação pode ficar).
+    const novosPapeis = (out.papeis ?? []).filter((p) => !(antes?.papeis ?? []).includes(p));
+    if (!this.daAupus(user) && novosPapeis.some((p) => isGlobal(p as Papel))) throw new ForbiddenException('Escolha só grupos da sua conta');
+
+    // Pessoa nova precisa ter acesso a algum dos equipamentos.
+    const novas = (out.usuario_ids ?? []).filter((id) => !(antes?.usuario_ids ?? []).includes(id));
+    if (novas.length) {
+      infos ??= await this.acesso.infos(itensAntes.map((i) => i.equipamento_id));
+      const comAcesso = [...(await this.acesso.porEquipamento([...infos.values()])).values()].flat();
+      const permitidas = new Set(comAcesso.filter((p) => this.daAupus(user) || !isGlobal(p.papel)).map((p) => p.id));
+      const fora = novas.filter((id) => !permitidas.has(id));
+      if (fora.length) throw new BadRequestException(`${fora.length} pessoa(s) sem acesso aos equipamentos escolhidos`);
     }
     return out;
   }
 
-  /** Usuário com escopo só cria regra nas plantas dele (e nunca "todas"). */
-  private async validarPlantas(plantaIds: string[], user?: ScopedUser) {
-    const scope = await this.scopeService.getScope(user);
-    if (!this.scopeService.isScoped(scope)) return;
-    if (!plantaIds.length || !plantaIds.every((p) => scope.includes(p))) {
-      throw new ForbiddenException('Escolha só plantas que você acompanha');
-    }
-  }
-
-  /** Usuário com escopo só escolhe a si mesmo ou quem opera/é dono de uma planta dele. */
-  private async validarUsuarios(usuarioIds: string[], user?: ScopedUser) {
-    if (!usuarioIds.length) return;
-    const scope = await this.scopeService.getScope(user);
-    if (!this.scopeService.isScoped(scope)) return;
-    const eu = user?.id?.trim();
-    const outros = usuarioIds.filter((id) => id !== eu);
-    if (!outros.length) return;
-    const dentro = await this.prisma.usuarios.count({
-      where: {
-        id: { in: outros },
-        deleted_at: null,
-        OR: [
-          { id: { in: await this.operadoresDasPlantas(scope) } },
-          { plantas_proprietario: { some: { id: { in: scope }, deleted_at: null } } },
-        ],
-      },
-    });
-    if (dentro !== outros.length) throw new ForbiddenException('Escolha só usuários das suas plantas');
-  }
-
-  /** Nomes de plantas e usuários para a tabela (ids continuam na regra). */
+  /** Nomes de equipamentos, eventos e pessoas para a tabela e o modal (ids continuam na notificação). */
   private async enriquecer(regras: Regra[]) {
-    const plantaIds = [...new Set(regras.flatMap((r) => r.planta_ids))];
-    const usuarioIds = [...new Set(regras.flatMap((r) => r.usuario_ids))];
-    const [plantas, usuarios] = await Promise.all([
-      plantaIds.length
-        ? this.prisma.plantas.findMany({ where: { id: { in: plantaIds } }, select: { id: true, nome: true } })
-        : Promise.resolve([] as { id: string; nome: string }[]),
+    const equipIds = limpar(regras.flatMap((r) => r.equipamento_ids));
+    const usuarioIds = limpar(regras.flatMap((r) => r.usuario_ids));
+    const [infos, catalogo, usuarios] = await Promise.all([
+      this.acesso.infos(equipIds),
+      equipIds.length ? this.pontos.porEquipamento(equipIds, regras.flatMap((x) => lerItens(x.itens))) : Promise.resolve(new Map<string, PontoNotificacao[]>()),
       usuarioIds.length
-        ? this.prisma.usuarios.findMany({ where: { id: { in: usuarioIds } }, select: { id: true, nome: true, email: true } })
-        : Promise.resolve([] as { id: string; nome: string; email: string }[]),
+        ? this.prisma.usuarios.findMany({ where: { id: { in: usuarioIds } }, select: { id: true, nome: true, role: true } })
+        : Promise.resolve([] as Array<{ id: string; nome: string; role: string }>),
     ]);
-    const nomePlanta = new Map(plantas.map((p) => [p.id.trim(), p.nome]));
-    const usuario = new Map(usuarios.map((u) => [u.id.trim(), { id: u.id.trim(), nome: u.nome, email: u.email }]));
-    return regras.map((r) => ({
-      ...r,
-      id: r.id.trim(),
-      plantas: r.planta_ids.map((id) => ({ id, nome: nomePlanta.get(id) ?? null })),
-      usuarios: r.usuario_ids.map((id) => usuario.get(id) ?? { id, nome: null, email: null }),
-    }));
+    const pessoa = new Map(usuarios.map((u) => [u.id.trim(), { id: u.id.trim(), nome: u.nome, rotulo_papel: ROTULO_PAPEL[papelCanonico(u.role)] }]));
+    return regras.map((r) => {
+      const itens = lerItens(r.itens);
+      // O evento de cada ponto vem do cadastro de hoje (a Aupus pode reclassificar); sem ele, o gravado.
+      const eventos = new Set(itens.flatMap((i) => (catalogo.get(i.equipamento_id) ?? []).filter((p) => i.pontos.includes(p.codigo)).map((p) => p.evento as string)));
+      return {
+        id: r.id.trim(),
+        nome: r.nome,
+        ativo: r.ativo,
+        canais: r.canais,
+        papeis: r.papeis,
+        grupos: rotuloGrupos(r.papeis),
+        usuario_ids: r.usuario_ids.map((u) => u.trim()),
+        usuarios: r.usuario_ids.map((id) => pessoa.get(id.trim()) ?? { id: id.trim(), nome: null, rotulo_papel: null }),
+        itens,
+        eventos: EVENTOS_NOTIFICACAO.filter((e) => (eventos.size ? eventos.has(e) : r.eventos.includes(e))),
+        equipamentos: itens.map((i) => {
+          const e = infos.get(i.equipamento_id);
+          return { id: i.equipamento_id, nome: e?.nome ?? null, tipo: e?.tipo ?? null, unidade: e?.unidade ?? null, planta_id: e?.planta_id ?? null, planta: e?.planta ?? null };
+        }),
+        created_at: r.created_at,
+        updated_at: r.updated_at,
+      };
+    });
   }
 
-  private async auditar(
-    operacao: 'criada' | 'editada' | 'excluida',
-    regra: Regra,
-    alteracoes: AlteracaoCampo[],
-    user?: Autor,
-    cliente?: ClienteInfo,
-  ) {
+  private async auditar(operacao: 'criada' | 'editada' | 'excluida', regra: Regra, alteracoes: AlteracaoCampo[], user?: Autor, cliente?: ClienteInfo) {
     try {
-      const [enriquecida] = await this.enriquecer([regra]);
-      const evento = rotuloEvento(regra.evento);
-      const canais = rotuloCanais(regra.canais);
+      const [n] = await this.enriquecer([regra]);
+      const nomes = n.equipamentos.map((e) => e.nome ?? e.id);
+      const plantas = [...new Set(n.equipamentos.map((e) => e.planta).filter(Boolean))];
+      const quem = [...n.grupos, ...n.usuarios.map((u) => u.nome ?? u.id)];
+      const onde = `${nomes.length <= 3 ? nomes.join(', ') : `${nomes.length} equipamentos`}${plantas.length ? ` (${plantas.join(', ')})` : ''}`;
       const detalhe =
         operacao === 'editada'
-          ? resumirAlteracoes(alteracoes)
-          : `${evento} · ${canais} · ${regra.planta_ids.length ? `${regra.planta_ids.length} planta(s)` : 'todas as plantas'}`;
-
+          ? `${resumirAlteracoes(alteracoes)} · ${onde}`
+          : `${n.eventos.map(rotuloEvento).join(', ')} · ${onde} · ${rotuloCanais(regra.canais)} · recebe: ${quem.join(', ')}`;
       await this.auditoria.registrar({
         autorId: user?.id ?? null,
         alvoUsuarioId: null,
         acao: 'regra_notificacao',
-        mensagem: `Regra de notificação ${operacao} — ${regra.nome}: ${detalhe}`,
+        mensagem: `Notificação ${operacao} — ${regra.nome}: ${detalhe}`.slice(0, 1000),
         plantaIds: regra.planta_ids,
         dispositivo: cliente?.dispositivo ?? null,
         objetoTipo: 'regra_notificacao',
@@ -307,25 +313,17 @@ export class RegrasNotificacaoService {
         detalhes: {
           operacao,
           usuario: user
-            ? {
-                id: user.id?.trim() ?? null,
-                nome: user.nome ?? null,
-                email: user.email ?? null,
-                papel: user.role ? papelCanonico(user.role) : null,
-              }
+            ? { id: user.id?.trim() ?? null, nome: user.nome ?? null, email: user.email ?? null, papel: user.role ? papelCanonico(user.role) : null }
             : null,
-          regra: {
-            id: regra.id.trim(),
-            nome: regra.nome,
-            evento: regra.evento,
-            evento_rotulo: evento,
-            canais: regra.canais,
-            papeis: regra.papeis,
-            plantas: enriquecida.plantas,
-            usuarios: enriquecida.usuarios,
-            limite_minutos: regra.limite_minutos,
-            antecedencia_dias: regra.antecedencia_dias,
-            ativo: regra.ativo,
+          notificacao: {
+            id: n.id,
+            nome: n.nome,
+            eventos: n.eventos,
+            canais: n.canais,
+            grupos: n.grupos,
+            pessoas: n.usuarios,
+            equipamentos: n.equipamentos.map((e) => ({ ...e, pontos: n.itens.find((i) => i.equipamento_id === e.id)?.pontos ?? [] })),
+            ativo: n.ativo,
           },
           campos_alterados: alteracoes.map((a) => a.campo),
           alteracoes,
@@ -334,7 +332,7 @@ export class RegrasNotificacaoService {
         },
       });
     } catch (e) {
-      this.logger.warn(`[auditoria] regra de notificação não registrada (${regra.id}): ${(e as Error).message}`);
+      this.logger.warn(`[auditoria] notificação não registrada (${regra.id}): ${(e as Error).message}`);
     }
   }
 }

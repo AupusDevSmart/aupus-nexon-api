@@ -33,6 +33,7 @@ monorepo mas nunca modeladas.
 | `rele_oscilografias` | AupusNexOn — oscilografias do relé: bruto baixado pela TON (`osc lista/ler`) + revisão do trip do DJ (NEXON-219: DJ, origem, trip, progresso, quem abriu; NEXON-230: `metadados` com a análise do trip e a reescala); acesso só por `$queryRaw` | `.../2026-12-14b_rele_oscilografia.sql` + `.../2026-12-14e_rele_oscilografias_revisao.sql` + `.../2026-12-17_rele_osc_mapa_canais_analise.sql` |
 | `rele_oscilografia_config` | AupusNexOn — cadastro do relé para a oscilografia: marco «baixar desde», mapa de canais digitais, RTP/RTC real, tensão nominal e ajuste do 78 (NEXON-230); acesso só por `$queryRaw` | `.../2026-12-14g_rele_osc_baixar_desde.sql` + `.../2026-12-17_rele_osc_mapa_canais_analise.sql` |
 | `cameras_equipamentos` | AupusNexOn — equipamentos que cada câmera mostra (câmera no comando do DJ, NEXON-219); acesso só por `$queryRaw`/`$executeRaw` | `.../2026-12-14c_cameras_equipamentos.sql` |
+| `notificacoes_envios` | AupusNexOn — avisos enviados por Configurações › Notificações: trava contra repetição e linha no Histórico (NEXON-247); acesso só por `$queryRaw`/`$executeRaw` | `.../2026-12-21i_notificacoes_por_ponto.sql` |
 | `iot_*` (7 tabelas) | `/var/www/iot_nexon/` — outro sistema | fora deste monorepo |
 
 Total: **28 tabelas** que o diff nao reconhece (15 levantadas em 2026-08-26 + 8 do AUPU-70 + 2 do NEXON-28 + 3 do NEXON-152).

@@ -24,8 +24,8 @@ export class NotificacoesPushService {
 
   constructor(private readonly prisma: PrismaService) {}
 
-  /** Stub: só registra no log quem receberia. Nunca lança. */
-  async enviar(usuarioId: string, categoria: CategoriaNotificacao, titulo: string, _corpo: string): Promise<void> {
+  /** Stub: só registra no log quem receberia. Nunca lança. Devolve se o push saiu (hoje, nunca). */
+  async enviar(usuarioId: string, categoria: CategoriaNotificacao, titulo: string, _corpo: string): Promise<boolean> {
     try {
       const tokens = await this.prisma.$queryRaw<Array<{ plataforma: string }>>`
         SELECT d.plataforma FROM dispositivos_push d
@@ -35,5 +35,6 @@ export class NotificacoesPushService {
     } catch {
       /* tabela ausente: nada a fazer */
     }
+    return false;
   }
 }

@@ -127,6 +127,7 @@ export function montarEventosInversor(cmds: CmdInversor[], falhas: FalhaInversor
       chamado: f.chamado,
       marcador: 'neutro',
       oscilografia_id: null,
+      pontos: falha ? ['inversor_falha'] : [],
     };
     if (f.chamado) ev.linha_do_tempo.push({ em: iso(f.ini), texto: `Chamado aberto${f.chamado.numero ? ` nº ${f.chamado.numero}` : ''}` });
     if (f.fim) {

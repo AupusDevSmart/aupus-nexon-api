@@ -3154,7 +3154,13 @@ model regras_logs_mqtt {
 model regras_notificacao {
   id                String    @id @default(cuid()) @db.Char(26)
   nome              String    @db.VarChar(100)
-  evento            String    @db.VarChar(40)
+  /// Legado (NEXON-25): as notificacoes novas usam `itens`/`eventos` (NEXON-247).
+  evento            String?   @db.VarChar(40)
+  /// [{ equipamento_id, pontos: [codigo] }]
+  itens             Json      @default("[]") @db.JsonB
+  eventos           String[]  @default([])
+  equipamento_ids   String[]  @default([])
+  vale_desde        DateTime  @default(now()) @db.Timestamp(0)
   limite_minutos    Int?
   antecedencia_dias Int?
   canais            String[]  @default([])
@@ -3170,6 +3176,7 @@ model regras_notificacao {
 
   @@index([evento], map: "regras_notificacao_evento_idx")
   @@index([planta_ids], map: "regras_notificacao_planta_ids_idx", type: Gin)
+  @@index([equipamento_ids], map: "regras_notificacao_equipamento_ids_idx", type: Gin)
   @@map("regras_notificacao")
 }
 

@@ -93,6 +93,14 @@ Campos novos do NEXON-219 só foram **acrescentados**: app antigo ignora e conti
 - Medidor da concessionária (NEXON-246): «Ultrapassagem da demanda de geração · −301,0 kW», etiqueta «Alarme», quando a
   média de 15 min fechada passa da tolerância (5% carga, 1% geração). Calculado das leituras; ver `MEDIDOR-SSU.md`.
 
+## Avisos enviados (NEXON-247)
+
+- Configurações › Notificações dispara daqui: `AvisosService` (30 s) lê `paraAvisos()`, a mesma montagem da lista. O campo
+  interno `pontos` de cada evento (códigos de `catalogo-pontos.ts`) diz o que ele representa e não sai na API.
+  Evento novo só avisa se o montador preencher `pontos`.
+- O aviso enviado vira um passo do evento («Aviso enviado por WhatsApp (2 pessoas)»); sem o evento na lista, uma linha própria.
+- Desligar todos os envios: `NOTIFICACOES_DESLIGADAS=1` no ambiente da API.
+
 ## Dicionário do relé (no driver)
 
 `iot_device_modelos.mapeamento.eventos_rele` — editado no cadastro do modelo (Catálogo IoT):

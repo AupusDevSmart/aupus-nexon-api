@@ -80,6 +80,7 @@ export function montarEventosAlertas(alertas: AlertaLog[], equipamento: EventoHi
       chamado: null,
       marcador: 'neutro',
       oscilografia_id: null,
+      pontos: comunicacao ? ['sem_comunicacao'] : s.kind === 'ponto_alarme' && s.codigo ? [String(s.codigo)] : [],
     };
     if (fim) {
       const dur = textoDuracao(ms(fim) - ms(ini));

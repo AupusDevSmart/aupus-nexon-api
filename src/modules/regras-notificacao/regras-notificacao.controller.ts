@@ -5,11 +5,12 @@ import { Cliente, type ClienteInfo } from '@/core/common/cliente-info';
 import { RegrasNotificacaoService } from './regras-notificacao.service';
 import {
   CreateRegraNotificacaoDto,
+  DestinatariosPossiveisDto,
   QueryRegrasNotificacaoDto,
   UpdateRegraNotificacaoDto,
 } from './dto/regra-notificacao.dto';
 
-/** NEXON-25 — Configurações › Notificações (regras). Mesma permissão de Usuários e Permissões. */
+/** Configurações › Notificações (NEXON-25, NEXON-247). Mesma permissão de Usuários e Permissões. */
 @Controller('regras-notificacao')
 export class RegrasNotificacaoController {
   constructor(private readonly service: RegrasNotificacaoService) {}
@@ -20,10 +21,19 @@ export class RegrasNotificacaoController {
     return this.service.findAll(query, user);
   }
 
-  @Get(':id/destinatarios')
+  /** Equipamentos e pontos que a pessoa pode escolher no modal. */
+  @Get('opcoes/equipamentos')
   @Permissions('usuarios.manage')
-  destinatarios(@Param('id') id: string, @CurrentUser() user?: any) {
-    return this.service.destinatarios(id, user);
+  equipamentos(@Query('notificacao') notificacao?: string, @CurrentUser() user?: any) {
+    return this.service.equipamentosPossiveis(user, notificacao?.trim() || undefined);
+  }
+
+  /** Grupos e pessoas com acesso aos equipamentos escolhidos (POST: a lista pode ser longa). */
+  @Post('opcoes/destinatarios')
+  @HttpCode(HttpStatus.OK)
+  @Permissions('usuarios.manage')
+  destinatarios(@Body() dto: DestinatariosPossiveisDto, @CurrentUser() user?: any) {
+    return this.service.destinatariosPossiveis(dto.equipamento_ids, user);
   }
 
   @Get(':id')

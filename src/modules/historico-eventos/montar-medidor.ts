@@ -35,6 +35,7 @@ export function montarEventosMedidor(fonteId: string, grupos: Janela[][], contr:
       chamado: null,
       marcador: 'erro',
       oscilografia_id: null,
+      pontos: [sentido === 'carga' ? 'ultrapassagem_consumo' : 'ultrapassagem_geracao'],
     };
   });
 }

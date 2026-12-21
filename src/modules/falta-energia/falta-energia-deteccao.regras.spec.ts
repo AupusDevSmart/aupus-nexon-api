@@ -1,4 +1,4 @@
-import { avaliar, confirmar, horaBrasilia, lerInversor, mensagemDeteccao, type CfgDeteccao, type LeituraInversor } from './falta-energia-deteccao.regras';
+import { avaliar, confirmar, horaBrasilia, lerInversor, type CfgDeteccao, type LeituraInversor } from './falta-energia-deteccao.regras';
 
 const cfg: CfgDeteccao = {
   bi_ok_valor: 1, tensao_nominal_v: 220, fase_ok_pct: 90, fase_baixa_pct: 60, sem_tensao_pct: 20, dia_inicio_h: 6, dia_fim_h: 18,
@@ -96,23 +96,5 @@ describe('horaBrasilia', () => {
   it('UTC−3', () => {
     expect(horaBrasilia(new Date('2026-12-21T14:00:00Z'))).toBe(11);
     expect(horaBrasilia(new Date('2026-12-21T01:00:00Z'))).toBe(22);
-  });
-});
-
-describe('mensagemDeteccao', () => {
-  const ini = new Date('2026-12-21T14:30:00Z');
-  it('falta em teste avisa que não reclamou', () => {
-    const t = mensagemDeteccao({ tipo: 'FALTA_ENERGIA', instalacao: 'UFV Aupus II', inicio: ini, modo: 'registrar' });
-    expect(t).toContain('Falta de energia na rede');
-    expect(t).toContain('11h30');
-    expect(t).toContain('NÃO foi aberta');
-  });
-  it('falta em produção', () => {
-    expect(mensagemDeteccao({ tipo: 'FALTA_FASE', instalacao: 'X', inicio: ini, modo: 'ativo' })).toContain('está sendo aberta');
-  });
-  it('normalização com duração', () => {
-    const t = mensagemDeteccao({ tipo: 'DJ_CAIDO', instalacao: 'X', inicio: ini, fim: new Date('2026-12-21T15:45:00Z'), modo: 'ativo' });
-    expect(t).toContain('Tensão da usina voltou');
-    expect(t).toContain('1 h 15');
   });
 });

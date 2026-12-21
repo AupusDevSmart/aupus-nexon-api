@@ -1,6 +1,5 @@
 import { PartialType } from '@nestjs/mapped-types';
 import { Transform, Type } from 'class-transformer';
-import { papelCanonico } from '@/core/modules/auth/papeis';
 import {
   ArrayMaxSize,
   ArrayMinSize,
@@ -11,35 +10,41 @@ import {
   IsNotEmpty,
   IsOptional,
   IsString,
+  Matches,
   Max,
   MaxLength,
   Min,
+  ValidateNested,
 } from 'class-validator';
+import { papelCanonico } from '@/core/modules/auth/papeis';
 import { CANAIS_NOTIFICACAO, EVENTOS_NOTIFICACAO, PAPEIS_NOTIFICACAO } from '../regras-notificacao.constants';
+
+export class ItemNotificacaoDto {
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(30)
+  equipamento_id: string;
+
+  /** Códigos do catálogo de pontos de alarme do equipamento. */
+  @IsArray()
+  @ArrayMinSize(1, { message: 'Marque ao menos um ponto em cada equipamento' })
+  @ArrayMaxSize(100)
+  @Matches(/^[a-z0-9_]{1,80}$/, { each: true, message: 'Ponto inválido' })
+  pontos: string[];
+}
 
 export class CreateRegraNotificacaoDto {
   @IsString()
-  @IsNotEmpty()
+  @IsNotEmpty({ message: 'Dê um nome para a notificação' })
   @MaxLength(100)
   nome: string;
 
-  @IsString()
-  @IsIn([...EVENTOS_NOTIFICACAO])
-  evento: string;
-
-  /** sem_comunicacao: minutos sem dado para avisar (padrão 30). */
-  @IsOptional()
-  @IsInt()
-  @Min(1)
-  @Max(10080)
-  limite_minutos?: number | null;
-
-  /** vencimento_acesso_morador: dias antes do vencimento (padrão 7). */
-  @IsOptional()
-  @IsInt()
-  @Min(0)
-  @Max(90)
-  antecedencia_dias?: number | null;
+  @IsArray()
+  @ArrayMinSize(1, { message: 'Escolha ao menos um equipamento' })
+  @ArrayMaxSize(500)
+  @ValidateNested({ each: true })
+  @Type(() => ItemNotificacaoDto)
+  itens: ItemNotificacaoDto[];
 
   @IsArray()
   @ArrayMinSize(1, { message: 'Escolha ao menos um canal' })
@@ -57,12 +62,6 @@ export class CreateRegraNotificacaoDto {
   @IsArray()
   @ArrayMaxSize(500)
   @IsString({ each: true })
-  planta_ids?: string[];
-
-  @IsOptional()
-  @IsArray()
-  @ArrayMaxSize(500)
-  @IsString({ each: true })
   usuario_ids?: string[];
 
   @IsOptional()
@@ -71,6 +70,13 @@ export class CreateRegraNotificacaoDto {
 }
 
 export class UpdateRegraNotificacaoDto extends PartialType(CreateRegraNotificacaoDto) {}
+
+export class DestinatariosPossiveisDto {
+  @IsArray()
+  @ArrayMaxSize(500)
+  @IsString({ each: true })
+  equipamento_ids: string[];
+}
 
 export class QueryRegrasNotificacaoDto {
   @IsOptional()

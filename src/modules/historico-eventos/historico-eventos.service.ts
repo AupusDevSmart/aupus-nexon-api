@@ -30,6 +30,7 @@ import { montarEventosInversor, type CmdInversor, type FalhaInversor } from './m
 import { montarEventosMedidor } from './montar-medidor';
 import { SsuMedidorService } from '../equipamentos-dados/services/ssu-medidor.service';
 import { montarEventosAlertas, type AlertaLog } from './montar-alertas';
+import { anexarAvisos, type EnvioParaHistorico } from './anexar-avisos';
 import { ROTULO_DETECCAO, type TipoDeteccao } from '../falta-energia/falta-energia-deteccao.regras';
 import { completarMarcador, numeroBR, polirLinhaDoTempo, type DicionarioRele } from './traducao';
 
@@ -106,13 +107,67 @@ export class HistoricoEventosService {
 
     const viewerAupus = this.viewerAupus(user);
     const { eventos, giros, perdas } = await this.montar(equipamentos, desde, ate, viewerAupus);
+    await this.juntarAvisos(eventos, equipamentos, desde, ate);
     const ordenados = eventos.filter((e) => new Date(e.em) < ate && new Date(e.em) >= desde).sort((a, b) => +new Date(b.em) - +new Date(a.em));
     const pagina = ordenados.slice(0, limit);
     await this.enriquecer(pagina, giros, perdas, user);
 
     const limiteAntigo = Date.now() - LIMITE_HISTORICO_DIAS * DIA_MS;
     const proximo = ordenados.length > limit ? pagina[pagina.length - 1].em : desde.getTime() > limiteAntigo ? desde.toISOString() : null;
-    return { eventos: pagina, proximo };
+    // campos internos do envio de avisos não fazem parte do contrato
+    return { eventos: pagina.map(({ pontos: _p, da_unidade: _u, ...e }) => e), proximo };
+  }
+
+  /**
+   * Ocorrências recentes para o envio de notificações (NEXON-247): a mesma montagem do Histórico,
+   * sem recorte de pessoa. Um disjuntor de cada instalação entra junto, porque é nele que a falta de
+   * energia é montada. `comMedidor` = inclui a conta de demanda (mais pesada).
+   */
+  async paraAvisos(ids: string[], desde: Date, ate: Date, comMedidor: boolean): Promise<EventoHistorico[]> {
+    if (!ids.length) return [];
+    const marcados = await this.equipamentosVisiveis(undefined, ids);
+    const djs = await this.prisma.$queryRaw<Array<{ id: string }>>`
+      SELECT DISTINCT ON (d.unidade_id) TRIM(d.id) AS id
+        FROM equipamentos d JOIN tipos_equipamentos t ON t.id = d.tipo_equipamento_id
+       WHERE d.deleted_at IS NULL AND UPPER(t.codigo) LIKE 'DISJUNTOR%'
+         AND d.unidade_id IN (SELECT e.unidade_id FROM equipamentos e WHERE e.id = ANY(${ids}::bpchar[]) AND e.unidade_id IS NOT NULL)
+       ORDER BY d.unidade_id, d.id`;
+    const faltam = djs.map((d) => d.id).filter((id) => !marcados.some((m) => m.id === id));
+    const equipamentos = faltam.length ? [...marcados, ...(await this.equipamentosVisiveis(undefined, faltam))] : marcados;
+    const de = (t: TipoEquipamentoHistorico) => equipamentos.filter((e) => e.tipo === t);
+    const atores = new AtoresCache(this.prisma);
+    const partes = await Promise.all([
+      this.eventosDisjuntores(de('disjuntor'), desde, ate, true, atores).catch((e) => this.falhaParte('disjuntor', e)),
+      this.eventosInversores(de('inversor'), desde, ate, true, atores, new Map()).catch((e) => this.falhaParte('inversor', e)),
+      this.eventosAlertas(marcados, desde, ate).catch((e) => this.falhaParte('alertas', e)),
+      this.eventosDeteccoes(de('disjuntor'), desde, ate, true).catch((e) => this.falhaParte('detecção de falta', e)),
+      comMedidor ? this.eventosMedidores(de('medidor'), desde, ate).catch((e) => this.falhaParte('medidor', e)) : Promise.resolve([]),
+    ]);
+    const vistos = new Set<string>();
+    return partes.flat().filter((e) => e.pontos?.length && !vistos.has(e.id) && !!vistos.add(e.id));
+  }
+
+  /**
+   * Todo aviso enviado aparece no Histórico (NEXON-247): vira um passo do evento que o causou; sem o
+   * evento na lista (ex.: falta de energia vista pelo medidor), vira uma linha própria.
+   */
+  private async juntarAvisos(eventos: EventoHistorico[], equipamentos: EquipVisivel[], desde: Date, ate: Date) {
+    const ids = equipamentos.map((e) => e.id);
+    const unidades = [...new Set(equipamentos.map((e) => e.unidade_id).filter((x): x is string => !!x))];
+    const envios = await this.prisma.$queryRaw<EnvioParaHistorico[]>`
+      SELECT id, evento_id, equipamento_id, unidade_id, da_unidade, equipamento_ids, evento, titulo, entregues,
+             ocorrido_em, enviado_em, retorno_enviado_em
+        FROM notificacoes_envios
+       WHERE enviado_em IS NOT NULL AND ocorrido_em >= ${new Date(desde.getTime() - 2 * DIA_MS)} AND ocorrido_em < ${ate}
+         AND (equipamento_id = ANY(${ids}::text[]) OR equipamento_ids && ${ids}::text[] OR (da_unidade AND unidade_id = ANY(${unidades}::text[])))
+       ORDER BY enviado_em`.catch((e) => {
+      this.logger.warn(`[historico] avisos indisponíveis: ${(e as Error)?.message}`);
+      return [] as EnvioParaHistorico[];
+    });
+    if (envios.length) anexarAvisos(eventos, envios, (e) => {
+      const eq = equipamentos.find((x) => x.id === e.equipamento_id) ?? equipamentos.find((x) => e.equipamento_ids?.includes(x.id));
+      return eq ? this.refEquip(eq) : null;
+    });
   }
 
   /** Cards da tela geral, com a mesma visibilidade da lista. */
@@ -529,6 +584,9 @@ export class HistoricoEventosService {
         fim_em: fim,
         equipamento: this.refEquip(dj),
         categoria: 'energia',
+        // DJ caído = o disjuntor abriu com a rede normal; os outros são falta de energia
+        pontos: r.tipo === 'DJ_CAIDO' ? ['abertura_sem_comando'] : r.tipo === 'FALTA_FASE' ? ['falta_fase'] : ['falta_energia'],
+        da_unidade: true,
         titulo: ROTULO_DETECCAO[r.tipo] ?? r.tipo,
         etiqueta: simulacao
           ? { texto: fim ? 'Só registrado · normalizou' : 'Só registrado · ativo', tom: 'neutro' }
