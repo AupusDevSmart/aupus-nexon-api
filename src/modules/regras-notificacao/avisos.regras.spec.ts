@@ -86,8 +86,8 @@ describe('pontos e registro no Histórico', () => {
   const prot = (codigo: string, fases: string[] = []) => ({ id: '1', em: agora, codigo, fases, normalizado_em: null });
   it('função do relé → código do ponto', () => {
     expect(pontosDasProtecoes([prot('59', ['A'])])).toEqual(['trip_59', 'trip']);
-    expect(pontosDasProtecoes([prot('51', ['N'])])).toEqual(['trip_51n', 'trip']);
-    expect(pontosDasProtecoes([prot('50', ['A', 'N'])])).toEqual(['trip_50n', 'trip_50', 'trip']);
+    expect(pontosDasProtecoes([prot('51', ['N'])])).toEqual(['trip_51n', 'trip_50n_51n', 'trip']);
+    expect(pontosDasProtecoes([prot('50', ['A', 'N'])])).toEqual(['trip_50n', 'trip_50n_51n', 'trip_50', 'trip_50_51', 'trip']);
     expect(pontosDasProtecoes([prot('86_painel')])).toEqual([]);
     expect(pontosDasProtecoes([prot('86_painel'), prot('fba')])).toEqual(['trip_86', 'falha_rele']);
   });

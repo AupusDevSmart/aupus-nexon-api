@@ -336,8 +336,8 @@ export class EquipamentosController {
     @Body() dto: {
       tag?: string; localizacao_especifica?: string; tipo_equipamento_id?: string;
       possui_medicao?: boolean; possui_scs?: boolean; scs_comando?: boolean; scs_status?: boolean;
-      pontos_comando?: string[]; pontos_status?: string[];
-      pontos_alarme?: Array<{ nome: string; evento?: string }>; isolamento?: string | null;
+      pontos_medicao?: string[]; pontos_comando?: string[]; pontos_status?: string[]; prazo_retorno_s?: number;
+      pontos_alarme?: Array<{ nome: string; evento?: string; parametro?: number | null }>; isolamento?: string | null;
     },
     @CurrentUser() user?: any,
     @Cliente() cliente?: ClienteInfo,

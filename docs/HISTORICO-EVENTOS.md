@@ -113,3 +113,11 @@ Campos novos do NEXON-219 só foram **acrescentados**: app antigo ignora e conti
 `tipo`: `protecao` | `estado` | `alarme` | `interno`. Vale primeiro o do driver, depois o padrão em
 `DICIONARIO_RELE_PADRAO`. Registros do mesmo instante (< 5 s) viram um evento. Código sem tradução:
 "Evento do relé sem descrição" para todos e um aviso só para a equipe Aupus.
+
+### Operação (NEXON-250)
+
+Comando e estado também avisam. O montador preenche `operacoes` no evento (interno, não sai na API) e
+`operacao.ts` transforma em avisos: envio, retorno (confirmado, com atraso) ou sem confirmação, este como
+Alerta. O prazo do retorno é o do cadastro (`equipamento_pontos.parametro` do comando); sem ele, o do tipo.
+Mudança de estado que não é evento do Histórico (inversor, posto tarifário, carregador, entrada da TON) sai
+de `estados-operacao.service.ts`. `regras_notificacao.origens` filtra só Operação.

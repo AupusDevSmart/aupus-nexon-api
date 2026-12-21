@@ -38,6 +38,8 @@ export interface Casamento {
   pontos: PontoDoEquipamento[];
 }
 
+const PESO: Record<EventoNotificacao, number> = { falha: 0, falta_energia: 1, alerta: 2, sem_comunicacao: 3, comando: 4, estado: 5 };
+
 /**
  * Pontos marcados que o evento representa. Evento de equipamento casa pelo código; falta de energia
  * vale para a instalação e casa com qualquer ponto de falta de energia marcado nela.
@@ -52,13 +54,14 @@ export function casar(
   const codigos = new Set(ev.pontos ?? []);
   if (!codigos.size) return null;
   const out: Casamento = { equipamentos: [], pontos: [] };
+  const daUnidadePorCodigo = codigos.has('disjuntor_aberto') || codigos.has('abertura_sem_comando');
   for (const item of itens) {
     const eq = equipamentos.get(item.equipamento_id);
     if (!eq) continue;
     if (ev.da_unidade ? !eq.unidade_id || eq.unidade_id !== unidadeDoEvento : eq.id !== ev.equipamento.id) continue;
     const marcados = (catalogo.get(eq.id) ?? []).filter((p) => item.pontos.includes(p.codigo));
     const batem = marcados.filter((p) => {
-      if (!ev.da_unidade || codigos.has('abertura_sem_comando')) return codigos.has(p.codigo);
+      if (!ev.da_unidade || daUnidadePorCodigo) return codigos.has(p.codigo);
       if (p.evento !== 'falta_energia') return false;
       // Medidor separa falta de tensão e falta de fase; os outros têm um ponto só para as duas.
       if (p.codigo === 'falta_fase') return codigos.has('falta_fase');
@@ -69,6 +72,8 @@ export function casar(
     out.equipamentos.push(eq);
     for (const p of batem) if (!out.pontos.some((x) => x.codigo === p.codigo)) out.pontos.push(p);
   }
+  // Trip abre o disjuntor: a mesma ocorrência é Falha e Alerta, e avisa pela mais grave.
+  out.pontos.sort((a, b) => PESO[a.evento] - PESO[b.evento]);
   return out.equipamentos.length ? out : null;
 }
 
@@ -83,12 +88,18 @@ export function motivoParaNaoAvisar(ev: EventoHistorico, valeDesde: Date, agora:
     return idade < SEM_COMUNICACAO_MS ? 'cedo' : null;
   }
   if (idade > JANELA_MS) return 'antigo';
-  if (!ev.da_unidade && (ev.pontos?.includes('abertura_sem_comando') || ev.pontos?.join() === 'trip') && idade < ESPERA_CAUSA_MS) return 'cedo';
+  // Abriu sem que se saiba por quê (ou só "trip", sem a função): pode vir a causa.
+  const semCausa = ev.pontos?.includes('abertura_sem_comando') || (ev.pontos?.includes('trip') && !ev.pontos.some((p) => p.startsWith('trip_')));
+  if (!ev.da_unidade && semCausa && idade < ESPERA_CAUSA_MS) return 'cedo';
+  // Mudou de posição sem comando: a proteção pode chegar depois e trocar a origem de Painel para Sistema.
+  const posicao = ev.aviso?.origem === 'painel' && ev.pontos?.some((p) => p === 'est_aberto' || p === 'est_fechado');
+  if (posicao && idade < ESPERA_CAUSA_MS) return 'cedo';
   return null;
 }
 
 /** Identidade da ocorrência entre leituras. O id do alarme de comunicação muda com a janela; o início não. */
 export function chaveDaOcorrencia(ev: EventoHistorico): string {
+  if (ev.aviso) return ev.aviso.chave;
   if (ev.pontos?.includes('sem_comunicacao')) return `com:${ev.equipamento.id}:${ev.em}`;
   return ev.id;
 }
@@ -105,7 +116,8 @@ export function hora(iso: string | Date, agora: Date): string {
 }
 
 /** Título em português de operador: "TRIP · Sobretensão (59)" → "Trip por sobretensão (59)". */
-export function tituloDoAviso(ev: EventoHistorico, pontos: PontoDoEquipamento[]): string {
+export function tituloDoAviso(ev: EventoHistorico, pontos: PontoDoEquipamento[], aupus = false): string {
+  if (ev.aviso) return aupus ? ev.aviso.titulo_aupus : ev.aviso.titulo;
   const trip = /^TRIP(?: · (.+))?$/.exec(ev.titulo);
   if (trip) return trip[1] ? `Trip por ${trip[1].charAt(0).toLowerCase()}${trip[1].slice(1)}` : 'Trip do relé';
   if (ev.id.startsWith('pos:') && pontos[0]?.rotulo) return pontos[0].rotulo;
@@ -119,9 +131,9 @@ const juntar = (partes: Array<string | null | undefined>) => {
 };
 
 /** "UFV Aupus II · DJ-Geral · Trip por sobrecorrente temporizada (51) · 14:32". */
-export function mensagemDoAviso(ev: EventoHistorico, c: Casamento, agora: Date): string {
+export function mensagemDoAviso(ev: EventoHistorico, c: Casamento, agora: Date, aupus = false): string {
   const eq = c.equipamentos[0];
-  const titulo = tituloDoAviso(ev, c.pontos);
+  const titulo = tituloDoAviso(ev, c.pontos, aupus);
   const quando = ev.pontos?.includes('sem_comunicacao') ? `desde ${hora(ev.em, agora)}` : hora(ev.em, agora);
   const base = juntar([eq.unidade, ev.da_unidade ? null : eq.nome, titulo, quando]);
   const protocolo = ev.chamado?.protocolo?.trim();

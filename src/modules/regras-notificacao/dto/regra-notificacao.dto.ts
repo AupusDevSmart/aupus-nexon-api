@@ -17,6 +17,7 @@ import {
   ValidateNested,
 } from 'class-validator';
 import { papelCanonico } from '@/core/modules/auth/papeis';
+import { ORIGENS_OPERACAO } from '../../historico-eventos/historico-eventos.types';
 import { CANAIS_NOTIFICACAO, EVENTOS_NOTIFICACAO, PAPEIS_NOTIFICACAO } from '../regras-notificacao.constants';
 
 export class ItemNotificacaoDto {
@@ -50,6 +51,13 @@ export class CreateRegraNotificacaoDto {
   @ArrayMinSize(1, { message: 'Escolha ao menos um canal' })
   @IsIn([...CANAIS_NOTIFICACAO], { each: true })
   canais: string[];
+
+  /** Operação: de onde vem o comando ou estado que avisa. Ausente = todas. */
+  @IsOptional()
+  @IsArray()
+  @ArrayMinSize(1, { message: 'Escolha ao menos uma origem' })
+  @IsIn([...ORIGENS_OPERACAO], { each: true })
+  origens?: string[];
 
   /** Papel canônico; nome legado (super_admin, analista, gerente) vira o canônico. */
   @IsOptional()

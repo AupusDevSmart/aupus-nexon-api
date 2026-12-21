@@ -1,12 +1,21 @@
 import { Injectable } from '@nestjs/common';
 import { PrismaService } from '@/core';
-import { catalogoDoTipo, CODIGO_SEM_COMUNICACAO } from '../equipamento-pontos/catalogo-pontos';
+import { catalogoDoTipo, CODIGO_SEM_COMUNICACAO, SUCESSOR } from '../equipamento-pontos/catalogo-pontos';
 import { PontosAlarmeService, type PontoAlarme } from '../equipamento-pontos/pontos-alarme.service';
 import type { ItemNotificacao } from './regras-notificacao.constants';
 
 export interface PontoNotificacao extends Omit<PontoAlarme, 'motivo'> {
   /** 'sem_cadastro' = veio do formato antigo e ninguém configurou os alarmes do equipamento ainda. */
   motivo: PontoAlarme['motivo'] | 'sem_cadastro';
+}
+
+/** Troca código antigo pelo que cobre o mesmo fato, quando o equipamento já tem os alarmes cadastrados. */
+export function atualizarCodigos(itens: ItemNotificacao[], catalogo: Map<string, Array<{ codigo: string }>>): ItemNotificacao[] {
+  return itens.map((i) => {
+    const tem = new Set((catalogo.get(i.equipamento_id) ?? []).map((p) => p.codigo));
+    const pontos = i.pontos.flatMap((c) => (tem.has(c) || !SUCESSOR[c] ? [c] : SUCESSOR[c].filter((n) => tem.has(n))));
+    return { ...i, pontos: [...new Set(pontos)] };
+  });
 }
 
 /**
@@ -37,7 +46,8 @@ export class PontosNotificacaoService {
        WHERE e.id = ANY(${[...codigos.keys()]}::bpchar[]) AND e.deleted_at IS NULL
          AND NOT EXISTS (SELECT 1 FROM equipamento_pontos p WHERE p.equipamento_id = e.id AND p.tipo = 'alarme')`;
     for (const e of semCadastro) {
-      const doCatalogo = catalogoDoTipo(e.tipo).alarmes.filter((p) => codigos.get(e.id)!.has(p.codigo));
+      const cat = catalogoDoTipo(e.tipo);
+      const doCatalogo = [...cat.alarmes, ...cat.legado].filter((p) => codigos.get(e.id)!.has(p.codigo));
       out.set(e.id, [
         ...doCatalogo.map((p) => ({ codigo: p.codigo, rotulo: p.rotulo, evento: p.evento, disponivel: false, motivo: 'sem_cadastro' as const })),
         ...(out.get(e.id) ?? []),

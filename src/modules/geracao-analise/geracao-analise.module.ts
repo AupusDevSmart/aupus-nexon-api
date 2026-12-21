@@ -24,6 +24,6 @@ import { OpenMeteoProvider } from './irradiancia/open-meteo.provider';
     GeracaoAnaliseJobs,
     { provide: IRRADIANCE_PROVIDER, useClass: OpenMeteoProvider },
   ],
-  exports: [GeracaoAnaliseService, GeracaoConfigService, FonteGeracaoService],
+  exports: [GeracaoAnaliseService, GeracaoConfigService, FonteGeracaoService, IrradianciaService],
 })
 export class GeracaoAnaliseModule {}

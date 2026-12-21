@@ -3160,6 +3160,8 @@ model regras_notificacao {
   itens             Json      @default("[]") @db.JsonB
   eventos           String[]  @default([])
   equipamento_ids   String[]  @default([])
+  /// De onde vem o comando ou estado que avisa: pessoas | agendamento | sistema | painel (NEXON-250).
+  origens           String[]  @default(["pessoas", "agendamento", "sistema", "painel"])
   vale_desde        DateTime  @default(now()) @db.Timestamp(0)
   limite_minutos    Int?
   antecedencia_dias Int?
@@ -3397,11 +3399,14 @@ model iot_firmwares {
 model equipamento_pontos {
   id             String    @id @default(cuid()) @db.Char(26)
   equipamento_id String    @db.Char(26)
-  /// 'comando' | 'status' | 'medicao' | 'alarme'
+  /// 'comando' | 'status' | 'medicao' | 'alarme' | 'operacao' (comando ou estado que o NexON executa ou
+  /// calcula sem saída nem entrada própria, NEXON-250: evento = 'comando' | 'estado')
   tipo           String    @db.VarChar(20)
   /// Só em tipo='alarme' (NEXON-248): código estável do catálogo e evento (falha | alerta | falta_energia).
   codigo         String?   @db.VarChar(60)
   evento         String?   @db.VarChar(20)
+  /// Limite do alarme (%, min) ou, em comando, prazo do retorno em segundos (NEXON-250).
+  parametro      Decimal?  @db.Decimal(10, 2)
   /// Nome livre do ponto (ex: "abrir", "fechar", "posicao", "corrente_a").
   /// Unico por equipamento.
   nome           String    @db.VarChar(100)
