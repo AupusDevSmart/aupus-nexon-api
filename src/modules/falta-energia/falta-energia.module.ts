@@ -4,11 +4,12 @@ import { ChamadosModule } from '../chamados/chamados.module';
 import { MqttModule } from '../../shared/mqtt/mqtt.module';
 import { FaltaEnergiaController } from './falta-energia.controller';
 import { FaltaEnergiaService } from './falta-energia.service';
+import { FaltaEnergiaDeteccaoService } from './falta-energia-deteccao.service';
 
 @Module({
   imports: [PrismaModule, ChamadosModule, MqttModule],
   controllers: [FaltaEnergiaController],
-  providers: [FaltaEnergiaService],
+  providers: [FaltaEnergiaService, FaltaEnergiaDeteccaoService],
   exports: [FaltaEnergiaService],
 })
 export class FaltaEnergiaModule {}

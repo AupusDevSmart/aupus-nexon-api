@@ -28,6 +28,7 @@ import {
 } from './montar-disjuntor';
 import { montarEventosInversor, type CmdInversor, type FalhaInversor } from './montar-inversor';
 import { montarEventosAlertas, type AlertaLog } from './montar-alertas';
+import { ROTULO_DETECCAO, type TipoDeteccao } from '../falta-energia/falta-energia-deteccao.regras';
 import { completarMarcador, numeroBR, polirLinhaDoTempo, type DicionarioRele } from './traducao';
 
 interface EquipVisivel {
@@ -52,6 +53,18 @@ const LIMITE_HISTORICO_DIAS = 180;
 function inicioDoDiaSP(agora: Date): Date {
   const sp = new Date(agora.getTime() - 3 * 3600_000);
   return new Date(Date.UTC(sp.getUTCFullYear(), sp.getUTCMonth(), sp.getUTCDate()) + 3 * 3600_000);
+}
+
+/** Resumo da detecção para quem confere o teste: BI e tensões de cada inversor. */
+function resumoDeteccao(d: any) {
+  if (!d || typeof d !== 'object') return null;
+  const itens: Array<{ rotulo: string; valor: string }> = [];
+  if (d.bi !== undefined) itens.push({ rotulo: 'Contato do relé de subtensão', valor: Number(d.bi) ? 'tensão OK' : 'atuado (sem tensão)' });
+  for (const i of Array.isArray(d.inversores) ? d.inversores : []) {
+    const v = (Array.isArray(i.linha) ? i.linha : []).map((x: unknown) => (x == null ? '—' : `${Math.round(Number(x))} V`)).join(' / ');
+    itens.push({ rotulo: String(i.nome ?? 'Inversor'), valor: `${v}${i.vdc != null ? ` · CC ${Math.round(Number(i.vdc))} V` : ''}` });
+  }
+  return itens.length ? itens : null;
 }
 
 const trimOrNull = (v: unknown) => (typeof v === 'string' && v.trim() ? v.trim() : null);
@@ -168,15 +181,16 @@ export class HistoricoEventosService {
       this.eventosDisjuntores(djs, desde, ate, viewerAupus, atores).catch((e) => this.falhaParte('disjuntor', e)),
       this.eventosInversores(invs, desde, ate, viewerAupus, atores, perdas).catch((e) => this.falhaParte('inversor', e)),
       this.eventosAlertas(equipamentos, desde, ate).catch((e) => this.falhaParte('alertas', e)),
+      this.eventosDeteccoes(djs, desde, ate, viewerAupus).catch((e) => this.falhaParte('detecção de falta', e)),
     ]);
-    const [p, d, i, a] = partes as [EventoPivoMontado[], EventoHistorico[], EventoHistorico[], EventoHistorico[]];
+    const [p, d, i, a, f] = partes as [EventoPivoMontado[], EventoHistorico[], EventoHistorico[], EventoHistorico[], EventoHistorico[]];
     for (const m of p) {
       eventos.push(completarMarcador(polirLinhaDoTempo(m.evento)));
       if (m.giro) giros.set(m.evento.id, { pivoId: m.evento.equipamento.id, ...m.giro });
     }
     // falta de energia aparece em cada disjuntor da instalação; na tela geral, uma vez só
     const vistos = new Set<string>();
-    for (const e of [...d, ...i, ...a]) {
+    for (const e of [...d, ...i, ...a, ...f]) {
       if (vistos.has(e.id)) continue;
       vistos.add(e.id);
       eventos.push(completarMarcador(polirLinhaDoTempo(e)));
@@ -482,6 +496,54 @@ export class HistoricoEventosService {
   }
 
   /** Alarmes (sem comunicação, ângulo, regras). Alarme da TON vale para os equipamentos afetados. */
+  /**
+   * Detecções de falta de energia / falta de fase / DJ caído (falta_energia_deteccoes). Em modo
+   * 'registrar' são simulação: só a Aupus vê, com a etiqueta "Só registrado". Uma vez por
+   * instalação (no primeiro disjuntor dela).
+   */
+  private async eventosDeteccoes(djs: EquipVisivel[], desde: Date, ate: Date, viewerAupus: boolean): Promise<EventoHistorico[]> {
+    const unidades = [...new Set(djs.map((d) => d.unidade_id).filter((x): x is string => !!x))];
+    if (!unidades.length) return [];
+    const rows = await this.prisma.$queryRaw<Array<{ id: string; unidade_id: string; tipo: TipoDeteccao; modo: string; inicio_em: Date; fim_em: Date | null; detalhes: any }>>`
+      SELECT TRIM(id) AS id, TRIM(unidade_id) AS unidade_id, tipo, modo, inicio_em, fim_em, detalhes
+        FROM falta_energia_deteccoes
+       WHERE TRIM(unidade_id) = ANY(${unidades}::text[]) AND inicio_em < ${ate} AND COALESCE(fim_em, now()) >= ${desde}`.catch(() => []);
+    const out: EventoHistorico[] = [];
+    for (const r of rows) {
+      const simulacao = r.modo !== 'ativo';
+      if (simulacao && !viewerAupus) continue;
+      const dj = djs.find((d) => d.unidade_id === r.unidade_id);
+      if (!dj) continue;
+      const ini = new Date(r.inicio_em).toISOString();
+      const fim = r.fim_em ? new Date(r.fim_em).toISOString() : null;
+      const acao = r.tipo === 'DJ_CAIDO' ? 'avisaria as pessoas escolhidas' : 'reclamaria na concessionária';
+      const ev: EventoHistorico = {
+        id: `deteccao:${r.id}`,
+        em: ini,
+        fim_em: fim,
+        equipamento: this.refEquip(dj),
+        categoria: 'energia',
+        titulo: ROTULO_DETECCAO[r.tipo] ?? r.tipo,
+        etiqueta: simulacao
+          ? { texto: fim ? 'Só registrado · normalizou' : 'Só registrado · ativo', tom: 'neutro' }
+          : fim ? { texto: 'Normalizado', tom: 'ok' } : { texto: 'Ativo', tom: 'alerta' },
+        origem: 'Sistema',
+        confirmacao: null,
+        criticidade: r.tipo === 'DJ_CAIDO' ? 'media' : 'alta',
+        linha_do_tempo: [
+          { em: ini, texto: simulacao ? `Detectado (teste: nada foi enviado; em produção ${acao})` : ROTULO_DETECCAO[r.tipo], tom: 'alerta' },
+          ...(fim ? [{ em: fim, texto: 'Normalizou', tom: 'ok' as const }] : []),
+        ],
+        resumo: resumoDeteccao(r.detalhes),
+        chamado: null,
+        marcador: 'alerta',
+        oscilografia_id: null,
+      };
+      out.push(ev);
+    }
+    return out;
+  }
+
   private async eventosAlertas(equipamentos: EquipVisivel[], desde: Date, ate: Date): Promise<EventoHistorico[]> {
     const ids = equipamentos.map((e) => e.id);
     const unidades = [...new Set(equipamentos.map((e) => e.unidade_id).filter((x): x is string => !!x))];
