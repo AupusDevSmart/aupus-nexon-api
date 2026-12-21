@@ -10,6 +10,7 @@ import { GatewayGraficosService } from './services/gateway-graficos.service';
 import { GatewayDashboardService } from './services/gateway-dashboard.service';
 import { MedidorResumoService } from './services/medidor-resumo.service';
 import { AgregadoDiarioService } from './services/agregado-diario.service';
+import { SsuMedidorService } from './services/ssu-medidor.service';
 import { FluxoEnergiaService } from './services/fluxo-energia.service';
 import { PrismaModule } from '@/core';
 
@@ -28,6 +29,7 @@ import { PrismaModule } from '@/core';
     MedidorResumoService,
     AgregadoDiarioService,
     FluxoEnergiaService,
+    SsuMedidorService,
   ],
   exports: [
     EquipamentosDadosService,
@@ -38,6 +40,7 @@ import { PrismaModule } from '@/core';
     FeriadosNacionaisService,
     MedidorResumoService,
     AgregadoDiarioService,
+    SsuMedidorService,
   ],
 })
 export class EquipamentosDadosModule {}

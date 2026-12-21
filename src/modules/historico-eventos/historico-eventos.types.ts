@@ -4,7 +4,7 @@
  * códigos ANSI, nomes crus do relé) sai daqui.
  */
 
-export type TipoEquipamentoHistorico = 'pivo' | 'disjuntor' | 'inversor';
+export type TipoEquipamentoHistorico = 'pivo' | 'disjuntor' | 'inversor' | 'medidor';
 
 /** Selo de resultado do evento. `tom` decide a cor no app/web. */
 export type TomEvento = 'andamento' | 'ok' | 'alerta' | 'erro' | 'neutro';

@@ -35,7 +35,7 @@ Ambas autenticadas; resposta no envelope padrão `{ success, data }`.
   id: string;                 // estável: use como chave da linha (abrir/recolher sobrevive ao refresh)
   em: string;                 // início (ISO UTC) → mostrar em horário de Brasília
   fim_em: string | null;
-  equipamento: { id, nome, local: string | null, tipo: 'pivo' | 'disjuntor' | 'inversor' };
+  equipamento: { id, nome, local: string | null, tipo: 'pivo' | 'disjuntor' | 'inversor' | 'medidor' };
   categoria: 'comando' | 'parada_automatica' | 'alarme' | 'energia' | 'painel' | 'comunicacao';
   titulo: string;             // "Irrigação · Esquerda · 1 volta · 50%", "Fechar disjuntor", "Reativo · 0 % → 50 %"
   etiqueta: { texto: string, tom: 'andamento' | 'ok' | 'alerta' | 'erro' | 'neutro' } | null;
@@ -89,6 +89,9 @@ Campos novos do NEXON-219 só foram **acrescentados**: app antigo ignora e conti
 - `chamado.protocolo`: `chamados.protocolo`, senão `falta_energia_eventos.protocolo`.
 - Confirmação do disjuntor = mudou de posição (retorno lido do relé); do pivô = o pivô respondeu
   (mesmo quando respondeu depois do "sem resposta"); do inversor = a TON gravou o valor.
+
+- Medidor da concessionária (NEXON-246): «Ultrapassagem da demanda de geração · −301,0 kW», etiqueta «Alarme», quando a
+  média de 15 min fechada passa da tolerância (5% carga, 1% geração). Calculado das leituras; ver `MEDIDOR-SSU.md`.
 
 ## Dicionário do relé (no driver)
 
