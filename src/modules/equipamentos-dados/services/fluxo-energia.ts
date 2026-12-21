@@ -57,10 +57,34 @@ export interface FluxoDiaMedido {
 /**
  * Potência do fluxo em kW: `potencia_ativa_kw`, senão `dados.Pt` (W, medidor) ou `dados.pa_total`
  * (W, relé de proteção) / 1000. Mesma expressão no dia e no resumo diário.
+ * Medidor SSU (`NSU`) grava `potencia_ativa_kw` com o sinal da geração (+ = injeção): inverte.
  */
-export const KW_FLUXO_SQL = Prisma.sql`COALESCE(potencia_ativa_kw,
+export const KW_FLUXO_SQL = Prisma.sql`COALESCE(CASE WHEN dados ? 'NSU' THEN -potencia_ativa_kw ELSE potencia_ativa_kw END,
   CASE WHEN dados->>'Pt' ~ '^-?[0-9]+([.][0-9]+)?$' THEN (dados->>'Pt')::numeric / 1000.0 END,
   CASE WHEN dados->>'pa_total' ~ '^-?[0-9]+([.][0-9]+)?$' THEN (dados->>'pa_total')::numeric / 1000.0 END)`;
+
+/**
+ * kWh de um bloco da SSU (pulsos × Ke), mesma regra de `keDoBloco` e do glitch da ingestão. O bloco já é
+ * energia medida: integrar a potência com o teto de 5 min perderia dois terços do bloco de 15 min.
+ */
+export const kwhSsuSql = (campo: 'phf' | 'phr') => Prisma.sql`(CASE WHEN ${campo} = 'phf' AND dados ? '_aupus_glitch_phf' THEN 0
+  ELSE COALESCE((dados->'data'->>${campo})::numeric, (dados->>${campo})::numeric, 0) END
+  * COALESCE(NULLIF((dados->>'ke')::numeric, 0), NULLIF((dados->'data'->>'ke')::numeric, 0),
+      CASE WHEN dados ? 'fmt' OR dados ? 'seg' THEN 0.0003 ELSE 0.048 END))`;
+
+/**
+ * Quando o bloco da SSU foi medido (UTC). Gateway que volta de uma queda descarrega o que guardou e a
+ * ingestão carimba `timestamp_dados` com a chegada; a hora da medição vem em `time` (epoch).
+ * Relógio adiantado mais de 10 min ou sem data: vale a chegada.
+ */
+export const MEDIDO_EM_SSU_SQL = Prisma.sql`(CASE
+  WHEN dados->>'time' ~ '^[0-9]{10}$' THEN (CASE
+    WHEN (dados->>'time')::bigint BETWEEN 1735689600 AND EXTRACT(EPOCH FROM timestamp_dados) + 600
+    THEN to_timestamp((dados->>'time')::bigint) AT TIME ZONE 'UTC'
+    ELSE timestamp_dados END)
+  ELSE timestamp_dados END)`;
+/** Até quando esperar bloco atrasado de um período já encerrado (o maior atraso visto foi de 37 dias). */
+export const ATRASO_MAX_SSU_DIAS = 45;
 
 /** Dias locais do período (fim incluso): dia = o próprio; semana = segunda a domingo; mês = dia 1 ao último. */
 export function diasDoPeriodo(periodo: PeriodoFluxo, data: string): { inicio: string; fim: string } {

@@ -27,6 +27,8 @@ import {
   type TripSoe,
 } from './montar-disjuntor';
 import { montarEventosInversor, type CmdInversor, type FalhaInversor } from './montar-inversor';
+import { montarEventosMedidor } from './montar-medidor';
+import { SsuMedidorService } from '../equipamentos-dados/services/ssu-medidor.service';
 import { montarEventosAlertas, type AlertaLog } from './montar-alertas';
 import { ROTULO_DETECCAO, type TipoDeteccao } from '../falta-energia/falta-energia-deteccao.regras';
 import { completarMarcador, numeroBR, polirLinhaDoTempo, type DicionarioRele } from './traducao';
@@ -85,6 +87,7 @@ export class HistoricoEventosService {
     private readonly iot: IoTService,
     private readonly dados: EquipamentosDadosService,
     private readonly custos: CalculoCustosService,
+    private readonly ssu: SsuMedidorService,
   ) {}
 
   async listar(q: QueryHistorico, user?: ScopedUser): Promise<PaginaHistorico> {
@@ -151,10 +154,11 @@ export class HistoricoEventosService {
       LEFT JOIN unidades un ON un.id = e.unidade_id
       LEFT JOIN plantas p ON TRIM(p.id) = TRIM(COALESCE(un.planta_id, e.planta_id))
       WHERE ${Prisma.join(c, ' AND ')}
-        AND (UPPER(COALESCE(te.codigo, '')) LIKE '%PIVO%' OR UPPER(COALESCE(te.codigo, '')) LIKE 'DISJUNTOR%' OR UPPER(COALESCE(te.codigo, '')) LIKE 'INVERSOR%')
+        AND (UPPER(COALESCE(te.codigo, '')) LIKE '%PIVO%' OR UPPER(COALESCE(te.codigo, '')) LIKE 'DISJUNTOR%' OR UPPER(COALESCE(te.codigo, '')) LIKE 'INVERSOR%'
+             OR UPPER(COALESCE(te.codigo, '')) IN ('EQTL001', 'IMS_A966'))
       ORDER BY e.nome`;
     return rows.map((r) => {
-      const tipo: TipoEquipamentoHistorico = r.codigo?.includes('PIVO') ? 'pivo' : r.codigo?.startsWith('DISJUNTOR') ? 'disjuntor' : 'inversor';
+      const tipo: TipoEquipamentoHistorico = r.codigo?.includes('PIVO') ? 'pivo' : r.codigo?.startsWith('DISJUNTOR') ? 'disjuntor' : r.codigo === 'EQTL001' || r.codigo === 'IMS_A966' ? 'medidor' : 'inversor';
       const local = [trimOrNull(r.planta), trimOrNull(r.unidade)].filter((x, i, a) => x && a.indexOf(x) === i).join(' · ') || null;
       return { id: r.id, nome: (r.nome ?? '').trim() || 'Equipamento', tipo, unidade_id: r.unidade_id, local };
     });
@@ -175,6 +179,7 @@ export class HistoricoEventosService {
     const pivos = equipamentos.filter((e) => e.tipo === 'pivo');
     const djs = equipamentos.filter((e) => e.tipo === 'disjuntor');
     const invs = equipamentos.filter((e) => e.tipo === 'inversor');
+    const meds = equipamentos.filter((e) => e.tipo === 'medidor');
 
     const partes = await Promise.all([
       this.eventosPivos(pivos, desde, ate, viewerAupus, atores).catch((e) => this.falhaParte('pivô', e)),
@@ -182,15 +187,16 @@ export class HistoricoEventosService {
       this.eventosInversores(invs, desde, ate, viewerAupus, atores, perdas).catch((e) => this.falhaParte('inversor', e)),
       this.eventosAlertas(equipamentos, desde, ate).catch((e) => this.falhaParte('alertas', e)),
       this.eventosDeteccoes(djs, desde, ate, viewerAupus).catch((e) => this.falhaParte('detecção de falta', e)),
+      this.eventosMedidores(meds, desde, ate).catch((e) => this.falhaParte('medidor', e)),
     ]);
-    const [p, d, i, a, f] = partes as [EventoPivoMontado[], EventoHistorico[], EventoHistorico[], EventoHistorico[], EventoHistorico[]];
+    const [p, d, i, a, f, m2] = partes as [EventoPivoMontado[], EventoHistorico[], EventoHistorico[], EventoHistorico[], EventoHistorico[], EventoHistorico[]];
     for (const m of p) {
       eventos.push(completarMarcador(polirLinhaDoTempo(m.evento)));
       if (m.giro) giros.set(m.evento.id, { pivoId: m.evento.equipamento.id, ...m.giro });
     }
     // falta de energia aparece em cada disjuntor da instalação; na tela geral, uma vez só
     const vistos = new Set<string>();
-    for (const e of [...d, ...i, ...a, ...f]) {
+    for (const e of [...d, ...i, ...a, ...f, ...m2]) {
       if (vistos.has(e.id)) continue;
       vistos.add(e.id);
       eventos.push(completarMarcador(polirLinhaDoTempo(e)));
@@ -542,6 +548,21 @@ export class HistoricoEventosService {
       out.push(ev);
     }
     return out;
+  }
+
+  /** Ultrapassagem da demanda contratada (NEXON-246), das leituras do próprio medidor ou do aparelho ligado a ele. */
+  private async eventosMedidores(meds: EquipVisivel[], desde: Date, ate: Date): Promise<EventoHistorico[]> {
+    // 1 dia antes: a ultrapassagem que começou antes da janela mantém o mesmo id e não é cortada no meio
+    const de = new Date(desde.getTime() - DIA_MS);
+    const listas = await emLotes(meds, 6, async (med) => {
+      const fonte = (await this.iot.powerMeterByDisjuntor(med.id).catch(() => null))?.equipamento_id?.trim() || med.id;
+      const { contr, grupos } = await this.ssu.ultrapassagens(fonte, de, ate);
+      const evs = montarEventosMedidor(fonte, grupos, contr, this.refEquip(med)).filter((e) => new Date(e.em) >= desde);
+      // Alarme de comunicação fica no aparelho que lê o medidor, não no medidor do unifilar.
+      if (fonte !== med.id) evs.push(...(await this.eventosAlertas([{ ...med, id: fonte }], desde, ate)).map((e) => ({ ...e, equipamento: this.refEquip(med) })));
+      return evs;
+    });
+    return listas.flat();
   }
 
   private async eventosAlertas(equipamentos: EquipVisivel[], desde: Date, ate: Date): Promise<EventoHistorico[]> {

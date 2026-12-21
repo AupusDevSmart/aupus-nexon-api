@@ -14,6 +14,7 @@ import { GatewayGraficosService } from './services/gateway-graficos.service';
 import { GatewayDashboardService } from './services/gateway-dashboard.service';
 import { MedidorResumoService } from './services/medidor-resumo.service';
 import { AgregadoDiarioService } from './services/agregado-diario.service';
+import { SsuMedidorService, type PeriodoSsu } from './services/ssu-medidor.service';
 import { FluxoEnergiaService } from './services/fluxo-energia.service';
 import type { PeriodoFluxo } from './services/fluxo-energia';
 import { diaLocal, diasEntre, somarDias } from './services/agregado-diario';
@@ -36,6 +37,7 @@ export class EquipamentosDadosController {
     private readonly scopeService: PermissionScopeService,
     private readonly agregadoDiario: AgregadoDiarioService,
     private readonly fluxoEnergia: FluxoEnergiaService,
+    private readonly ssuMedidor: SsuMedidorService,
   ) {}
 
   /** Helper: garante que o equipamento (single id) esta no escopo do user. */
@@ -251,6 +253,31 @@ export class EquipamentosDadosController {
   async getMedidorResumo(@Param('id') id: string, @CurrentUser() user?: any) {
     await this.assertEqInScope(id, user);
     return this.medidorResumoService.resumo(id, user);
+  }
+
+  // Modal do Medidor da Concessionária (SSU), NEXON-246 — contrato em docs/MEDIDOR-SSU.md.
+
+  /** Intervalo de 15 min, demanda contratada, grandezas ao vivo e avisos. */
+  @Get(':id/ssu')
+  async getSsu(@Param('id') id: string, @CurrentUser() user?: any) {
+    await this.assertEqInScope(id, user);
+    return this.ssuMedidor.aoVivo(id);
+  }
+
+  /** Energia do ciclo por posto e máximos do mês. */
+  @Get(':id/ssu/mes')
+  async getSsuMes(@Param('id') id: string, @CurrentUser() user?: any) {
+    await this.assertEqInScope(id, user);
+    return this.ssuMedidor.mes(id);
+  }
+
+  /** Análise de Energia: `periodo` = hoje | semana | mes | ano. */
+  @Get(':id/ssu/analise')
+  async getSsuAnalise(@Param('id') id: string, @Query('periodo') periodo?: string, @CurrentUser() user?: any) {
+    const p = (periodo || 'hoje') as PeriodoSsu;
+    if (!['hoje', 'semana', 'mes', 'ano'].includes(p)) throw new BadRequestException('Período inválido. Use hoje, semana, mes ou ano');
+    await this.assertEqInScope(id, user);
+    return this.ssuMedidor.analise(id, p);
   }
 
   @Get(':id/gateway/tendencia')

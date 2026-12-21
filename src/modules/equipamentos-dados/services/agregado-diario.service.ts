@@ -16,7 +16,7 @@ import {
   type MedidasEnergiaDia,
 } from './agregado-diario';
 import { CATEGORIA_FLUXO, type FluxoEnergia } from '@/shared/util/categoria-fluxo.backend';
-import { KW_FLUXO_SQL, LACUNA_MAX_S, completarDias, fluxoFaltante, type FluxoDiaMedido } from './fluxo-energia';
+import { ATRASO_MAX_SSU_DIAS, KW_FLUXO_SQL, LACUNA_MAX_S, MEDIDO_EM_SSU_SQL, completarDias, fluxoFaltante, kwhSsuSql, type FluxoDiaMedido } from './fluxo-energia';
 
 /**
  * Resumo diário por equipamento (energia, potência média, leituras) para os gráficos
@@ -197,6 +197,7 @@ export class AgregadoDiarioService {
    * dia não depende do intervalo pedido. Só devolve dias com leitura de potência.
    */
   private async calcularFluxo(id: string, inicio: string, fim: string): Promise<FluxoDiaMedido[]> {
+    if (await this.lePulsosSsu(id)) return this.calcularFluxoSsu(id, inicio, fim);
     const ate = inicioDoDiaUtcSql(fim);
     const linhas = await this.prisma.$queryRaw<FluxoDiaMedido[]>`
       WITH l AS (
@@ -219,6 +220,33 @@ export class AgregadoDiarioService {
       WHERE ts < ${ate}::timestamp
       GROUP BY 1
       ORDER BY 1`;
+    return linhas.map((l) => ({ ...l, leituras: Number(l.leituras) || 0 }));
+  }
+
+  /** Medidor da concessionária lido pela SSU (TON-V2 ou A-966): a leitura é um bloco de pulsos. */
+  private async lePulsosSsu(id: string): Promise<boolean> {
+    const [x] = await this.prisma.$queryRaw<Array<{ ssu: boolean | null }>>`
+      SELECT (dados ? 'NSU') AS ssu FROM equipamentos_dados
+      WHERE equipamento_id = ${id}::bpchar ORDER BY timestamp_dados DESC LIMIT 1`;
+    return !!x?.ssu;
+  }
+
+  /** Fechamento diário da SSU (NEXON-246): soma dos blocos. O bloco que fecha à meia-noite é do dia que acabou. */
+  private async calcularFluxoSsu(id: string, inicio: string, fim: string): Promise<FluxoDiaMedido[]> {
+    const linhas = await this.prisma.$queryRaw<FluxoDiaMedido[]>`
+      SELECT ((medido - interval '1 minute' - interval '3 hours')::date)::text AS dia,
+             COUNT(*)::int AS leituras, SUM(c)::float8 AS consumida_kwh, SUM(i)::float8 AS injetada_kwh
+      FROM (
+        SELECT ${MEDIDO_EM_SSU_SQL} AS medido, ${kwhSsuSql('phf')} AS c, ${kwhSsuSql('phr')} AS i
+        FROM equipamentos_dados
+        WHERE equipamento_id = ${id}::bpchar
+          AND timestamp_dados >= ${inicioDoDiaUtcSql(inicio)}::timestamp - interval '10 minutes'
+          AND timestamp_dados < ${inicioDoDiaUtcSql(somarDias(fim, ATRASO_MAX_SSU_DIAS))}::timestamp
+          AND dados ? 'NSU' AND potencia_ativa_kw IS NOT NULL AND ABS(potencia_ativa_kw) < ${CAP_POTENCIA_GLITCH_KW}
+      ) b
+      WHERE medido >= ${inicioDoDiaUtcSql(inicio)}::timestamp + interval '1 minute'
+        AND medido < ${inicioDoDiaUtcSql(fim)}::timestamp + interval '1 minute'
+      GROUP BY 1 ORDER BY 1`;
     return linhas.map((l) => ({ ...l, leituras: Number(l.leituras) || 0 }));
   }
 
@@ -440,14 +468,20 @@ export class AgregadoDiarioService {
         WITH marca AS (
           SELECT ate FROM equipamentos_dados_dia_marca WHERE id = 1
         ), recentes AS (
-          SELECT ed.equipamento_id, ed.timestamp_dados, ed.created_at
+          SELECT ed.equipamento_id, ed.timestamp_dados, ed.created_at,
+                 CASE WHEN ed.dados ? 'NSU' AND ed.dados->>'time' ~ '^[0-9]{10}$'
+                      THEN to_timestamp((ed.dados->>'time')::bigint) AT TIME ZONE 'UTC' END AS medido
           FROM equipamentos_dados ed, marca
           WHERE ed.created_at > marca.ate - interval '5 minutes'
         ), apagados AS (
           DELETE FROM equipamentos_dados_dia d
           USING (SELECT DISTINCT equipamento_id,
                         ((timestamp_dados AT TIME ZONE 'UTC') AT TIME ZONE 'America/Sao_Paulo')::date AS dia
-                 FROM recentes) novos
+                 FROM recentes
+                 UNION
+                 -- bloco da SSU guardado pelo gateway offline: o dia que muda é o da medição (NEXON-246)
+                 SELECT equipamento_id, (medido - interval '1 minute' - interval '3 hours')::date
+                 FROM recentes WHERE medido IS NOT NULL) novos
           WHERE d.equipamento_id = novos.equipamento_id AND d.dia = novos.dia
         )
         UPDATE equipamentos_dados_dia_marca m
