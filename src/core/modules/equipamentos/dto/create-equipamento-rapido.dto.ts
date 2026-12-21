@@ -1,5 +1,5 @@
 import { Type } from 'class-transformer';
-import { ArrayMaxSize, IsString, IsOptional, IsNotEmpty, IsEnum, IsBoolean, IsArray, IsIn, MaxLength, ValidateNested } from 'class-validator';
+import { ArrayMaxSize, IsString, IsOptional, IsNotEmpty, IsEnum, IsBoolean, IsArray, IsIn, IsNumber, MaxLength, ValidateNested } from 'class-validator';
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 
 export enum ClassificacaoEquipamento {
@@ -17,6 +17,11 @@ export class PontoAlarmeDto {
   @IsOptional()
   @IsIn(['falha', 'alerta', 'falta_energia'])
   evento?: string;
+
+  /** Limite do ponto (ex.: geração abaixo de X %); a faixa é conferida pelo catálogo. */
+  @IsOptional()
+  @IsNumber()
+  parametro?: number;
 }
 
 /**
@@ -91,6 +96,17 @@ export class CreateEquipamentoRapidoDto {
   @IsOptional()
   @IsBoolean()
   scs_status?: boolean;
+
+  @ApiPropertyOptional({ description: 'Pontos de medição escolhidos (rótulos)' })
+  @IsOptional()
+  @IsArray()
+  @IsString({ each: true })
+  pontos_medicao?: string[];
+
+  @ApiPropertyOptional({ description: 'Prazo do retorno dos comandos, em segundos' })
+  @IsOptional()
+  @IsNumber()
+  prazo_retorno_s?: number;
 
   @ApiPropertyOptional({ description: 'Pontos de comando escolhidos (rótulos), ex.: ["Abrir","Fechar"]' })
   @IsOptional()

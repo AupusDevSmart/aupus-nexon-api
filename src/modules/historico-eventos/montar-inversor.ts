@@ -7,6 +7,7 @@
  * Funções puras.
  */
 import type { Ator, EventoHistorico } from './historico-eventos.types';
+import { origemDoAtor } from './operacao';
 import { nomeDoAtor, numeroBR, semJargao, textoDuracao } from './traducao';
 
 export interface CmdInversor {
@@ -50,6 +51,14 @@ export function partesAjuste(semantico: string | null | undefined, nomeEq: strin
 /** id do ajuste no texto técnico ("setpoint dev@1/sp_p_pct=800" → "sp_p_pct"). */
 const idAjuste = (tecnico: string | null) => /\/([a-z0-9_]+)=/i.exec(tecnico ?? '')?.[1] ?? null;
 
+/** Ponto de Comandos do inversor (catálogo) que o ajuste representa. */
+export function pontoDoAjuste(tecnico: string | null, rotulo: string): string {
+  const s = `${idAjuste(tecnico) ?? ''} ${rotulo}`.toLowerCase();
+  if (/reativ|fator de pot|q_pct|sp_q|sp_fp/.test(s)) return 'cmd_fp_reativo';
+  if (/limite|p_pct|pot[êe]ncia ativa/.test(s)) return 'cmd_limite_potencia';
+  return 'cmd_liga_desliga';
+}
+
 export function montarEventosInversor(cmds: CmdInversor[], falhas: FalhaInversor[], ctx: CtxInversor): EventoHistorico[] {
   const out: EventoHistorico[] = [];
   const asc = [...cmds].sort((a, b) => ms(a.created_at) - ms(b.created_at));
@@ -92,14 +101,21 @@ export function montarEventosInversor(cmds: CmdInversor[], falhas: FalhaInversor
       marcador: 'neutro',
       oscilografia_id: null,
     };
+    const op: NonNullable<EventoHistorico['operacoes']>[number] = {
+      tipo: 'comando', ponto: pontoDoAjuste(p.tecnico, rot), origem: origemDoAtor(p.usuario), quem: p.usuario, em: iso(p.created_at),
+      frase: valor ? `mudar ${rot} para ${valor}` : rot.toLowerCase(), nome: valor ? `${rot} ${valor}` : rot, confirmado_em: ok ? iso(ult.created_at) : null,
+    };
+    ev.operacoes = [op];
     for (const r of g.slice(1)) ev.linha_do_tempo.push({ em: iso(r.created_at), texto: 'Sem resposta · comando reenviado', tom: 'alerta' });
     if (ult.status === 'bloqueado') {
       ev.confirmacao = null;
+      op.recusado = 'comando bloqueado';
       ev.etiqueta = { texto: 'Não executado · comando bloqueado', tom: 'erro' };
       ev.linha_do_tempo.push({ em: iso(ult.created_at), texto: 'Não executado: comando bloqueado', tom: 'erro' });
     } else if (ok) {
       ev.linha_do_tempo.push({ em: iso(ult.created_at), texto: valor ? `Inversor confirmou ${valor}` : 'Inversor confirmou', tom: 'ok' });
     } else if (ult.status === 'error') {
+      op.recusado = 'o inversor recusou';
       ev.etiqueta = { texto: 'Não executado · o inversor recusou', tom: 'erro' };
       ev.linha_do_tempo.push({ em: iso(ult.created_at), texto: 'O inversor recusou o ajuste', tom: 'erro' });
     } else {

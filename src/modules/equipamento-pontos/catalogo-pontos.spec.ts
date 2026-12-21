@@ -1,17 +1,19 @@
 import {
-  aberturaSemComando, alarmesDoTipo, catalogoDoTipo, codigoCustom, resolverAlarmes, temOrigem, type FatosEquipamento,
+  aberturaSemComando, alarmesDoTipo, catalogoDoTipo, codigoCustom, codigoDoPonto, resolverAlarmes, SUCESSOR, temOrigem, type FatosEquipamento,
 } from './catalogo-pontos';
 import { avaliarIntertravamento, ehReset } from '../equipamentos-cmd/intertravamento-rele';
+import { horaAvaliada, kwpDoInversor } from './geracao-esperada.service';
 import { atuado, recente, type Contexto } from './pontos-alarme.regras';
 
-const TIPOS = ['DISJUNTOR', 'EQTL001', 'INVERSOR', 'PIVO', 'TRANSFORMADOR', 'MOTOR', 'SOFTSTARTER', null];
-const nada: FatosEquipamento = { statusLigados: [], temRele: false, temLeitura: false, demandaConsumo: false, demandaGeracao: false, bloqueioPonta: false, faltaDaUnidade: null, camposComLimite: [] };
+const TIPOS = ['DISJUNTOR', 'EQTL001', 'INVERSOR', 'PIVO', 'TRANSFORMADOR', 'CARREGADOR_ELETRICO', 'MOTOR', 'SOFTSTARTER', null];
+const nada: FatosEquipamento = { statusLigados: [], temRele: false, temLeitura: false, demandaConsumo: false, demandaGeracao: false, bloqueioPonta: false, faltaDaUnidade: null, camposComLimite: [], geracaoEsperada: false, temOcpp: false };
 
 describe('catálogo de pontos (NEXON-248)', () => {
-  it.each(TIPOS)('%s tem ao menos um ponto de Falha e um de Falta de energia, com código único', (t) => {
+  it.each(TIPOS)('%s tem ao menos um ponto de Falha, com código e nome únicos', (t) => {
     const al = alarmesDoTipo(t);
     expect(al.some((p) => p.evento === 'falha')).toBe(true);
-    expect(al.some((p) => p.evento === 'falta_energia')).toBe(true);
+    // SSU não mede tensão e o trafo não tem esse ponto (NEXON-250).
+    if (t !== null) expect(al.some((p) => p.evento === 'falta_energia')).toBe(!['EQTL001', 'TRANSFORMADOR'].includes(t));
     expect(new Set(al.map((p) => p.codigo)).size).toBe(al.length);
     expect(new Set(al.map((p) => p.rotulo)).size).toBe(al.length);
   });
@@ -19,20 +21,20 @@ describe('catálogo de pontos (NEXON-248)', () => {
   it('nome de alarme não colide com comando ou status do mesmo tipo (o nome é único no equipamento)', () => {
     for (const t of TIPOS) {
       const c = catalogoDoTipo(t);
-      for (const p of c.alarmes) expect([...c.comando, ...c.status, 'Falha']).not.toContain(p.rotulo);
+      for (const p of c.alarmes) expect([...c.medicao, ...c.comando, ...c.status].map((x) => x.rotulo).concat('Falha')).not.toContain(p.rotulo);
     }
   });
 
   it('trafo seco esconde e descarta os pontos de óleo', () => {
-    expect(alarmesDoTipo('TRANSFORMADOR', 'seco').map((p) => p.codigo)).toEqual(['trip_temperatura', 'alarme_temperatura', 'falta_tensao_secundario']);
-    expect(alarmesDoTipo('TRANSFORMADOR', 'oleo')).toHaveLength(5);
+    expect(alarmesDoTipo('TRANSFORMADOR', 'seco').map((p) => p.codigo)).toEqual(['trip_temperatura', 'alarme_temperatura']);
+    expect(alarmesDoTipo('TRANSFORMADOR', 'oleo')).toHaveLength(4);
     expect(resolverAlarmes([{ nome: 'Trip de óleo' }, { nome: 'Trip de temperatura' }], 'TRANSFORMADOR', 'seco').map((p) => p.codigo)).toEqual(['trip_temperatura']);
   });
 
   it('nome do catálogo ganha o código dele; o digitado vira custom e exige evento', () => {
-    expect(resolverAlarmes([{ nome: 'Trip' }, { nome: 'Porta aberta!', evento: 'alerta' }], 'DISJUNTOR')).toEqual([
-      { nome: 'Trip', codigo: 'trip', evento: 'falha' },
-      { nome: 'Porta aberta!', codigo: 'custom_porta_aberta', evento: 'alerta' },
+    expect(resolverAlarmes([{ nome: 'Falha do relé' }, { nome: 'Porta aberta!', evento: 'alerta' }], 'DISJUNTOR')).toEqual([
+      { nome: 'Falha do relé', codigo: 'falha_rele', evento: 'falha', parametro: null },
+      { nome: 'Porta aberta!', codigo: 'custom_porta_aberta', evento: 'alerta', parametro: null },
     ]);
     expect(() => resolverAlarmes([{ nome: 'Porta' }], 'DISJUNTOR')).toThrow(/evento/);
     expect(() => resolverAlarmes([{ nome: 'Porta', evento: 'sem_comunicacao' }], 'DISJUNTOR')).toThrow(/evento/);
@@ -91,7 +93,7 @@ describe('abertura sem comando', () => {
 
 describe('Reset da proteção nunca fecha o disjuntor (NEXON-217)', () => {
   it('é reconhecido como reset e recusado quando ligado numa saída de fechar', () => {
-    const [nome] = catalogoDoTipo('DISJUNTOR').comando;
+    const nome = catalogoDoTipo('DISJUNTOR').comando.find((p) => p.codigo === 'cmd_reset')!.rotulo;
     expect(ehReset(nome)).toBe(true);
     const ctx = { nomePonto: nome, ehDisjuntorOuRele: true, resetLiberado: true, agora: new Date() };
     expect(avaliarIntertravamento({ ...ctx, boId: 'fechar_rl3_direto' })?.code).toBe('RELE_MAPEAMENTO_SUSPEITO');
@@ -124,12 +126,73 @@ describe('ponto atuado', () => {
     expect(recente('falha_seguranca', s('Segurança atuou', 5 * 3_600_000))).toBe(false);
   });
   it('medidor: projeção no sentido certo, FP pela natureza, offline não decide', () => {
-    const m = { online: true, projecaoKw: -120, passaDaTolerancia: (kw: number) => Math.abs(kw) > 100, fp: { valor: 0.9, natureza: 'cap' as const } };
+    const m = { online: true, projecaoKw: -120, passaDaTolerancia: (kw: number) => Math.abs(kw) > 100, fp: { valor: 0.9, natureza: 'cap' as const, hora: 3 } };
     const c = { ...x, medidor: m };
     expect(atuado('projecao_geracao', c)).toBe(true);
     expect(atuado('projecao_consumo', c)).toBe(false);
     expect(atuado('fp_capacitivo', c)).toBe(true);
     expect(atuado('fp_indutivo', c)).toBe(false);
     expect(atuado('fp_capacitivo', { ...x, medidor: { ...m, online: false } })).toBeNull();
+    // Capacitivo só conta das 0h às 6h; indutivo, das 6h às 24h.
+    const fp = (natureza: 'ind' | 'cap', hora: number) => ({ ...x, medidor: { ...m, fp: { valor: 0.8, natureza, hora } } });
+    expect(atuado('fp_capacitivo', fp('cap', 6))).toBe(false);
+    expect(atuado('fp_indutivo', fp('ind', 6))).toBe(true);
+    expect(atuado('fp_indutivo', fp('ind', 5))).toBe(false);
+  });
+});
+
+describe('pontos por equipamento (NEXON-250)', () => {
+  it('SSU não tem comando; código de operação sai do nome', () => {
+    expect(catalogoDoTipo('EQTL001').comando).toEqual([]);
+    for (const t of TIPOS) {
+      const c = catalogoDoTipo(t);
+      for (const g of ['medicao', 'comando', 'status'] as const) for (const p of c[g]) expect(codigoDoPonto(t, g, p.rotulo)).toBe(p.codigo);
+    }
+    expect(codigoDoPonto('DISJUNTOR', 'comando', 'Reset')).toBe('cmd_reset');
+  });
+  it('código antigo aponta só para ponto que existe', () => {
+    const todos = new Set(TIPOS.flatMap((t) => alarmesDoTipo(t).map((p) => p.codigo)));
+    for (const novos of Object.values(SUCESSOR)) for (const c of novos) expect(todos.has(c)).toBe(true);
+  });
+  it('limite: usa o padrão, aceita o ajustado e recusa fora da faixa', () => {
+    const p = alarmesDoTipo('INVERSOR').find((x) => x.codigo === 'geracao_baixa')!;
+    const r = (parametro?: number) => resolverAlarmes([{ nome: p.rotulo, parametro }], 'INVERSOR')[0].parametro;
+    expect(r()).toBe(70);
+    expect(r(55)).toBe(55);
+    expect(() => r(500)).toThrow();
+  });
+  it('salvar de novo não troca o código gravado nem o limite ajustado', () => {
+    const g = new Map([['Subtensão (27)', { codigo: 'trip_27', parametro: null }], ['Geração abaixo do esperado', { codigo: 'geracao_baixa', parametro: 55 }]]);
+    expect(resolverAlarmes([{ nome: 'Subtensão (27)', evento: 'falha' }, { nome: 'Trip' }, { nome: 'Mola descarregada' }], 'DISJUNTOR', null, g).map((p) => p.codigo)).toEqual(['trip_27', 'trip', 'mola_descarregada']);
+    expect(resolverAlarmes([{ nome: 'Geração abaixo do esperado' }], 'INVERSOR', null, g)[0].parametro).toBe(55);
+  });
+  it('geração baixa: sem percentual não decide', () => {
+    const c = (geracaoPct: number | null): Contexto => ({ leituras: [], temRele: false, geracaoPct, parametros: { geracao_baixa: 70 } });
+    expect([c(null), c(69), c(70)].map((x) => atuado('geracao_baixa', x))).toEqual([null, true, false]);
+  });
+  it('veículo conectado sem carregar respeita o tempo do cadastro', () => {
+    const c = (status: string, minutosNoStatus: number): Contexto => ({ leituras: [], temRele: false, carregador: { status, minutosNoStatus }, parametros: { conectado_sem_carregar: 20 } });
+    expect(atuado('conectado_sem_carregar', c('SuspendedEV', 20))).toBe(true);
+    expect(atuado('conectado_sem_carregar', c('SuspendedEV', 19))).toBe(false);
+    expect(atuado('conectado_sem_carregar', c('Charging', 90))).toBe(false);
+  });
+  it('disjuntor aberto sem relé: só quando ninguém mandou abrir', () => {
+    const c = (mandadoAbrir: boolean): Contexto => ({ temRele: false, mandadoAbrir, leituras: [{ nome: 'Aberto', tipo: 'status', codigo: null, valor: 1 }] });
+    expect(atuado('disjuntor_aberto', c(false))).toBe(true);
+    expect(atuado('disjuntor_aberto', c(true))).toBe(false);
+    expect(atuado('disjuntor_aberto', { ...c(false), temRele: true })).toBeNull();
+  });
+  it('hora avaliada: quatro intervalos fechados, seguidos e com sol', () => {
+    const q = 15 * 60_000, t = 1_000 * q;
+    const m = (v: number[]) => new Map(v.map((x, i) => [t + i * q, x]));
+    expect(horaAvaliada(m([500, 500, 500, 500]), t + 4 * q)).toHaveLength(4);
+    expect(horaAvaliada(m([500, 199, 500, 500]), t + 4 * q)).toBeNull();
+    expect(horaAvaliada(m([500, 500, 500, 500]), t + 4 * q - 1)).toBeNull();
+    expect(horaAvaliada(m([500, 500, 500, 500]), t + 40 * q)).toBeNull();
+  });
+  it('kWp do inversor: rateio pela potência; sem potência de todos, não inventa', () => {
+    expect(kwpDoInversor(300, [{ id: 'a', potenciaKw: 100 }, { id: 'b', potenciaKw: 50 }], 'a')).toBe(200);
+    expect(kwpDoInversor(300, [{ id: 'a', potenciaKw: 100 }, { id: 'b', potenciaKw: null }], 'a')).toBeNull();
+    expect(kwpDoInversor(null, [{ id: 'a', potenciaKw: 100 }], 'a')).toBeNull();
   });
 });

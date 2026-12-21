@@ -5,6 +5,7 @@
  */
 import type { EventoHistorico } from './historico-eventos.types';
 import { semJargao, textoDuracao } from './traducao';
+import { pontosDaFalhaCarregador } from './montar-carregador';
 
 export interface AlertaLog {
   id: string;
@@ -36,6 +37,7 @@ function tituloAlerta(a: AlertaLog, nomeEq: string): string {
     if (/fora|desvio|travad|parado/i.test(String(s.codigo ?? ''))) return 'Ângulo fora do esperado';
     return 'Alarme do ângulo do pivô';
   }
+  if (s.kind === 'carregador_falha' && s.titulo) return String(s.titulo);
   if (a.regra_nome?.trim()) return semJargao(a.regra_nome) ?? 'Alarme';
   let m = String(a.mensagem ?? '');
   if (nomeEq && m.toLowerCase().startsWith(nomeEq.toLowerCase())) m = m.slice(nomeEq.length).replace(/^[\s:·-]+/, '');
@@ -80,7 +82,7 @@ export function montarEventosAlertas(alertas: AlertaLog[], equipamento: EventoHi
       chamado: null,
       marcador: 'neutro',
       oscilografia_id: null,
-      pontos: comunicacao ? ['sem_comunicacao'] : s.kind === 'ponto_alarme' && s.codigo ? [String(s.codigo)] : [],
+      pontos: comunicacao ? ['sem_comunicacao'] : s.kind === 'ponto_alarme' && s.codigo ? [String(s.codigo)] : s.kind === 'carregador_falha' ? pontosDaFalhaCarregador(s, ultimo.severidade) : [],
     };
     if (fim) {
       const dur = textoDuracao(ms(fim) - ms(ini));

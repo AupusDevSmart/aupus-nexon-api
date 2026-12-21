@@ -4,15 +4,17 @@ import { PrismaService } from '@/core';
 import { SsuMedidorService } from '../equipamentos-dados/services/ssu-medidor.service';
 import { ultrapassou } from '../equipamentos-dados/services/ssu-medidor.util';
 import { avaliarCondicao, getValueByPath } from '../regras-logs-mqtt/regras-logs-mqtt.helpers';
-import { CAMPO_DO_LIMITE, type EventoCadastravel } from './catalogo-pontos';
-import { atuado, CONFIRMAR_MS, recente, severidadeDoEvento, type AoVivoMedidor, type Contexto, type LeituraPonto, type UltimaSequenciaPivo } from './pontos-alarme.regras';
+import { CAMPO_DO_LIMITE, normalizar, type EventoCadastravel } from './catalogo-pontos';
+import { lerLeituras } from './pontos-alarme.repo';
+import { GeracaoEsperadaService } from './geracao-esperada.service';
+import { atuado, CONFIRMAR_MS, recente, severidadeDoEvento, type AoVivoCarregador, type AoVivoMedidor, type Contexto, type LeituraPonto, type UltimaSequenciaPivo } from './pontos-alarme.regras';
 
 /** Chave do advisory lock deste tick (única entre os serviços com tick). */
 const LOCK_KEY = 71_248_001;
 const MEDIDOR = ['projecao_consumo', 'projecao_geracao', 'fp_indutivo', 'fp_capacitivo'];
 const PIVO = ['falha_seguranca', 'pressao_baixa', 'bloqueio_ponta'];
 
-interface Ponto { equipamento_id: string; nome_eq: string; codigo: string; rotulo: string; evento: EventoCadastravel }
+interface Ponto { equipamento_id: string; nome_eq: string; codigo: string; rotulo: string; evento: EventoCadastravel; parametro: number | null }
 
 /**
  * NEXON-248 — ponto de alarme marcado no cadastro que atua vira UMA linha em logs_mqtt (tipo
@@ -20,7 +22,8 @@ interface Ponto { equipamento_id: string; nome_eq: string; codigo: string; rotul
  * normaliza ou quando o ponto é desmarcado. Não envia nada: quem notifica é o disparo.
  *
  * Fora daqui, para não repetir o mesmo fato: proteção do relé (protecao-rele-alarme), sem
- * comunicação (alarmes-comunicacao), ultrapassagem, inversor em falha e abertura sem comando.
+ * comunicação (alarmes-comunicacao), ultrapassagem, inversor em falha, abertura do disjuntor com relé e
+ * falha do carregador (carregador_falha).
  */
 @Injectable()
 export class PontosAlarmeDeteccaoService {
@@ -28,8 +31,10 @@ export class PontosAlarmeDeteccaoService {
   private rodando = false;
   /** equipamento|codigo → desde quando está atuado sem ter aberto ainda. */
   private readonly pendentes = new Map<string, number>();
+  /** Disjuntor sem relé → última vez que a entrada disse fechado. */
+  private readonly vistoFechado = new Map<string, number>();
 
-  constructor(private readonly prisma: PrismaService, private readonly ssu: SsuMedidorService) {}
+  constructor(private readonly prisma: PrismaService, private readonly ssu: SsuMedidorService, private readonly geracao: GeracaoEsperadaService) {}
 
   @Interval(30_000)
   async tick() {
@@ -57,7 +62,7 @@ export class PontosAlarmeDeteccaoService {
     const porEq = new Map<string, Ponto[]>();
     for (const p of pontos) porEq.set(p.equipamento_id, [...(porEq.get(p.equipamento_id) ?? []), p]);
     const ids = [...porEq.keys()];
-    const [leituras, reles] = await Promise.all([this.leituras(ids), this.comRele(ids)]);
+    const [leituras, reles] = await Promise.all([lerLeituras(this.prisma, ids), this.comRele(ids)]);
 
     for (const [id, lista] of porEq) {
       try {
@@ -68,6 +73,10 @@ export class PontosAlarmeDeteccaoService {
           sequencia: codigos.some((c) => PIVO.includes(c)) ? await this.ultimaSequencia(id) : undefined,
           medidor: codigos.some((c) => MEDIDOR.includes(c)) ? await this.medidor(id) : null,
           limites: await this.limites(id, codigos),
+          parametros: Object.fromEntries(lista.map((p) => [p.codigo, p.parametro])),
+          geracaoPct: codigos.includes('geracao_baixa') ? await this.geracao.percentual(id, agora) : null,
+          carregador: codigos.includes('conectado_sem_carregar') ? await this.carregador(id) : null,
+          mandadoAbrir: codigos.includes('disjuntor_aberto') && !reles.has(id) ? await this.mandadoAbrir(id, leituras.get(id) ?? [], abertos.has(`${id}|disjuntor_aberto`)) : false,
         };
         for (const p of lista) await this.avaliar(p, x, abertos.get(`${id}|${p.codigo}`), agora);
       } catch (e: any) {
@@ -109,7 +118,7 @@ export class PontosAlarmeDeteccaoService {
 
   private async pontos(): Promise<Ponto[]> {
     return this.prisma.$queryRaw<Ponto[]>`
-      SELECT TRIM(e.id) AS equipamento_id, TRIM(e.nome) AS nome_eq, p.codigo, TRIM(p.nome) AS rotulo, p.evento
+      SELECT TRIM(e.id) AS equipamento_id, TRIM(e.nome) AS nome_eq, p.codigo, TRIM(p.nome) AS rotulo, p.evento, p.parametro::float8 AS parametro
         FROM equipamento_pontos p JOIN equipamentos e ON e.id = p.equipamento_id AND e.deleted_at IS NULL
        WHERE p.tipo = 'alarme' AND p.ativo AND p.deleted_at IS NULL`;
   }
@@ -121,38 +130,6 @@ export class PontosAlarmeDeteccaoService {
         FROM logs_mqtt
        WHERE tipo = 'alerta' AND resolvido_em IS NULL AND (dados_snapshot->>'kind') = 'ponto_alarme'`;
     return new Map(rows.map((r) => [`${r.equipamento_id}|${r.codigo}`, r.id]));
-  }
-
-  /**
-   * Valor de cada ponto de status e alarme ligado na Topologia. Entrada da TON vale por 24 h (ela
-   * publica quando muda); campo do relé, por 5 min. Mais velho que isso não decide.
-   */
-  private async leituras(ids: string[]): Promise<Map<string, LeituraPonto[]>> {
-    const rows = await this.prisma.$queryRaw<Array<{ eq: string; nome: string; tipo: 'status' | 'alarme'; codigo: string | null; bruto: string | null; inv: boolean }>>`
-      SELECT TRIM(p.equipamento_id) AS eq, TRIM(p.nome) AS nome, p.tipo, p.codigo, COALESCE(b.invertido, false) AS inv,
-             CASE WHEN io.updated_at > now() - interval '24 hours' THEN io.inputs->>('d' || b.bi_numero) END AS bruto
-        FROM equipamento_pontos p
-        JOIN ton_bi b ON b.equipamento_ponto_id = p.id AND b.ativo AND b.deleted_at IS NULL
-        LEFT JOIN equipamento_io_estado io ON io.equipamento_id = b.ton_id
-       WHERE p.equipamento_id = ANY(${ids}::bpchar[]) AND p.tipo IN ('status', 'alarme') AND p.ativo AND p.deleted_at IS NULL
-      UNION ALL
-      SELECT TRIM(p.equipamento_id), TRIM(p.nome), p.tipo, p.codigo, COALESCE(v.params->>'invertido', '') = 'true', d.dados->>v.sinal
-        FROM equipamento_pontos p
-        JOIN iot_vinculos v ON v.equipamento_ponto_id = p.id AND v.fonte_tipo = 'modbus_bi' AND v.ativo AND v.deleted_at IS NULL
-        LEFT JOIN LATERAL (
-          SELECT x.dados FROM equipamentos_dados x
-           WHERE x.equipamento_id = v.fonte_equipamento_id AND x.timestamp_dados > (now() AT TIME ZONE 'UTC') - interval '5 minutes'
-           ORDER BY x.timestamp_dados DESC LIMIT 1
-        ) d ON true
-       WHERE p.equipamento_id = ANY(${ids}::bpchar[]) AND p.tipo IN ('status', 'alarme') AND p.ativo AND p.deleted_at IS NULL`;
-    const out = new Map<string, LeituraPonto[]>();
-    for (const r of rows) {
-      const n = r.bruto === null || r.bruto === '' ? NaN : Number(r.bruto === 'true' ? 1 : r.bruto === 'false' ? 0 : r.bruto);
-      const bit = n ? 1 : 0;
-      const valor = Number.isFinite(n) ? ((r.inv ? 1 - bit : bit) as 0 | 1) : null;
-      out.set(r.eq, [...(out.get(r.eq) ?? []), { nome: r.nome, tipo: r.tipo, codigo: r.codigo, valor }]);
-    }
-    return out;
   }
 
   private async comRele(ids: string[]): Promise<Set<string>> {
@@ -184,8 +161,36 @@ export class PontosAlarmeDeteccaoService {
       online: v.comunicacao.online,
       projecaoKw: v.intervalo?.projecao_kw ?? null,
       passaDaTolerancia: (kw) => ultrapassou(kw, contr),
-      fp: fp?.valor != null ? { valor: fp.valor, natureza: fp.natureza } : null,
+      fp: fp?.valor != null && fp.inicio ? { valor: fp.valor, natureza: fp.natureza, hora: new Date(Date.parse(fp.inicio) - 3 * 3_600_000).getUTCHours() } : null,
     };
+  }
+
+  private async carregador(id: string): Promise<AoVivoCarregador | null> {
+    const [c] = await this.prisma.$queryRaw<Array<{ status: string | null; min: number | null }>>`
+      SELECT status, (EXTRACT(EPOCH FROM (now() AT TIME ZONE 'UTC') - status_em) / 60)::float8 AS min
+        FROM ocpp_charge_points WHERE TRIM(equipamento_id) = ${id} AND conectado LIMIT 1`;
+    return c ? { status: c.status, minutosNoStatus: c.min } : null;
+  }
+
+  /**
+   * Está aberto porque o NexON mandou? O último comando precisa ser de abrir e posterior à última vez que
+   * o disjuntor foi visto fechado (fechou no painel depois: o comando antigo não explica a nova abertura).
+   */
+  private async mandadoAbrir(id: string, leituras: LeituraPonto[], jaAlarmado: boolean): Promise<boolean> {
+    const lido = (re: RegExp) => leituras.find((l) => l.tipo === 'status' && re.test(normalizar(l.nome)))?.valor ?? null;
+    const aberto = lido(/\baberto\b/);
+    const fechado = lido(/\bfechado\b/);
+    if (aberto === 0 || (aberto === null && fechado === 1)) this.vistoFechado.set(id, Date.now());
+    const visto = this.vistoFechado.get(id);
+    // Reiniciou com o alarme aberto: não há como saber, o alarme fica até fechar.
+    if (visto === undefined && jaAlarmado) return false;
+    const [c] = await this.prisma.$queryRaw<Array<{ semantico: string | null; em: Date }>>`
+      SELECT comando_semantico AS semantico, created_at AS em FROM logs_mqtt
+       WHERE tipo = 'comando' AND equipamento_id = ${id}::bpchar AND status IN ('ok', 'duplicate')
+         AND comando_semantico ~* '(abrir|fechar)'
+       ORDER BY created_at DESC LIMIT 1`;
+    // A leitura da posição pode atrasar em relação ao comando.
+    return /abrir/i.test(c?.semantico ?? '') && (visto === undefined || c.em.getTime() >= visto - 120_000);
   }
 
   /** Temperatura e isolamento do inversor: o limite é o da regra de alarme cadastrada no equipamento. */

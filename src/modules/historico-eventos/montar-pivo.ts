@@ -5,7 +5,7 @@
  * Funções puras — o serviço busca os dados e enriquece o resumo (ângulo, energia, custo).
  */
 import { DIRECAO_LABEL, fmtPercentual, normalizarIrrigacao, type Irrigacao } from '../pivos/pivo-automacao.util';
-import type { Ator, Confirmacao, EventoHistorico, PassoEvento, TomEvento } from './historico-eventos.types';
+import type { Ator, Confirmacao, EventoHistorico, OperacaoEvento, OrigemOperacao, PassoEvento, TomEvento } from './historico-eventos.types';
 import {
   ajustePivo,
   motivoPivo,
@@ -108,6 +108,36 @@ function origemSeq(seq: SeqPivo, viewerAupus: boolean): string {
   }
 }
 
+const ORIGEM_OPERACAO: Record<string, OrigemOperacao> = {
+  agendada: 'agendamento', programacao: 'agendamento', ponta: 'sistema', ponta_retomada: 'sistema', parada: 'sistema',
+};
+
+/** Ligar ou desligar comandado, para o aviso de Operação (NEXON-250). */
+function comandoDaSeq(seq: SeqPivo, frase: string, nome: string, resposta: { em: Date | null; recusado: string | null }): OperacaoEvento {
+  return {
+    tipo: 'comando',
+    ponto: nome === 'Ligar' ? 'cmd_ligar' : 'cmd_desligar',
+    origem: ORIGEM_OPERACAO[seq.origem ?? ''] ?? (seq.usuario?.id ? 'pessoas' : 'sistema'),
+    quem: seq.usuario,
+    frase,
+    nome,
+    em: iso(seq.created_at),
+    confirmado_em: resposta.em ? iso(resposta.em) : null,
+    recusado: resposta.recusado,
+  };
+}
+
+/** Quando o pivô respondeu ao comando: o primeiro passo que deu certo, senão o fim da sequência. */
+function respostaDaSeq(seq: SeqPivo): Date | null {
+  const p = (seq.passos ?? []).find((x) => x.ok === true && x.t);
+  return p?.t ? new Date(p.t) : seq.status === 'executando' ? null : seq.finished_at;
+}
+
+const estadoPivo = (ponto: string, frase: string, em: Date, origem: OrigemOperacao, quem: Ator | null = null): OperacaoEvento => ({ tipo: 'estado', ponto, frase, em: iso(em), origem, quem });
+const finalizada = (em: Date, origem: OrigemOperacao = 'sistema') => estadoPivo('est_irrigacao_finalizada', 'Irrigação finalizada', em, origem);
+const paradoPeloOperador = (em: Date, origem: OrigemOperacao, quem: Ator | null = null) =>
+  estadoPivo('est_parado_operador', origem === 'painel' ? 'Pivô desligado no painel' : 'Pivô parado pelo operador', em, origem, quem);
+
 /** Passos da sequência traduzidos, sem repetir a mesma linha seguida. */
 function passosTraduzidos(seq: SeqPivo): PassoEvento[] {
   const out: PassoEvento[] = [];
@@ -175,9 +205,10 @@ export function montarEventosPivo(seqsDesc: SeqPivo[], logs: LogPivo[], ctx: Ctx
   let aberto: { m: EventoPivoMontado; seq: SeqPivo; irr: Irrigacao | null; iniGiro: Date | null } | null = null;
 
   // `quemParou`: quem deu o comando que encerrou a irrigação — vira o nome do cabeçalho (NEXON-206)
-  const fechar = (fim: Date, et: { texto: string; tom: TomEvento }, passos: PassoEvento[], categoria?: EventoHistorico['categoria'], quemParou?: string | null) => {
+  const fechar = (fim: Date, et: { texto: string; tom: TomEvento }, passos: PassoEvento[], categoria?: EventoHistorico['categoria'], quemParou?: string | null, operacoes: OperacaoEvento[] = []) => {
     if (!aberto) return;
     const ev = aberto.m.evento;
+    ev.operacoes = [...(ev.operacoes ?? []), ...operacoes];
     if (quemParou) ev.origem = quemParou;
     // ajustes feitos por alguém no meio da irrigação (canhão, velocidade)
     const iniAj = (ms(aberto.seq.finished_at) || ms(aberto.seq.created_at)) + 5000;
@@ -227,6 +258,7 @@ export function montarEventosPivo(seqsDesc: SeqPivo[], logs: LogPivo[], ctx: Ctx
         oscilografia_id: null,
       };
       const m: EventoPivoMontado = { evento: ev, giro: null };
+      const ligar = (r: Parameters<typeof comandoDaSeq>[3]) => (ev.operacoes = [comandoDaSeq(seq, `ligar: ${ev.titulo}`, 'Ligar', r)]);
       out.push(m);
 
       if (seq.status === 'cancelada') {
@@ -242,10 +274,12 @@ export function montarEventosPivo(seqsDesc: SeqPivo[], logs: LogPivo[], ctx: Ctx
         const semResposta = semRespostaPivo(seq.erro);
         if (semResposta && confirmouDepois(seq, seguintes)) {
           ev.confirmacao = 'confirmado_atrasado';
+          ligar({ em: seq.finished_at ?? seq.created_at, recusado: null });
           linha.push({ em: iso(seq.finished_at ?? seq.created_at), texto: 'O pivô confirmou depois · girando', tom: 'ok' });
         } else {
           ev.confirmacao = semResposta ? 'sem_confirmacao' : 'confirmado';
           const motivo = motivoPivo(seq.erro);
+          ligar({ em: null, recusado: semResposta ? null : motivo });
           linha.push({ em: iso(seq.finished_at ?? seq.created_at), texto: motivo, tom: 'erro' });
           ev.etiqueta = etiqueta('Não iniciada', 'erro');
           ev.fim_em = iso(seq.finished_at ?? seq.created_at);
@@ -254,6 +288,7 @@ export function montarEventosPivo(seqsDesc: SeqPivo[], logs: LogPivo[], ctx: Ctx
         }
       } else {
         ev.confirmacao = (seq.passos ?? []).some((p) => p.ok === true) || seq.status !== 'executando' ? 'confirmado' : null;
+        ligar({ em: respostaDaSeq(seq), recusado: null });
       }
       if ((seq.passos ?? []).some((p) => passoConfirmouDepois(p.msg))) ev.confirmacao = 'confirmado_atrasado';
       // partida aceita: fecha a que estava aberta (novo comando por cima)
@@ -264,6 +299,10 @@ export function montarEventosPivo(seqsDesc: SeqPivo[], logs: LogPivo[], ctx: Ctx
       }
       ev.etiqueta = etiqueta('Em andamento', 'andamento');
       aberto = { m, seq, irr, iniGiro: inicioDoGiro(seq) };
+      if (aberto.iniGiro) {
+        const o = ev.operacoes?.[0];
+        ev.operacoes = [...(ev.operacoes ?? []), estadoPivo('est_irrigando', irr?.config.semAgua ? 'Pivô em movimento, sem água' : 'Pivô irrigando', aberto.iniGiro, o?.origem ?? 'sistema', seq.usuario)];
+      }
       return;
     }
 
@@ -275,12 +314,15 @@ export function montarEventosPivo(seqsDesc: SeqPivo[], logs: LogPivo[], ctx: Ctx
       const motivo = motivoPivo(seq.erro ?? (seq.passos ?? [])[0]?.msg);
       const normal = motivoPivoNormal(seq.erro);
       const painel = origem === 'Painel local';
+      const fimDaParada = normal ? [finalizada(fimSeq)] : painel ? [paradoPeloOperador(fimSeq, 'painel')] : [];
       if (aberto) {
         fechar(
           new Date(fimSeq),
           normal ? etiqueta('Finalizada', 'ok') : painel ? etiqueta('Desligado no painel', 'neutro') : etiqueta('Parada automática', 'erro'),
           [{ em: iso(fimSeq), texto: normal ? 'Parada programada atingida' : painel ? 'Desligado no painel' : `Parada automática: ${motivo}`, tom: normal ? 'ok' : painel ? null : 'erro' }],
           normal || painel ? undefined : 'parada_automatica',
+          null,
+          fimDaParada,
         );
         return;
       }
@@ -291,6 +333,7 @@ export function montarEventosPivo(seqsDesc: SeqPivo[], logs: LogPivo[], ctx: Ctx
           fim_em: iso(fimSeq),
           equipamento: ctx.equipamento,
           categoria: painel ? 'painel' : normal ? 'comando' : 'parada_automatica',
+          operacoes: fimDaParada,
           titulo: painel ? 'Pivô desligado no painel' : 'Pivô parou',
           etiqueta: normal ? etiqueta('Finalizada', 'ok') : painel ? null : etiqueta('Parada automática', 'erro'),
           origem,
@@ -310,6 +353,11 @@ export function montarEventosPivo(seqsDesc: SeqPivo[], logs: LogPivo[], ctx: Ctx
     // Desligar comandado (pessoa, agendamento, horário de ponta)
     const falhou = seq.status === 'falhou';
     const semResposta = falhou && semRespostaPivo(seq.erro);
+    const desligar = comandoDaSeq(seq, seq.origem === 'ponta' ? 'desligar: horário de ponta' : 'desligar', 'Desligar', {
+      em: falhou ? null : respostaDaSeq(seq), recusado: falhou && !semResposta ? motivoPivo(seq.erro) : null,
+    });
+    const parou = seq.status === 'executando' || falhou || jaParado || desligar.origem === 'sistema' ? []
+      : desligar.origem === 'agendamento' ? [finalizada(fimSeq, 'agendamento')] : [paradoPeloOperador(fimSeq, 'pessoas', seq.usuario)];
     const passos: PassoEvento[] = [
       { em: iso(seq.created_at), texto: 'Comando desligar', quem: seq.origem === 'manual' ? quem : origem },
       ...reenviosDa(seq, logs),
@@ -324,12 +372,13 @@ export function montarEventosPivo(seqsDesc: SeqPivo[], logs: LogPivo[], ctx: Ctx
         passos,
         porPonta ? 'parada_automatica' : undefined,
         porPonta || porAgenda ? null : seq.origem === 'manual' ? quem : origem,
+        [desligar, ...parou],
       );
       return;
     }
     if (aberto && jaParado) {
       // o pivô já tinha parado sem o NexON saber o motivo: fecha a irrigação aqui
-      fechar(new Date(fimSeq), etiqueta('Finalizada', 'ok'), [{ em: iso(fimSeq), texto: 'O pivô já estava parado', tom: null }]);
+      fechar(new Date(fimSeq), etiqueta('Finalizada', 'ok'), [{ em: iso(fimSeq), texto: 'O pivô já estava parado', tom: null }], undefined, null, [desligar]);
       return;
     }
     const conf: Confirmacao | null = semResposta ? 'sem_confirmacao'
@@ -342,6 +391,7 @@ export function montarEventosPivo(seqsDesc: SeqPivo[], logs: LogPivo[], ctx: Ctx
         fim_em: iso(fimSeq),
         equipamento: ctx.equipamento,
         categoria: 'comando',
+        operacoes: [desligar, ...parou],
         titulo: 'Desligar pivô',
         etiqueta: falhou
           ? etiqueta('Não executado', 'erro')

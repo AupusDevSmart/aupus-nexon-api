@@ -9,7 +9,9 @@
  * - Registros do relé no mesmo instante = um evento, traduzidos pelo dicionário do driver.
  * Funções puras.
  */
-import type { Ator, Confirmacao, EventoHistorico, PassoEvento } from './historico-eventos.types';
+import { codigoDoPonto } from '../equipamento-pontos/catalogo-pontos';
+import type { Ator, Confirmacao, EventoHistorico, OperacaoEvento, OrigemOperacao, PassoEvento } from './historico-eventos.types';
+import { origemDoAtor } from './operacao';
 import {
   RELE_SEM_DESCRICAO,
   TITULO_ACAO_DISJUNTOR,
@@ -19,6 +21,7 @@ import {
   textoFases,
   traduzirCodigoRele,
   rotuloProtecao,
+  type AcaoDisjuntor,
   type DicionarioRele,
 } from './traducao';
 
@@ -86,8 +89,14 @@ export interface CtxDisjuntor {
   modos?: TransicaoModo[];
 }
 
-const iso = (d: Date | string) => new Date(d).toISOString();
+const iso = (d: Date | string | number) => new Date(d).toISOString();
 const ms = (d: Date | string | null | undefined) => (d ? new Date(d).getTime() : NaN);
+
+const FRASE_COMANDO: Record<AcaoDisjuntor, { frase: string; nome: string }> = {
+  abrir: { frase: 'abrir', nome: 'Abrir' },
+  fechar: { frase: 'fechar', nome: 'Fechar' },
+  rearme: { frase: 'resetar a proteção', nome: 'Reset da proteção' },
+};
 
 const JANELA_TENTATIVAS_MS = 90_000;
 const JANELA_CONFIRMA_MS = 120_000;
@@ -132,8 +141,8 @@ function agruparProtecoes(ps: ProtecaoRele[]): ProtecaoRele[][] {
 }
 
 /**
- * Pontos de alarme de um grupo de proteções (NEXON-247): 59 → trip_59; 50/51 só no neutro →
- * trip_50n/trip_51n; falha da bobina → falha_rele. O bloqueio (86_painel) é o ponto
+ * Pontos de alarme de um grupo de proteções (NEXON-247): 59 → trip_59; 50/51 → trip_50_51, e no neutro
+ * trip_50n_51n (junto do código antigo, que notificação de antes do NEXON-250 ainda usa); falha da bobina → falha_rele. O bloqueio (86_painel) é o ponto
  * trip_86 só junto de uma proteção: sozinho é alguém apertando o botão no painel, não uma falha.
  */
 export function pontosDasProtecoes(grupo: ProtecaoRele[]): string[] {
@@ -144,9 +153,10 @@ export function pontosDasProtecoes(grupo: ProtecaoRele[]): string[] {
     if (!c) continue;
     if (c === '86_painel') out.add('trip_86');
     else if (c === 'fba') out.add('falha_rele');
-    else if ((c === '50' || c === '51') && p.fases.includes('N')) {
-      out.add(`trip_${c}n`);
-      if (p.fases.some((f) => f !== 'N')) out.add(`trip_${c}`);
+    else if (c === '50' || c === '51') {
+      const neutro = p.fases.includes('N');
+      if (neutro) out.add(`trip_${c}n`).add('trip_50n_51n');
+      if (!neutro || p.fases.some((f) => f !== 'N')) out.add(`trip_${c}`).add('trip_50_51');
     } else out.add(`trip_${c.replace(/[^a-z0-9]+/g, '_')}`);
   }
   // "Trip" genérico marcado = qualquer proteção que atuou
@@ -239,6 +249,8 @@ export function montarEventosDisjuntor(
     marcador: 'neutro',
     oscilografia_id: null,
   });
+  const mudou = (ev: EventoHistorico, x: TransicaoDisjuntor, origem: OrigemOperacao, quem: Ator | null = null) =>
+    (ev.operacoes ??= []).push({ tipo: 'estado', ponto: x.fechado ? 'est_fechado' : 'est_aberto', origem, quem, frase: x.fechado ? 'Disjuntor fechado' : 'Disjuntor aberto', em: iso(x.em) });
   // eventos de trip/abertura sem comando → ids dos logs do relé e instante, para achar a oscilografia
   const paraOscilografia: Array<{ ev: EventoHistorico; logs: string[]; em: number }> = [];
   const trips = [...(ctx.tripsSoe ?? [])].sort((a, b) => ms(a.em) - ms(b.em));
@@ -255,6 +267,15 @@ export function montarEventosDisjuntor(
     const ev = base(`dj:${primeiro.id}`, primeiro.created_at, TITULO_ACAO_DISJUNTOR[acao], quem, 'comando');
     ev.linha_do_tempo.push({ em: iso(primeiro.created_at), texto: 'Comando enviado', quem });
     for (const r of g.slice(1)) ev.linha_do_tempo.push({ em: iso(r.created_at), texto: 'Sem resposta · comando reenviado', tom: 'alerta' });
+    const op: OperacaoEvento = {
+      tipo: 'comando',
+      ponto: codigoDoPonto('DISJUNTOR', 'comando', String(primeiro.semantico ?? '').split('·').pop()!),
+      origem: origemDoAtor(primeiro.usuario),
+      quem: primeiro.usuario,
+      ...FRASE_COMANDO[acao],
+      em: iso(primeiro.created_at),
+    };
+    ev.operacoes = [op];
 
     if (ultimo.status === 'bloqueado') {
       const motivo = motivoIntertravamento(ultimo.mensagem) ?? (/ponta/i.test(ultimo.mensagem ?? '') ? 'Horário de ponta'
@@ -262,6 +283,7 @@ export function montarEventosDisjuntor(
           : /janela|hor[áa]rio/i.test(ultimo.mensagem ?? '') ? 'Fora do horário permitido'
             : 'Comando bloqueado');
       ev.etiqueta = { texto: `Não executado · ${motivo}`, tom: 'erro' };
+      op.recusado = motivo;
       ev.linha_do_tempo.push({ em: iso(ultimo.created_at), texto: `Não executado: ${motivo}`, tom: 'erro' });
       out.push(ev);
       continue;
@@ -275,9 +297,11 @@ export function montarEventosDisjuntor(
       const normalizou = protecoes.find((p) => p.normalizado_em && ms(p.normalizado_em) >= t0 - 5000 && ms(p.normalizado_em) <= t0 + JANELA_CONFIRMA_MS);
       if (normalizou) {
         conf = 'confirmado';
+        op.confirmado_em = iso(normalizou.normalizado_em!);
         ev.linha_do_tempo.push({ em: iso(normalizou.normalizado_em!), texto: 'Proteção normalizada', tom: 'ok' });
       } else if (respondeu && !ativa) {
         conf = 'confirmado';
+        op.confirmado_em = iso(ultimo.created_at);
         ev.linha_do_tempo.push({ em: iso(ultimo.created_at), texto: 'Relé confirmou o rearme', tom: 'ok' });
       } else {
         conf = 'sem_confirmacao';
@@ -291,16 +315,21 @@ export function montarEventosDisjuntor(
         const dt = ms(trans[idx].em) - t0;
         conf = dt <= JANELA_CONFIRMA_MS ? 'confirmado' : 'confirmado_atrasado';
         if (quer) ev.marcador = 'ok';
+        // A posição é lida até 1 min depois: com o relé tendo respondido, o tempo do retorno é o da resposta.
+        op.confirmado_em = respondeu && conf === 'confirmado' ? iso(Math.min(ms(trans[idx].em), ms(ultimo.created_at))) : iso(trans[idx].em);
+        mudou(ev, trans[idx], op.origem, op.quem);
         ev.linha_do_tempo.push({ em: iso(trans[idx].em), texto: quer ? 'Disjuntor fechado (posição confirmada)' : 'Disjuntor aberto (posição confirmada)', tom: 'ok' });
       } else {
         conf = 'sem_confirmacao';
         const antes = posicaoEm(t0);
         const ja = antes === quer;
+        if (ja) op.recusado = `o disjuntor já estava ${quer ? 'fechado' : 'aberto'}`;
         ev.etiqueta = { texto: ja ? `O disjuntor já estava ${quer ? 'fechado' : 'aberto'}` : 'Disjuntor não mudou de posição', tom: ja ? 'neutro' : 'alerta' };
         ev.linha_do_tempo.push({ em: iso(ultimo.created_at), texto: respondeu ? 'Disjuntor não mudou de posição' : 'Sem resposta do relé', tom: 'alerta' });
       }
     } else {
       conf = respondeu ? 'confirmado' : 'sem_confirmacao';
+      if (respondeu) op.confirmado_em = iso(ultimo.created_at);
       if (respondeu && acao === 'fechar') ev.marcador = 'ok';
       ev.linha_do_tempo.push({ em: iso(ultimo.created_at), texto: respondeu ? 'Relé confirmou o comando' : 'Sem resposta do relé', tom: respondeu ? 'ok' : 'alerta' });
     }
@@ -351,7 +380,8 @@ export function montarEventosDisjuntor(
         ev.linha_do_tempo.push({ em: iso(g[0].em), texto: `Proteção atuou: ${motivo}`, tom: 'erro' });
         ev.linha_do_tempo.push({ em: iso(x.em), texto: 'Disjuntor abriu', tom: 'erro' });
         const cods = pontosDasProtecoes(g);
-        ev.pontos = cods.includes('trip') ? cods : [...cods, 'trip'];
+        ev.pontos = [...new Set([...cods, 'trip', 'disjuntor_aberto'])];
+        mudou(ev, x, 'sistema');
         fecharProtecao(ev, g, ctx.viewerAupus && m.semTraducao);
         const ti = tripPerto(t);
         const logs = g.map((p) => p.id);
@@ -372,7 +402,8 @@ export function montarEventosDisjuntor(
         ev.marcador = 'erro';
         ev.linha_do_tempo.push({ em: iso(tr.em), texto: 'Relé deu trip', tom: 'erro' });
         ev.linha_do_tempo.push({ em: iso(x.em), texto: 'Disjuntor abriu', tom: 'erro' });
-        ev.pontos = ['trip'];
+        ev.pontos = ['trip', 'disjuntor_aberto'];
+        mudou(ev, x, 'sistema');
         paraOscilografia.push({ ev, logs: [tr.id], em: t });
         out.push(ev);
         return;
@@ -381,11 +412,13 @@ export function montarEventosDisjuntor(
       if (falta) {
         const ev = faltasUsadas.get(falta.id)!;
         ev.linha_do_tempo.push({ em: iso(x.em), texto: 'Disjuntor abriu' });
+        mudou(ev, x, 'sistema');
         return;
       }
       const ev = base(`pos:${ctx.equipamento.id}:${t}`, x.em, 'Disjuntor aberto no painel', 'Painel local', 'painel');
       ev.linha_do_tempo.push({ em: iso(x.em), texto: 'Disjuntor aberto sem comando do NexON' });
-      ev.pontos = ['abertura_sem_comando'];
+      ev.pontos = ['disjuntor_aberto', 'abertura_sem_comando'];
+      mudou(ev, x, 'painel');
       paraOscilografia.push({ ev, logs: [], em: t });
       out.push(ev);
       return;
@@ -393,6 +426,7 @@ export function montarEventosDisjuntor(
     const ev = base(`pos:${ctx.equipamento.id}:${t}`, x.em, 'Disjuntor fechado no painel', 'Painel local', 'painel');
     ev.marcador = 'ok';
     ev.linha_do_tempo.push({ em: iso(x.em), texto: 'Disjuntor fechado sem comando do NexON' });
+    mudou(ev, x, 'painel');
     out.push(ev);
   });
 
@@ -443,6 +477,9 @@ export function montarEventosDisjuntor(
     const titulo = m.modo === 'Desligado' ? 'Chave de comando em Desligado' : `Comando passou para ${m.modo}`;
     const ev = base(`modo:${ctx.equipamento.id}:${ms(m.em)}`, m.em, titulo, 'Painel local', 'painel');
     ev.marcador = m.modo === 'Remoto' ? 'ok' : 'alerta';
+    if (m.modo !== 'Desligado') {
+      ev.operacoes = [{ tipo: 'estado', ponto: m.modo === 'Local' ? 'est_local' : 'est_remoto', origem: 'painel', quem: null, frase: `Disjuntor em ${m.modo}`, em: iso(m.em) }];
+    }
     ev.linha_do_tempo.push({
       em: iso(m.em),
       texto: `Chave do painel: ${m.anterior} → ${m.modo}${m.modo === 'Local' ? ' (comando remoto bloqueado)' : m.modo === 'Desligado' ? ' (fechamento bloqueado)' : ''}`,

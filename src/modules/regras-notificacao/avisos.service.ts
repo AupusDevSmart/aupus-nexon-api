@@ -7,7 +7,11 @@ import { NotificacoesPushService, type CategoriaNotificacao } from '@/core/modul
 import { WhatsappService } from '../monitoramento-fv/notificacao/whatsapp.service';
 import { HistoricoEventosService } from '../historico-eventos/historico-eventos.service';
 import type { EventoHistorico } from '../historico-eventos/historico-eventos.types';
-import { PontosNotificacaoService } from './pontos-notificacao.service';
+import { avisosDeOperacao } from '../historico-eventos/operacao';
+import { PontosAlarmeService } from '../equipamento-pontos/pontos-alarme.service';
+import { isGlobal } from '@/core/modules/auth/papeis';
+import { atualizarCodigos, PontosNotificacaoService } from './pontos-notificacao.service';
+import { EstadosOperacaoService } from './estados-operacao.service';
 import { PessoasAcessoService, type EquipamentoInfo, type Pessoa } from './pessoas-acesso.service';
 import { lerItens, type EventoNotificacao, type ItemNotificacao } from './regras-notificacao.constants';
 import {
@@ -30,6 +34,7 @@ interface Notificacao {
   papeis: string[];
   usuario_ids: string[];
   vale_desde: Date;
+  origens: string[];
   itens: ItemNotificacao[];
 }
 
@@ -40,6 +45,8 @@ interface Envio {
   pessoas: Pessoa[];
   titulo: string;
   mensagem: string;
+  /** Texto para a equipe Aupus quando difere (nome de quem mandou). */
+  mensagemAupus?: string;
 }
 
 type Suprimido = 'repetido' | 'sem_destinatario' | 'falta_de_energia';
@@ -49,7 +56,12 @@ const CATEGORIA: Record<EventoNotificacao, CategoriaNotificacao> = {
   falta_energia: 'alarmes_criticos',
   alerta: 'alarmes_atencao',
   sem_comunicacao: 'alarmes_atencao',
+  comando: 'comandos',
+  estado: 'comandos',
 };
+
+/** Comando sem confirmação conta como Alerta. */
+const eventoDoAviso = (x: { ev: EventoHistorico; c: Casamento }): EventoNotificacao => (x.ev.aviso?.alerta ? 'alerta' : x.c.pontos[0].evento);
 
 const escapar = (s: string) => s.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]!);
 
@@ -78,6 +90,8 @@ export class AvisosService {
     private readonly mail: MailService,
     private readonly whatsapp: WhatsappService,
     private readonly push: NotificacoesPushService,
+    private readonly prazos: PontosAlarmeService,
+    private readonly estados: EstadosOperacaoService,
   ) {}
 
   @Interval(30_000)
@@ -98,10 +112,24 @@ export class AvisosService {
     const ids = [...new Set(notificacoes.flatMap((n) => n.itens.map((i) => i.equipamento_id)))];
     if (!ids.length) return;
     const comMedidor = this.ciclo++ % CICLOS_DO_MEDIDOR === 0;
-    const eventos = await this.historico.paraAvisos(ids, new Date(agora.getTime() - JANELA_MS), agora, comMedidor);
+    const [ocorrencias, catalogo, prazos] = await Promise.all([
+      this.historico.paraAvisos(ids, new Date(agora.getTime() - JANELA_MS), agora, comMedidor),
+      this.pontos.porEquipamento(ids, notificacoes.flatMap((n) => n.itens)),
+      this.prazos.prazosDeRetorno(ids),
+    ]);
+    for (const n of notificacoes) n.itens = atualizarCodigos(n.itens, catalogo);
+    const mudancas = await this.estados.mudancas(notificacoes.flatMap((n) => n.itens), agora).catch((e) => {
+      this.logger.warn(`[avisos] estados: ${(e as Error).message}`);
+      return [] as EventoHistorico[];
+    });
+    // Alarme sai pelo próprio evento; comando e estado viram avisos à parte (envio, retorno, mudança).
+    const eventos = [
+      ...ocorrencias.filter((e) => e.pontos?.length),
+      ...[...ocorrencias, ...mudancas].flatMap((e) => avisosDeOperacao(e, (prazos.get(e.equipamento.id) ?? 60) * 1000, agora)),
+    ];
     if (!eventos.length) return;
 
-    const [infos, catalogo] = await Promise.all([this.acesso.infos([...new Set([...ids, ...eventos.map((e) => e.equipamento.id)])]), this.pontos.porEquipamento(ids, notificacoes.flatMap((n) => n.itens))]);
+    const infos = await this.acesso.infos([...new Set([...ids, ...eventos.map((e) => e.equipamento.id)])]);
     // A mesma pessoa em duas notificações recebe a ocorrência uma vez só por canal.
     const jaRecebeu = new Set<string>();
     for (const n of notificacoes) {
@@ -117,7 +145,7 @@ export class AvisosService {
   private async ativas(): Promise<Notificacao[]> {
     const rows = await this.prisma.regras_notificacao.findMany({ where: { ativo: true, deleted_at: null } });
     return rows
-      .map((r) => ({ id: r.id.trim(), nome: r.nome, canais: r.canais, papeis: r.papeis, usuario_ids: r.usuario_ids.map((u) => u.trim()), vale_desde: r.vale_desde, itens: lerItens(r.itens) }))
+      .map((r) => ({ id: r.id.trim(), nome: r.nome, canais: r.canais, papeis: r.papeis, usuario_ids: r.usuario_ids.map((u) => u.trim()), vale_desde: r.vale_desde, origens: r.origens, itens: lerItens(r.itens) }))
       .filter((n) => n.itens.length && n.canais.length);
   }
 
@@ -130,7 +158,7 @@ export class AvisosService {
     agora: Date,
   ) {
     const candidatos = eventos
-      .filter((ev) => !motivoParaNaoAvisar(ev, n.vale_desde, agora))
+      .filter((ev) => !motivoParaNaoAvisar(ev, n.vale_desde, agora) && (!ev.aviso || n.origens.includes(ev.aviso.origem)))
       .map((ev) => ({ ev, c: casar(ev, infos.get(ev.equipamento.id)?.unidade_id ?? null, n.itens, infos, catalogo) }))
       .filter((x): x is { ev: EventoHistorico; c: Casamento } => !!x.c);
     if (!candidatos.length) return;
@@ -160,7 +188,7 @@ export class AvisosService {
             ? 'repetido'
             : null;
       const id = await this.reservar(n, ev, c, pessoas, titulo, mensagem, suprimido);
-      if (id && !suprimido) envios.push({ id, ev, c, pessoas, titulo, mensagem });
+      if (id && !suprimido) envios.push({ id, ev, c, pessoas, titulo, mensagem, ...(ev.aviso ? { mensagemAupus: mensagemDoAviso(ev, c, agora, true) } : {}) });
       else if (id && suprimido === 'sem_destinatario') this.logger.warn(`[avisos] ${n.nome}: ninguém com acesso para receber "${mensagem}"`);
     }
 
@@ -185,12 +213,21 @@ export class AvisosService {
     const titulo = varios ? `${g.length} equipamentos sem comunicação` : g[0].titulo;
     const texto = varios ? mensagemSemComunicacao(eq.unidade, g.map((e) => ({ nome: e.c.equipamentos[0].nome, em: e.ev.em })), agora) : g[0].mensagem;
     const ocorrencia = g.map((e) => chaveDaOcorrencia(e.ev)).sort().join('+');
-    const entregues = await this.entregar(g[0].pessoas, n.canais, g[0].c.pontos[0].evento, titulo, texto, (p, canal) => {
+    const pode = (p: Pessoa, canal: string) => {
       const chave = `${ocorrencia}|${p.id}|${canal}`;
       if (jaRecebeu.has(chave)) return false;
       jaRecebeu.add(chave);
       return true;
-    });
+    };
+    const paraAupus = varios ? undefined : g[0].mensagemAupus;
+    // Só a equipe Aupus vê o nome de quem é da Aupus; o cliente lê "Equipe Aupus".
+    const publicos: Array<[Pessoa[], string, string]> = paraAupus && paraAupus !== texto
+      ? [[g[0].pessoas.filter((p) => !isGlobal(p.papel)), titulo, texto], [g[0].pessoas.filter((p) => isGlobal(p.papel)), tituloDoAviso(g[0].ev, g[0].c.pontos, true), paraAupus]]
+      : [[g[0].pessoas, titulo, texto]];
+    const entregues: Record<string, number> = {};
+    for (const [pessoas, t, m] of publicos) {
+      for (const [canal, q] of Object.entries(await this.entregar(pessoas, n.canais, eventoDoAviso(g[0]), t, m, pode))) entregues[canal] = (entregues[canal] ?? 0) + q;
+    }
     await this.prisma.$executeRaw`
       UPDATE notificacoes_envios SET entregues = ${JSON.stringify(entregues)}::jsonb WHERE id = ANY(${g.map((e) => e.id)}::text[])`;
     this.logger.log(`[avisos] ${n.nome}: "${texto.split('\n')[0]}" → ${JSON.stringify(entregues)}`);
@@ -257,7 +294,7 @@ export class AvisosService {
         (id, notificacao_id, notificacao_nome, chave, evento_id, equipamento_id, equipamento_ids, unidade_id, da_unidade, evento, pontos,
          titulo, mensagem, canais, usuario_ids, suprimido, ocorrido_em, enviado_em)
       VALUES (${novoId26()}, ${n.id}, ${n.nome}, ${chaveDaOcorrencia(ev).slice(0, 160)}, ${ev.id.slice(0, 120)}, ${c.equipamentos[0].id},
-              ${c.equipamentos.map((e) => e.id)}::text[], ${c.equipamentos[0].unidade_id}, ${!!ev.da_unidade}, ${c.pontos[0].evento},
+              ${c.equipamentos.map((e) => e.id)}::text[], ${c.equipamentos[0].unidade_id}, ${!!ev.da_unidade}, ${eventoDoAviso({ ev, c })},
               ${c.pontos.map((p) => p.codigo)}::text[], ${titulo.slice(0, 200)}, ${mensagem.slice(0, 600)}, ${n.canais}::text[],
               ${pessoas.map((p) => p.id)}::text[], ${suprimido}, ${new Date(ev.em)}, ${suprimido ? null : new Date()})
       ON CONFLICT (notificacao_id, chave) DO NOTHING
@@ -266,10 +303,12 @@ export class AvisosService {
   }
 
   private async avisouHaPouco(n: Notificacao, ev: EventoHistorico, c: Casamento, agora: Date): Promise<boolean> {
+    // Cada comando avisa: ligar, desligar e ligar de novo são três fatos.
+    if (ev.aviso && ev.aviso.fase !== 'estado') return false;
     const desde = new Date(agora.getTime() - REPETICAO_MS);
-    // "trip" acompanha toda proteção: sozinho não faz de um 27 a repetição de um 59
+    // "trip", "disjuntor aberto" e "carregador em falha" acompanham o motivo: não fazem de um 27 a repetição de um 59
     const todos = c.pontos.map((p) => p.codigo);
-    const codigos = todos.length > 1 ? todos.filter((x) => x !== 'trip') : todos;
+    const codigos = todos.length > 1 ? todos.filter((x) => !['trip', 'disjuntor_aberto', 'carregador_falha'].includes(x)) : todos;
     const rows = await this.prisma.$queryRaw<unknown[]>`
       SELECT 1 FROM notificacoes_envios
        WHERE notificacao_id = ${n.id} AND enviado_em >= ${desde} AND pontos && ${codigos}::text[]

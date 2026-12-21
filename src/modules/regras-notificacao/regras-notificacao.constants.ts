@@ -1,7 +1,8 @@
 import type { Papel } from '@/core/modules/auth/papeis';
+import type { OrigemOperacao } from '../historico-eventos/historico-eventos.types';
 
 /** NEXON-247 — vocabulário das notificações (API e tela usam os mesmos valores). */
-export const EVENTOS_NOTIFICACAO = ['falha', 'alerta', 'sem_comunicacao', 'falta_energia'] as const;
+export const EVENTOS_NOTIFICACAO = ['falha', 'alerta', 'sem_comunicacao', 'falta_energia', 'comando', 'estado'] as const;
 export const CANAIS_NOTIFICACAO = ['push', 'email', 'whatsapp'] as const;
 
 export type EventoNotificacao = (typeof EVENTOS_NOTIFICACAO)[number];
@@ -12,7 +13,12 @@ export const ROTULO_EVENTO: Record<EventoNotificacao, string> = {
   alerta: 'Alerta',
   sem_comunicacao: 'Sem comunicação',
   falta_energia: 'Falta de energia',
+  comando: 'Operação · Comandos',
+  estado: 'Operação · Estados',
 };
+
+/** De onde vem o comando ou estado que avisa. Só vale para Operação. */
+export const ROTULO_ORIGEM: Record<OrigemOperacao, string> = { pessoas: 'Pessoas', agendamento: 'Agendamento', sistema: 'Sistema', painel: 'Painel local' };
 
 export const ROTULO_CANAL: Record<CanalNotificacao, string> = {
   push: 'Push no app',

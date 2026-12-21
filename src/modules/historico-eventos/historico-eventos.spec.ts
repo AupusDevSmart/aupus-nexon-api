@@ -81,6 +81,13 @@ describe('pivô', () => {
     expect(polido.linha_do_tempo.find((p) => p.texto === 'Comando ligar')?.quem).toBe('Lucas Gabriel');
     expect(polido.linha_do_tempo.find((p) => p.texto === 'Comando desligar')?.quem).toBe('Diego Santana');
     expect(e.resumo?.map((r) => r.rotulo)).toEqual(['Duração', 'Graus percorridos', 'Lâmina']);
+    // avisos de Operação (NEXON-250)
+    expect(e.operacoes?.map((o) => [o.ponto, o.frase, o.quem?.nome, o.confirmado_em?.slice(11, 19)])).toEqual([
+      ['cmd_ligar', 'ligar: Irrigação · Esquerda · 1 volta · 7,6 mm', 'Lucas Gabriel', '18:44:28'],
+      ['est_irrigando', 'Pivô irrigando', 'Lucas Gabriel', undefined],
+      ['cmd_desligar', 'desligar', 'Diego Santana', '18:52:16'],
+      ['est_parado_operador', 'Pivô parado pelo operador', 'Diego Santana', undefined],
+    ]);
     expect(semJargaoEm(evs)).toEqual([]);
   });
 
@@ -188,7 +195,7 @@ describe('cabine (disjuntor)', () => {
       [], ctx,
     );
     const desl = evs.find((e) => e.categoria === 'parada_automatica')!;
-    expect(desl.titulo).toBe('TRIP · Oscilação de potência (78)');
+    expect(desl.titulo).toBe('TRIP · Salto vetorial (78)');
     expect(desl.marcador).toBe('erro');
     expect(desl.origem).toBe('Proteção do relé');
     expect(desl.etiqueta?.tom).toBe('ok');
@@ -282,7 +289,7 @@ describe('cabine (disjuntor)', () => {
   it('código sem tradução: texto genérico', () => {
     // NEXON-212: proteção atuada leva o número ANSI; texto do driver com o número não duplica
     expect(motivoProtecoes([{ id: 'p', em: t('10:00:00'), codigo: '59', fases: ['A', 'B'], normalizado_em: null }], null).texto).toBe('Sobretensão (59) nas fases A e B');
-    expect(motivoProtecoes([{ id: 'p', em: t('10:00:00'), codigo: '78', fases: [], normalizado_em: null }], null).texto).toBe('Oscilação de potência (78)');
+    expect(motivoProtecoes([{ id: 'p', em: t('10:00:00'), codigo: '78', fases: [], normalizado_em: null }], null).texto).toBe('Salto vetorial (78)');
     expect(motivoProtecoes([{ id: 'p', em: t('10:00:00'), codigo: '59', fases: [], normalizado_em: null }], { '59': { texto: 'Tensão alta (59)' } }).texto).toBe('Tensão alta (59)');
     expect(motivoProtecoes([{ id: 'x', em: t('10:00:00'), codigo: 'zz9', fases: [], normalizado_em: null }], null)).toEqual({ texto: 'Evento do relé sem descrição', semTraducao: true, painel: false });
   });

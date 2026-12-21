@@ -210,7 +210,12 @@ export class SsuMedidorService {
 
   // ───────────────────────────── leitura ─────────────────────────────
 
-  private posto(b: Medida, cad: Cadastro): 'ponta' | 'fora_ponta' | 'reservado' {
+  /** Posto tarifário no instante (ponta, fora de ponta ou reservado). */
+  async postoEm(equipamentoId: string, em: Date): Promise<'ponta' | 'fora_ponta' | 'reservado'> {
+    return this.posto({ fim: em.getTime(), h: 0 }, await this.cadastro(equipamentoId.trim()));
+  }
+
+  private posto(b: Pick<Medida, 'fim' | 'h'>, cad: Cadastro): 'ponta' | 'fora_ponta' | 'reservado' {
     // O classificador lê os componentes UTC como hora de Brasília.
     const meio = new Date(b.fim - (b.h * 3_600_000) / 2 - BRT_MS);
     const { tipo } = this.horarios.classificar(meio, cad.unidade, {} as TarifasConcessionaria, cad.horarios);

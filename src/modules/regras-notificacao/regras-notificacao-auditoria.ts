@@ -3,12 +3,13 @@ import {
   lerItens,
   ROTULO_CANAL,
   ROTULO_EVENTO,
+  ROTULO_ORIGEM,
   type CanalNotificacao,
   type EventoNotificacao,
 } from './regras-notificacao.constants';
 
 /** Campos da notificação que entram na trilha (auditoria_acessos, acao 'regra_notificacao'). */
-export const CAMPOS_AUDITADOS = ['nome', 'itens', 'canais', 'papeis', 'usuario_ids', 'ativo'] as const;
+export const CAMPOS_AUDITADOS = ['nome', 'itens', 'origens', 'canais', 'papeis', 'usuario_ids', 'ativo'] as const;
 
 export interface AlteracaoCampo {
   campo: string;
@@ -41,6 +42,8 @@ export function diffRegra(antes: Record<string, unknown>, depois: Record<string,
 
 export const rotuloEvento = (evento: string): string => ROTULO_EVENTO[evento as EventoNotificacao] ?? evento;
 
+export const rotuloOrigens = (origens: string[]): string => origens.map((o) => ROTULO_ORIGEM[o as keyof typeof ROTULO_ORIGEM] ?? o).join(', ');
+
 export const rotuloCanais = (canais: string[]): string =>
   canais.map((c) => ROTULO_CANAL[c as CanalNotificacao] ?? c).join(', ') || 'sem canal';
 
@@ -58,6 +61,7 @@ export function resumirAlteracoes(alteracoes: AlteracaoCampo[]): string {
     .map((a) => {
       if (a.campo === 'ativo') return a.depois ? 'ativada' : 'desativada';
       if (a.campo === 'canais') return `canais: ${rotuloCanais((a.depois as string[]) ?? [])}`;
+      if (a.campo === 'origens') return `origem: ${rotuloOrigens((a.depois as string[]) ?? [])}`;
       if (a.campo === 'nome') return `nome: ${String(a.depois)}`;
       if (a.campo === 'papeis') return `grupos: ${rotuloGrupos((a.depois as string[]) ?? []).join(', ') || 'nenhum'}`;
       if (a.campo === 'usuario_ids') return 'pessoas';

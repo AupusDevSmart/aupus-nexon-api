@@ -43,7 +43,7 @@ export class EquipamentoPontosService {
     if (user) await this.scopeService.assertEntityInScope('equipamento', eqId, user);
 
     const rows = await this.prisma.equipamento_pontos.findMany({
-      where: { equipamento_id: eqId, deleted_at: null },
+      where: { equipamento_id: eqId, deleted_at: null, tipo: { not: 'operacao' } },
       orderBy: [{ ordem: 'asc' }, { tipo: 'asc' }, { nome: 'asc' }],
     });
     // Comando ligado a uma BO ON/OFF (ton_bo.pulso_ms = 0): a tela oferece Ligar/Desligar em vez do pulso.

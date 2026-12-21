@@ -29,6 +29,7 @@ import {
 import { montarEventosInversor, type CmdInversor, type FalhaInversor } from './montar-inversor';
 import { montarEventosMedidor } from './montar-medidor';
 import { SsuMedidorService } from '../equipamentos-dados/services/ssu-medidor.service';
+import { montarComandosCarregador } from './montar-carregador';
 import { montarEventosAlertas, type AlertaLog } from './montar-alertas';
 import { anexarAvisos, type EnvioParaHistorico } from './anexar-avisos';
 import { ROTULO_DETECCAO, type TipoDeteccao } from '../falta-energia/falta-energia-deteccao.regras';
@@ -115,17 +116,18 @@ export class HistoricoEventosService {
     const limiteAntigo = Date.now() - LIMITE_HISTORICO_DIAS * DIA_MS;
     const proximo = ordenados.length > limit ? pagina[pagina.length - 1].em : desde.getTime() > limiteAntigo ? desde.toISOString() : null;
     // campos internos do envio de avisos não fazem parte do contrato
-    return { eventos: pagina.map(({ pontos: _p, da_unidade: _u, ...e }) => e), proximo };
+    return { eventos: pagina.map(({ pontos: _p, da_unidade: _u, operacoes: _o, ...e }) => e), proximo };
   }
 
   /**
    * Ocorrências recentes para o envio de notificações (NEXON-247): a mesma montagem do Histórico,
-   * sem recorte de pessoa. Um disjuntor de cada instalação entra junto, porque é nele que a falta de
+   * sem recorte de pessoa, e com os tipos que a lista não mostra (transformador, carregador…). Os
+   * comandos e estados vão em `operacoes` (NEXON-250). Um disjuntor de cada instalação entra junto, porque é nele que a falta de
    * energia é montada. `comMedidor` = inclui a conta de demanda (mais pesada).
    */
   async paraAvisos(ids: string[], desde: Date, ate: Date, comMedidor: boolean): Promise<EventoHistorico[]> {
     if (!ids.length) return [];
-    const marcados = await this.equipamentosVisiveis(undefined, ids);
+    const marcados = await this.equipamentosVisiveis(undefined, ids, true);
     const djs = await this.prisma.$queryRaw<Array<{ id: string }>>`
       SELECT DISTINCT ON (d.unidade_id) TRIM(d.id) AS id
         FROM equipamentos d JOIN tipos_equipamentos t ON t.id = d.tipo_equipamento_id
@@ -136,15 +138,27 @@ export class HistoricoEventosService {
     const equipamentos = faltam.length ? [...marcados, ...(await this.equipamentosVisiveis(undefined, faltam))] : marcados;
     const de = (t: TipoEquipamentoHistorico) => equipamentos.filter((e) => e.tipo === t);
     const atores = new AtoresCache(this.prisma);
+    // Folga antes da janela: o comando sai da leitura antes da posição que ele causou, e a mesma abertura
+    // viraria "sem comando"; a irrigação longa perderia a partida. O que é velho sai pela idade (avisos.regras).
+    const desdeDj = new Date(desde.getTime() - 10 * 60_000);
     const partes = await Promise.all([
-      this.eventosDisjuntores(de('disjuntor'), desde, ate, true, atores).catch((e) => this.falhaParte('disjuntor', e)),
+      this.eventosPivos(de('pivo'), new Date(desde.getTime() - 2 * DIA_MS), ate, true, atores).then((l) => l.map((m) => m.evento)).catch((e) => this.falhaParte('pivô', e)),
+      this.comandosCarregadores(de('carregador'), desde, ate, atores).catch((e) => this.falhaParte('carregador', e)),
+      this.eventosDisjuntores(de('disjuntor'), desdeDj, ate, true, atores).catch((e) => this.falhaParte('disjuntor', e)),
       this.eventosInversores(de('inversor'), desde, ate, true, atores, new Map()).catch((e) => this.falhaParte('inversor', e)),
       this.eventosAlertas(marcados, desde, ate).catch((e) => this.falhaParte('alertas', e)),
       this.eventosDeteccoes(de('disjuntor'), desde, ate, true).catch((e) => this.falhaParte('detecção de falta', e)),
       comMedidor ? this.eventosMedidores(de('medidor'), desde, ate).catch((e) => this.falhaParte('medidor', e)) : Promise.resolve([]),
     ]);
     const vistos = new Set<string>();
-    return partes.flat().filter((e) => e.pontos?.length && !vistos.has(e.id) && !!vistos.add(e.id));
+    const out: EventoHistorico[] = [];
+    for (const e of partes.flat()) {
+      // A mesma falta de energia vem em cada disjuntor da instalação: o alarme conta uma vez, a mudança de posição é de cada um.
+      const pontos = vistos.has(e.id) ? [] : e.pontos ?? [];
+      vistos.add(e.id);
+      if (pontos.length || e.operacoes?.length) out.push({ ...e, pontos });
+    }
+    return out;
   }
 
   /**
@@ -192,7 +206,7 @@ export class HistoricoEventosService {
     return !user || isGlobal(papelCanonico(user.role));
   }
 
-  private async equipamentosVisiveis(user: ScopedUser | undefined, ids: string[] | null): Promise<EquipVisivel[]> {
+  private async equipamentosVisiveis(user: ScopedUser | undefined, ids: string[] | null, todosOsTipos = false): Promise<EquipVisivel[]> {
     const plantas = await this.scope.getScope(user);
     const eqScope = await this.scope.getEquipamentosScope(user);
     const c: Prisma.Sql[] = [Prisma.sql`e.deleted_at IS NULL`];
@@ -209,11 +223,12 @@ export class HistoricoEventosService {
       LEFT JOIN unidades un ON un.id = e.unidade_id
       LEFT JOIN plantas p ON TRIM(p.id) = TRIM(COALESCE(un.planta_id, e.planta_id))
       WHERE ${Prisma.join(c, ' AND ')}
-        AND (UPPER(COALESCE(te.codigo, '')) LIKE '%PIVO%' OR UPPER(COALESCE(te.codigo, '')) LIKE 'DISJUNTOR%' OR UPPER(COALESCE(te.codigo, '')) LIKE 'INVERSOR%'
-             OR UPPER(COALESCE(te.codigo, '')) IN ('EQTL001', 'IMS_A966'))
+        AND (${todosOsTipos} OR UPPER(COALESCE(te.codigo, '')) LIKE '%PIVO%' OR UPPER(COALESCE(te.codigo, '')) LIKE 'DISJUNTOR%' OR UPPER(COALESCE(te.codigo, '')) LIKE 'INVERSOR%'
+             OR UPPER(COALESCE(te.codigo, '')) IN ('EQTL001', 'IMS_A966', 'CARREGADOR_ELETRICO') OR UPPER(COALESCE(te.codigo, '')) LIKE 'TRANSFORMADOR%')
       ORDER BY e.nome`;
     return rows.map((r) => {
-      const tipo: TipoEquipamentoHistorico = r.codigo?.includes('PIVO') ? 'pivo' : r.codigo?.startsWith('DISJUNTOR') ? 'disjuntor' : r.codigo === 'EQTL001' || r.codigo === 'IMS_A966' ? 'medidor' : 'inversor';
+      const tipo: TipoEquipamentoHistorico = r.codigo?.includes('PIVO') ? 'pivo' : r.codigo?.startsWith('DISJUNTOR') ? 'disjuntor' : r.codigo === 'EQTL001' || r.codigo === 'IMS_A966' ? 'medidor'
+        : r.codigo?.startsWith('INVERSOR') ? 'inversor' : r.codigo === 'CARREGADOR_ELETRICO' ? 'carregador' : 'outro';
       const local = [trimOrNull(r.planta), trimOrNull(r.unidade)].filter((x, i, a) => x && a.indexOf(x) === i).join(' · ') || null;
       return { id: r.id, nome: (r.nome ?? '').trim() || 'Equipamento', tipo, unidade_id: r.unidade_id, local };
     });
@@ -585,7 +600,7 @@ export class HistoricoEventosService {
         equipamento: this.refEquip(dj),
         categoria: 'energia',
         // DJ caído = o disjuntor abriu com a rede normal; os outros são falta de energia
-        pontos: r.tipo === 'DJ_CAIDO' ? ['abertura_sem_comando'] : r.tipo === 'FALTA_FASE' ? ['falta_fase'] : ['falta_energia'],
+        pontos: r.tipo === 'DJ_CAIDO' ? ['disjuntor_aberto', 'abertura_sem_comando'] : r.tipo === 'FALTA_FASE' ? ['falta_fase'] : ['falta_energia'],
         da_unidade: true,
         titulo: ROTULO_DETECCAO[r.tipo] ?? r.tipo,
         etiqueta: simulacao
@@ -606,6 +621,16 @@ export class HistoricoEventosService {
       out.push(ev);
     }
     return out;
+  }
+
+  private async comandosCarregadores(cves: EquipVisivel[], desde: Date, ate: Date, atores: AtoresCache): Promise<EventoHistorico[]> {
+    if (!cves.length) return [];
+    const rows = await this.prisma.$queryRaw<Array<{ id: string; equipamento_id: string; created_at: Date; status: string | null; semantico: string | null; mensagem: string | null; usuario_id: string | null }>>`
+      SELECT TRIM(id) AS id, TRIM(equipamento_id) AS equipamento_id, created_at, status, comando_semantico AS semantico, mensagem, TRIM(usuario_id) AS usuario_id
+        FROM logs_mqtt
+       WHERE tipo = 'comando' AND equipamento_id = ANY(${cves.map((c) => c.id)}::bpchar[]) AND created_at >= ${desde} AND created_at < ${ate}`;
+    await atores.carregar(rows.map((r) => r.usuario_id));
+    return cves.flatMap((c) => montarComandosCarregador(rows.filter((r) => r.equipamento_id === c.id).map((r) => ({ ...r, usuario: atores.get(r.usuario_id) })), this.refEquip(c)));
   }
 
   /** Ultrapassagem da demanda contratada (NEXON-246), das leituras do próprio medidor ou do aparelho ligado a ele. */

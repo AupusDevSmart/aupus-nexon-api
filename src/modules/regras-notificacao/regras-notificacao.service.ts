@@ -6,14 +6,14 @@ import { isGlobal, papelCanonico, ROTULO_PAPEL, type Papel } from '@/core/module
 import type { ClienteInfo } from '@/core/common/cliente-info';
 import { CreateRegraNotificacaoDto, QueryRegrasNotificacaoDto, UpdateRegraNotificacaoDto } from './dto/regra-notificacao.dto';
 import { EVENTOS_NOTIFICACAO, GRUPOS_NOTIFICACAO, lerItens, type ItemNotificacao } from './regras-notificacao.constants';
-import { diffRegra, resumirAlteracoes, rotuloCanais, rotuloEvento, rotuloGrupos, type AlteracaoCampo } from './regras-notificacao-auditoria';
-import { PontosNotificacaoService, type PontoNotificacao } from './pontos-notificacao.service';
+import { diffRegra, resumirAlteracoes, rotuloCanais, rotuloEvento, rotuloGrupos, rotuloOrigens, type AlteracaoCampo } from './regras-notificacao-auditoria';
+import { atualizarCodigos, PontosNotificacaoService, type PontoNotificacao } from './pontos-notificacao.service';
 import { PessoasAcessoService, type EquipamentoInfo } from './pessoas-acesso.service';
 
 type Autor = ScopedUser & { nome?: string | null; email?: string | null };
 type Regra = Prisma.regras_notificacaoGetPayload<object>;
 type DadosRegra = Partial<
-  Pick<Regra, 'nome' | 'canais' | 'papeis' | 'usuario_ids' | 'ativo' | 'eventos' | 'equipamento_ids' | 'planta_ids' | 'vale_desde'>
+  Pick<Regra, 'nome' | 'canais' | 'papeis' | 'usuario_ids' | 'ativo' | 'eventos' | 'equipamento_ids' | 'planta_ids' | 'vale_desde' | 'origens'>
 > & { itens?: ItemNotificacao[] };
 
 const limpar = (ids?: string[] | null) => [...new Set((ids ?? []).map((i) => String(i).trim()).filter(Boolean))];
@@ -202,11 +202,12 @@ export class RegrasNotificacaoService {
       if (!out.nome) throw new BadRequestException('Dê um nome para a notificação');
     }
     if (dto.canais !== undefined) out.canais = limpar(dto.canais);
+    if (dto.origens !== undefined) out.origens = limpar(dto.origens);
     if (dto.papeis !== undefined) out.papeis = limpar(dto.papeis).map((p) => papelCanonico(p));
     if (dto.usuario_ids !== undefined) out.usuario_ids = limpar(dto.usuario_ids);
     if (dto.ativo !== undefined) out.ativo = dto.ativo;
 
-    const itensAntes = lerItens(antes?.itens);
+    let itensAntes = lerItens(antes?.itens);
     let infos: Map<string, EquipamentoInfo> | null = null;
     if (dto.itens !== undefined) {
       const itens = lerItens(dto.itens);
@@ -214,6 +215,7 @@ export class RegrasNotificacaoService {
       if (new Set(ids).size !== ids.length) throw new BadRequestException('Equipamento repetido na notificação');
       infos = await this.exigirAcesso(ids, user);
       const catalogo = await this.pontos.porEquipamento(ids, itensAntes);
+      itensAntes = atualizarCodigos(itensAntes, catalogo);
       const eventos = new Set<string>();
       for (const i of itens) {
         const doEquip = new Map((catalogo.get(i.equipamento_id) ?? []).map((p) => [p.codigo, p]));
@@ -263,7 +265,7 @@ export class RegrasNotificacaoService {
     ]);
     const pessoa = new Map(usuarios.map((u) => [u.id.trim(), { id: u.id.trim(), nome: u.nome, rotulo_papel: ROTULO_PAPEL[papelCanonico(u.role)] }]));
     return regras.map((r) => {
-      const itens = lerItens(r.itens);
+      const itens = atualizarCodigos(lerItens(r.itens), catalogo);
       // O evento de cada ponto vem do cadastro de hoje (a Aupus pode reclassificar); sem ele, o gravado.
       const eventos = new Set(itens.flatMap((i) => (catalogo.get(i.equipamento_id) ?? []).filter((p) => i.pontos.includes(p.codigo)).map((p) => p.evento as string)));
       return {
@@ -271,6 +273,7 @@ export class RegrasNotificacaoService {
         nome: r.nome,
         ativo: r.ativo,
         canais: r.canais,
+        origens: r.origens,
         papeis: r.papeis,
         grupos: rotuloGrupos(r.papeis),
         usuario_ids: r.usuario_ids.map((u) => u.trim()),
@@ -297,7 +300,7 @@ export class RegrasNotificacaoService {
       const detalhe =
         operacao === 'editada'
           ? `${resumirAlteracoes(alteracoes)} · ${onde}`
-          : `${n.eventos.map(rotuloEvento).join(', ')} · ${onde} · ${rotuloCanais(regra.canais)} · recebe: ${quem.join(', ')}`;
+          : `${n.eventos.map(rotuloEvento).join(', ')} · ${onde}${n.eventos.some((e) => e === 'comando' || e === 'estado') ? ` · origem: ${rotuloOrigens(regra.origens)}` : ''} · ${rotuloCanais(regra.canais)} · recebe: ${quem.join(', ')}`;
       await this.auditoria.registrar({
         autorId: user?.id ?? null,
         alvoUsuarioId: null,
@@ -320,6 +323,7 @@ export class RegrasNotificacaoService {
             nome: n.nome,
             eventos: n.eventos,
             canais: n.canais,
+            origens: n.origens,
             grupos: n.grupos,
             pessoas: n.usuarios,
             equipamentos: n.equipamentos.map((e) => ({ ...e, pontos: n.itens.find((i) => i.equipamento_id === e.id)?.pontos ?? [] })),
