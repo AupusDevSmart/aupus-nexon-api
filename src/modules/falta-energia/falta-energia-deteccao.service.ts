@@ -2,11 +2,18 @@ import { Injectable, Logger } from '@nestjs/common';
 import { Interval } from '@nestjs/schedule';
 import { PrismaService } from '@/core';
 import { novoId26 } from '@/core/common/cliente-info';
+import { MailService } from '@/core/mail/mail.service';
+import { NotificacoesPushService } from '@/core/modules/usuarios/notificacoes-push.service';
+import { WhatsappService } from '../monitoramento-fv/notificacao/whatsapp.service';
+import { RegrasNotificacaoService } from '../regras-notificacao/regras-notificacao.service';
+import { FaltaEnergiaService } from './falta-energia.service';
 import {
   avaliar,
   confirmar,
   horaBrasilia,
   lerInversor,
+  mensagemDeteccao,
+  EVENTO_DA_DETECCAO,
   type CfgDeteccao,
   type LeituraInversor,
   type TipoDeteccao,
@@ -23,6 +30,7 @@ interface Regra extends CfgDeteccao {
   bi: string;
   confirmar_s: number;
   modo: 'registrar' | 'ativo';
+  notificar: boolean;
 }
 
 /**
@@ -36,7 +44,14 @@ export class FaltaEnergiaDeteccaoService {
   private rodando = false;
   private pendentes = new Map<string, { tipo: TipoDeteccao; desde: number } | null>();
 
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly falta: FaltaEnergiaService,
+    private readonly regras: RegrasNotificacaoService,
+    private readonly whatsapp: WhatsappService,
+    private readonly mail: MailService,
+    private readonly push: NotificacoesPushService,
+  ) {}
 
   @Interval(15_000)
   async tick() {
@@ -59,6 +74,7 @@ export class FaltaEnergiaDeteccaoService {
             dia_fim_h: Number(r.dia_fim_h),
             confirmar_s: Number(r.confirmar_s),
             modo: r.modo,
+            notificar: !!r.notificar,
           });
         } catch (e) {
           this.logger.warn(`[deteccao] unidade ${r.unidade_id}: ${(e as Error).message}`);
@@ -110,12 +126,86 @@ export class FaltaEnergiaDeteccaoService {
                detalhes = COALESCE(detalhes, '{}'::jsonb) || jsonb_build_object('ao_fechar', ${JSON.stringify(res.detalhes)}::jsonb)
          WHERE TRIM(id) = ${a.id} AND fim_em IS NULL`;
       this.logger.log(`[deteccao] ${r.unidade_id}: ${a.tipo} encerrado`);
+      await this.aoEncerrar(r, a.id, a.tipo, agora);
     }
     if (c.confirmado && !abertas.some((a) => a.tipo === c.confirmado)) {
+      const id = novoId26();
+      const inicio = new Date(c.desde!);
       await this.prisma.$executeRaw`
         INSERT INTO falta_energia_deteccoes (id, unidade_id, tipo, modo, inicio_em, detalhes)
-        VALUES (${novoId26()}, ${r.unidade_id}, ${c.confirmado}, ${r.modo}, ${new Date(c.desde!)}, ${JSON.stringify(res.detalhes)}::jsonb)`;
-      this.logger.warn(`[deteccao] ${r.unidade_id}: ${c.confirmado} detectado (modo ${r.modo}; nada é enviado)`);
+        VALUES (${id}, ${r.unidade_id}, ${c.confirmado}, ${r.modo}, ${inicio}, ${JSON.stringify(res.detalhes)}::jsonb)`;
+      this.logger.warn(`[deteccao] ${r.unidade_id}: ${c.confirmado} detectado (modo ${r.modo}, notificar ${r.notificar})`);
+      await this.aoDetectar(r, id, c.confirmado, inicio);
     }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Ações: EQTL (só modo 'ativo') e aviso às pessoas escolhidas (só com notificar = true)
+  // ---------------------------------------------------------------------------
+
+  private async aoDetectar(r: Regra, id: string, tipo: TipoDeteccao, inicio: Date) {
+    // Reclamação na concessionária: o fluxo já existente (falta_energia_eventos → robô da Equatorial).
+    if (r.modo === 'ativo' && tipo !== 'DJ_CAIDO') {
+      await this.falta.receberDaTon(r.ton_id, { evento: 'falta', ts: Math.floor(inicio.getTime() / 1000), origem: `deteccao:${tipo}` });
+    }
+    if (!r.notificar) return;
+    const marcou = await this.prisma.$executeRaw`
+      UPDATE falta_energia_deteccoes SET notificado_em = now() WHERE TRIM(id) = ${id} AND notificado_em IS NULL`;
+    if (!marcou) return;
+    await this.avisar(r, tipo, mensagemDeteccao({ tipo, instalacao: await this.nomeUnidade(r.unidade_id), inicio, modo: r.modo }));
+  }
+
+  private async aoEncerrar(r: Regra, id: string, tipo: TipoDeteccao, fim: Date) {
+    if (r.modo === 'ativo' && tipo !== 'DJ_CAIDO') {
+      await this.falta.receberDaTon(r.ton_id, { evento: 'retorno', ts: Math.floor(fim.getTime() / 1000), origem: `deteccao:${tipo}` });
+    }
+    if (!r.notificar) return;
+    // Retorno só para quem foi avisado do começo.
+    const rows = await this.prisma.$queryRaw<Array<{ inicio_em: Date }>>`
+      UPDATE falta_energia_deteccoes SET retorno_notificado_em = now()
+       WHERE TRIM(id) = ${id} AND notificado_em IS NOT NULL AND retorno_notificado_em IS NULL
+       RETURNING inicio_em`;
+    if (!rows.length) return;
+    await this.avisar(r, tipo, mensagemDeteccao({ tipo, instalacao: await this.nomeUnidade(r.unidade_id), inicio: new Date(rows[0].inicio_em), fim, modo: r.modo }));
+  }
+
+  /** Regras ativas de Configurações › Notificações para o evento, na planta da unidade (vazia = todas). */
+  private async avisar(r: Regra, tipo: TipoDeteccao, texto: string) {
+    const evento = EVENTO_DA_DETECCAO[tipo];
+    const [u] = await this.prisma.$queryRaw<Array<{ planta_id: string | null }>>`
+      SELECT TRIM(planta_id) AS planta_id FROM unidades WHERE TRIM(id) = ${r.unidade_id}`;
+    const plantaId = u?.planta_id ?? '';
+    const regras = await this.prisma.regras_notificacao.findMany({ where: { evento, ativo: true, deleted_at: null } });
+    const doLugar = regras.filter((g) => !g.planta_ids.length || g.planta_ids.some((p) => p.trim() === plantaId));
+    if (!doLugar.length) {
+      this.logger.log(`[deteccao] ${evento}: nenhuma regra ativa para a planta, ninguém avisado`);
+      return;
+    }
+    const enviados = new Set<string>();
+    for (const g of doLugar) {
+      const usuarios = await this.regras.resolverDestinatarios(g);
+      const canais = new Set(g.canais);
+      for (const us of usuarios) {
+        for (const canal of canais) {
+          const chave = `${us.id}|${canal}`;
+          if (enviados.has(chave)) continue;
+          enviados.add(chave);
+          if (canal === 'whatsapp' && us.telefone) {
+            await this.whatsapp.enviarParaNumero(us.telefone, texto, us.nome).catch((e) => this.logger.warn(`[deteccao] WhatsApp ${us.id}: ${e.message}`));
+          } else if (canal === 'email' && us.email) {
+            const html = `<p>${texto.replace(/[&<>]/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' })[ch]!).replace(/\n/g, '<br>')}</p>`;
+            await this.mail.sendAviso(us.email, `NexON · ${texto.split('\n')[0].slice(0, 80)}`, html).catch(() => false);
+          } else if (canal === 'push') {
+            await this.push.enviar(us.id, 'alarmes_criticos', texto.split('\n')[0].slice(0, 80), texto).catch(() => undefined);
+          }
+        }
+      }
+    }
+    this.logger.log(`[deteccao] ${evento}: ${enviados.size} envio(s)`);
+  }
+
+  private async nomeUnidade(unidadeId: string): Promise<string> {
+    const [u] = await this.prisma.$queryRaw<Array<{ nome: string }>>`SELECT TRIM(nome) AS nome FROM unidades WHERE TRIM(id) = ${unidadeId}`;
+    return u?.nome ?? 'Instalação';
   }
 }

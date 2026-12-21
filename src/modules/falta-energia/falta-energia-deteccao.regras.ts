@@ -128,3 +128,31 @@ export function confirmar(
   const ok = agoraMs - p.desde >= confirmarS * 1000;
   return { pendente: p, confirmado: ok ? tipo : null, desde: p.desde };
 }
+
+/** Evento de Configurações › Notificações que cada detecção dispara. */
+export const EVENTO_DA_DETECCAO: Record<TipoDeteccao, 'falta_energia' | 'falta_fase' | 'dj_caido'> = {
+  FALTA_ENERGIA: 'falta_energia',
+  FALTA_FASE: 'falta_fase',
+  DJ_CAIDO: 'dj_caido',
+};
+
+const horaBR = (d: Date) => {
+  const h = (d.getUTCHours() + 21) % 24;
+  return `${String(h).padStart(2, '0')}h${String(d.getUTCMinutes()).padStart(2, '0')}`;
+};
+const duracaoTexto = (ms: number) => {
+  const min = Math.max(0, Math.round(ms / 60_000));
+  return min < 60 ? `${min} min` : `${Math.floor(min / 60)} h ${String(min % 60).padStart(2, '0')}`;
+};
+
+/** Texto do WhatsApp/e-mail/push. Com `fim` = aviso de normalização. */
+export function mensagemDeteccao(o: { tipo: TipoDeteccao; instalacao: string; inicio: Date; fim?: Date; modo: 'registrar' | 'ativo' }): string {
+  if (o.fim) {
+    const oque = o.tipo === 'DJ_CAIDO' ? 'Tensão da usina voltou' : 'Energia normalizada';
+    return `✅ ${o.instalacao} · ${oque}\n${horaBR(o.fim)}, depois de ${duracaoTexto(o.fim.getTime() - o.inicio.getTime())}.`;
+  }
+  const linhas = [`⚠️ ${o.instalacao} · ${ROTULO_DETECCAO[o.tipo]}`, `Desde ${horaBR(o.inicio)}.`];
+  if (o.tipo === 'DJ_CAIDO') linhas.push('A rede está normal, mas a usina está sem tensão: confira o disjuntor.');
+  else linhas.push(o.modo === 'ativo' ? 'A reclamação na concessionária está sendo aberta.' : 'Teste: a reclamação na concessionária NÃO foi aberta.');
+  return linhas.join('\n');
+}
