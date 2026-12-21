@@ -130,9 +130,9 @@ export function confirmar(
 }
 
 /** Evento de Configurações › Notificações que cada detecção dispara. */
-export const EVENTO_DA_DETECCAO: Record<TipoDeteccao, 'falta_energia' | 'falta_fase' | 'dj_caido'> = {
+export const EVENTO_DA_DETECCAO: Record<TipoDeteccao, 'falta_energia' | 'dj_caido'> = {
   FALTA_ENERGIA: 'falta_energia',
-  FALTA_FASE: 'falta_fase',
+  FALTA_FASE: 'falta_energia', // mesma notificação (pedido do usuário 21/12); o texto diz 'falta de fase'
   DJ_CAIDO: 'dj_caido',
 };
 

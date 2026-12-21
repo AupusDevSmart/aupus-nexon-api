@@ -1,4 +1,4 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { BadRequestException, Injectable, Logger } from '@nestjs/common';
 import { Interval } from '@nestjs/schedule';
 import { PrismaService } from '@/core';
 import { novoId26 } from '@/core/common/cliente-info';
@@ -31,6 +31,7 @@ interface Regra extends CfgDeteccao {
   confirmar_s: number;
   modo: 'registrar' | 'ativo';
   notificar: boolean;
+  inversor_ids: string[] | null;
 }
 
 /**
@@ -75,6 +76,7 @@ export class FaltaEnergiaDeteccaoService {
             confirmar_s: Number(r.confirmar_s),
             modo: r.modo,
             notificar: !!r.notificar,
+            inversor_ids: Array.isArray(r.inversor_ids) && r.inversor_ids.length ? r.inversor_ids.map((x: string) => x.trim()) : null,
           });
         } catch (e) {
           this.logger.warn(`[deteccao] unidade ${r.unidade_id}: ${(e as Error).message}`);
@@ -106,7 +108,8 @@ export class FaltaEnergiaDeteccaoService {
            WHERE x.equipamento_id = e.id AND x.fonte = 'MQTT' AND x.timestamp_dados >= ${limite}
            ORDER BY x.timestamp_dados DESC LIMIT 1
         ) d ON true
-       WHERE TRIM(e.unidade_id) = ${r.unidade_id} AND e.deleted_at IS NULL`;
+       WHERE TRIM(e.unidade_id) = ${r.unidade_id} AND e.deleted_at IS NULL
+         AND (${r.inversor_ids}::text[] IS NULL OR TRIM(e.id) = ANY(${r.inversor_ids}::text[]))`;
     const inversores: LeituraInversor[] = invs.map((i) => lerInversor(i.nome, i.dados));
 
     const res = avaliar({ bi, tonViva, inversores, horaBrasilia: horaBrasilia(agora) }, r);
@@ -202,6 +205,84 @@ export class FaltaEnergiaDeteccaoService {
       }
     }
     this.logger.log(`[deteccao] ${evento}: ${enviados.size} envio(s)`);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Configuração pela tela (pontos que disparam)
+  // ---------------------------------------------------------------------------
+
+  /** Unidades das plantas com TONs (entradas), inversores e a configuração atual. */
+  async opcoes(plantaIds: string[]) {
+    const unidades = await this.prisma.$queryRaw<Array<{ id: string; nome: string; planta: string }>>`
+      SELECT TRIM(u.id) AS id, TRIM(u.nome) AS nome, TRIM(p.nome) AS planta
+        FROM unidades u JOIN plantas p ON p.id = u.planta_id
+       WHERE TRIM(u.planta_id) = ANY(${plantaIds}::text[]) AND u.deleted_at IS NULL
+       ORDER BY p.nome, u.nome`;
+    if (!unidades.length) return [];
+    const ids = unidades.map((u) => u.id);
+    const [eqs, regras] = await Promise.all([
+      this.prisma.$queryRaw<Array<{ id: string; nome: string; unidade_id: string; codigo: string; entradas: string[] | null }>>`
+        SELECT TRIM(e.id) AS id, TRIM(e.nome) AS nome, TRIM(e.unidade_id) AS unidade_id, TRIM(t.codigo) AS codigo,
+               (SELECT array_agg(k ORDER BY k) FROM equipamento_io_estado s, jsonb_object_keys(COALESCE(s.inputs, '{}'::jsonb)) k
+                 WHERE TRIM(s.equipamento_id) = TRIM(e.id)) AS entradas
+          FROM equipamentos e JOIN tipos_equipamentos t ON t.id = e.tipo_equipamento_id
+         WHERE TRIM(e.unidade_id) = ANY(${ids}::text[]) AND e.deleted_at IS NULL
+           AND (t.codigo = 'INVERSOR' OR t.codigo LIKE 'TON%')
+         ORDER BY e.nome`,
+      this.prisma.$queryRaw<any[]>`SELECT * FROM falta_energia_regra_unidade WHERE unidade_id = ANY(${ids}::text[])`,
+    ]);
+    return unidades.map((u) => {
+      const g = regras.find((x) => String(x.unidade_id).trim() === u.id);
+      return {
+        unidade_id: u.id,
+        unidade: u.nome,
+        planta: u.planta,
+        tons: eqs.filter((e) => e.unidade_id === u.id && e.codigo.startsWith('TON')).map((e) => ({
+          id: e.id,
+          nome: e.nome,
+          entradas: e.entradas?.length ? e.entradas : ['d1', 'd2', 'd3', 'd4', 'd5', 'd6', 'd7', 'd8'],
+        })),
+        inversores: eqs.filter((e) => e.unidade_id === u.id && e.codigo === 'INVERSOR').map((e) => ({ id: e.id, nome: e.nome })),
+        config: g
+          ? {
+              ton_id: String(g.ton_id).trim(),
+              bi: g.bi,
+              bi_ok_valor: Number(g.bi_ok_valor),
+              inversor_ids: Array.isArray(g.inversor_ids) && g.inversor_ids.length ? g.inversor_ids.map((x: string) => x.trim()) : null,
+              reclamar_concessionaria: g.modo === 'ativo',
+            }
+          : null,
+      };
+    });
+  }
+
+  /** Salva (ou remove, com `d` nulo) os pontos da unidade. Configurada pela tela = avisa as pessoas. */
+  async salvar(
+    unidadeId: string,
+    d: { ton_id: string; bi: string; bi_ok_valor: number; inversor_ids: string[] | null; reclamar_concessionaria: boolean } | null,
+  ) {
+    if (!d) {
+      await this.prisma.$executeRaw`DELETE FROM falta_energia_regra_unidade WHERE unidade_id = ${unidadeId}`;
+      this.pendentes.delete(unidadeId);
+      return { ok: true, removido: true };
+    }
+    // TON e inversores têm que ser da própria unidade.
+    const daUnidade = await this.prisma.$queryRaw<Array<{ id: string }>>`
+      SELECT TRIM(id) AS id FROM equipamentos
+       WHERE TRIM(unidade_id) = ${unidadeId} AND deleted_at IS NULL
+         AND TRIM(id) = ANY(${[d.ton_id, ...(d.inversor_ids ?? [])]}::text[])`;
+    const ok = new Set(daUnidade.map((x) => x.id));
+    if (!ok.has(d.ton_id) || (d.inversor_ids ?? []).some((i) => !ok.has(i))) {
+      throw new BadRequestException('TON e inversores precisam ser desta unidade.');
+    }
+    const modo = d.reclamar_concessionaria ? 'ativo' : 'registrar';
+    const inv = d.inversor_ids?.length ? d.inversor_ids : null;
+    await this.prisma.$executeRaw`
+      INSERT INTO falta_energia_regra_unidade (unidade_id, ton_id, bi, bi_ok_valor, inversor_ids, modo, notificar)
+      VALUES (${unidadeId}, ${d.ton_id}, ${d.bi}, ${d.bi_ok_valor}, ${inv}::text[], ${modo}, true)
+      ON CONFLICT (unidade_id) DO UPDATE SET ton_id = EXCLUDED.ton_id, bi = EXCLUDED.bi, bi_ok_valor = EXCLUDED.bi_ok_valor,
+        inversor_ids = EXCLUDED.inversor_ids, modo = EXCLUDED.modo, notificar = true, updated_at = now()`;
+    return { ok: true };
   }
 
   private async nomeUnidade(unidadeId: string): Promise<string> {

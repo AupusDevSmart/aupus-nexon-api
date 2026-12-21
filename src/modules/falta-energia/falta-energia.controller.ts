@@ -1,8 +1,12 @@
-import { Body, Controller, Get, HttpCode, HttpStatus, Param, Post, Query } from '@nestjs/common';
+import { Body, Controller, ForbiddenException, Get, HttpCode, HttpStatus, Param, Post, Put, Query } from '@nestjs/common';
 import { ApiOperation, ApiTags } from '@nestjs/swagger';
 import { CurrentUser, Public } from '@/core';
 import { Cliente, type ClienteInfo } from '@/core/common/cliente-info';
 import { FaltaEnergiaService } from './falta-energia.service';
+import { FaltaEnergiaDeteccaoService } from './falta-energia-deteccao.service';
+import { PermissionScopeService } from '@/core/modules/auth/permission-scope.service';
+import { isGlobal, papelCanonico } from '@/core/modules/auth/papeis';
+import { PontosDeteccaoDto } from './dto/pontos-deteccao.dto';
 import { AvisarFaltaEnergiaDto, ListarFaltaEnergiaDto } from './dto/falta-energia.dto';
 
 /**
@@ -12,7 +16,43 @@ import { AvisarFaltaEnergiaDto, ListarFaltaEnergiaDto } from './dto/falta-energi
 @ApiTags('Falta de energia')
 @Controller('falta-energia')
 export class FaltaEnergiaController {
-  constructor(private readonly faltaEnergia: FaltaEnergiaService) {}
+  constructor(
+    private readonly faltaEnergia: FaltaEnergiaService,
+    private readonly deteccao: FaltaEnergiaDeteccaoService,
+    private readonly scope: PermissionScopeService,
+  ) {}
+
+  private assertConfig(user?: any) {
+    if (!isGlobal(papelCanonico(user?.role))) throw new ForbiddenException('Só admin e analistas configuram os pontos da falta de energia');
+  }
+
+  @Get('deteccao/opcoes')
+  @ApiOperation({ summary: 'Pontos que disparam a falta de energia / DJ caído, por unidade das plantas' })
+  async opcoesDeteccao(@Query('planta_ids') plantaIds: string, @CurrentUser() user?: any) {
+    this.assertConfig(user);
+    const ids = String(plantaIds ?? '').split(',').map((x) => x.trim()).filter(Boolean).slice(0, 200);
+    for (const id of ids) await this.scope.assertEntityInScope('planta', id, user);
+    return { unidades: await this.deteccao.opcoes(ids) };
+  }
+
+  @Put('deteccao/unidade/:unidadeId')
+  @ApiOperation({ summary: 'Salva (ou desliga) os pontos da detecção de uma unidade' })
+  async salvarDeteccao(@Param('unidadeId') unidadeId: string, @Body() dto: PontosDeteccaoDto, @CurrentUser() user?: any) {
+    this.assertConfig(user);
+    await this.scope.assertEntityInScope('unidade', unidadeId.trim(), user);
+    return this.deteccao.salvar(
+      unidadeId.trim(),
+      dto.ativo === false || !dto.ton_id
+        ? null
+        : {
+            ton_id: dto.ton_id.trim(),
+            bi: dto.bi ?? 'd1',
+            bi_ok_valor: dto.bi_ok_valor ?? 1,
+            inversor_ids: dto.inversor_ids?.map((x) => x.trim()) ?? null,
+            reclamar_concessionaria: !!dto.reclamar_concessionaria,
+          },
+    );
+  }
 
   @Get()
   @ApiOperation({ summary: 'Avisos de falta de energia (por chamado ou planta), no escopo do usuário' })
