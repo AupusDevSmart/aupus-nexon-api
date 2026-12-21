@@ -20,6 +20,14 @@ import {
 import { ProximoSequencialDto } from './dto/proximo-sequencial.dto';
 import { EQUIPAMENTO_MQTT_CHANGED, EquipamentoMqttChangedPayload } from './events/equipamento-mqtt.events';
 import { PermissionScopeService, ScopedUser } from '../auth/permission-scope.service';
+import {
+  alarmesDoTipo, catalogoDoTipo, ehTransformador, isolamentoValido, resolverAlarmes, temOrigem,
+  type AlarmeEscolhido, type EventoCadastravel, type Isolamento,
+} from '../../../modules/equipamento-pontos/catalogo-pontos';
+import { lerFatos, lerPontosMarcados } from '../../../modules/equipamento-pontos/pontos-alarme.repo';
+
+/** Campo de equipamentos_dados_tecnicos com o isolamento do trafo: 'seco' | 'oleo'. */
+const CAMPO_ISOLAMENTO = 'isolamento';
 
 @Injectable()
 export class EquipamentosService {
@@ -211,10 +219,11 @@ export class EquipamentosService {
   private async persistScs(
     equipId: string,
     s: { scs: boolean; scs_comando: boolean; scs_status: boolean; scs_medicao: string },
+    temAlarmes = false,
   ): Promise<void> {
     // `automacao` é o flag LEGADO equivalente a "possui SCS" — mantido em sincronia
     // porque ainda governa o CRUD de equipamento_pontos e o modal de acionamento.
-    const automacao = s.scs_comando || s.scs_status;
+    const automacao = s.scs_comando || s.scs_status || temAlarmes;
     await this.prisma.$executeRaw`
       UPDATE equipamentos
       SET scs = ${s.scs}, scs_comando = ${s.scs_comando}, scs_status = ${s.scs_status},
@@ -231,8 +240,10 @@ export class EquipamentosService {
    */
   private async sincronizarPontos(
     equipamentoId: string,
-    tipo: 'comando' | 'status',
+    tipo: 'comando' | 'status' | 'alarme',
     nomes: string[],
+    /** Só para tipo 'alarme': código e evento de cada nome. */
+    alarmes: Map<string, AlarmeEscolhido> = new Map(),
   ): Promise<void> {
     const eqId = equipamentoId.trim();
     const desejados = [...new Set((nomes ?? []).map((n) => String(n ?? '').trim()).filter(Boolean))];
@@ -254,7 +265,17 @@ export class EquipamentosService {
     let ordem = 0;
     for (const nome of desejados) {
       const pos = ordem++;
-      if (jaAtivos.has(nome)) continue;
+      const al = alarmes.get(nome);
+      const doAlarme = { codigo: al?.codigo ?? null, evento: al?.evento ?? null };
+      if (jaAtivos.has(nome)) {
+        if (al) await this.prisma.equipamento_pontos.updateMany({ where: { equipamento_id: eqId, nome, tipo, deleted_at: null }, data: doAlarme });
+        continue;
+      }
+      // O nome é único no equipamento, somando comando, status e alarme.
+      const outro = await this.prisma.equipamento_pontos.findFirst({
+        where: { equipamento_id: eqId, nome, deleted_at: null }, select: { tipo: true },
+      });
+      if (outro) throw new BadRequestException(`Já existe um ponto de ${outro.tipo} chamado "${nome}" neste equipamento. Use outro nome.`);
       // Reaproveita soft-deletado de mesmo nome (UNIQUE equipamento_id+nome).
       const soft = await this.prisma.equipamento_pontos.findFirst({
         where: { equipamento_id: eqId, nome, deleted_at: { not: null } },
@@ -263,14 +284,36 @@ export class EquipamentosService {
       if (soft) {
         await this.prisma.equipamento_pontos.update({
           where: { id: soft.id },
-          data: { tipo, deleted_at: null, ativo: true, ordem: pos },
+          data: { tipo, deleted_at: null, ativo: true, ordem: pos, ...doAlarme },
         });
       } else {
         await this.prisma.equipamento_pontos.create({
-          data: { equipamento_id: eqId, tipo, nome, ordem: pos, ativo: true },
+          data: { equipamento_id: eqId, tipo, nome, ordem: pos, ativo: true, ...doAlarme },
         });
       }
     }
+  }
+
+  /** Confere os alarmes do cadastro; erro vira mensagem de tela (400). */
+  private alarmesDoCadastro(itens: unknown, codigoTipo: string | null, isolamento: Isolamento | null): Map<string, AlarmeEscolhido> {
+    if (!Array.isArray(itens) || itens.length > 60) throw new BadRequestException('Lista de alarmes inválida');
+    try {
+      return new Map(resolverAlarmes(itens, codigoTipo, isolamento).map((x) => [x.nome, x]));
+    } catch (e) {
+      throw new BadRequestException((e as Error).message);
+    }
+  }
+
+  private async lerIsolamento(equipamentoId: string): Promise<Isolamento | null> {
+    const t = await this.prisma.equipamentos_dados_tecnicos.findFirst({ where: { equipamento_id: equipamentoId, campo: CAMPO_ISOLAMENTO }, select: { valor: true } });
+    return isolamentoValido(t?.valor);
+  }
+
+  private async gravarIsolamento(equipamentoId: string, valor: Isolamento | null): Promise<void> {
+    await this.prisma.$transaction([
+      this.prisma.equipamentos_dados_tecnicos.deleteMany({ where: { equipamento_id: equipamentoId, campo: CAMPO_ISOLAMENTO } }),
+      ...(valor ? [this.prisma.equipamentos_dados_tecnicos.create({ data: { equipamento_id: equipamentoId, campo: CAMPO_ISOLAMENTO, valor, tipo: 'select' } })] : []),
+    ]);
   }
 
   /**
@@ -279,7 +322,7 @@ export class EquipamentosService {
    */
   async tiposUnifilar(): Promise<Array<{
     id: string; codigo: string; nome: string; sigla: string | null;
-    pontos_nativos: { comando: string[]; status: string[]; opcionais: string[] };
+    pontos_nativos: PontosNativosDoTipo;
     somente_visual: boolean;
   }>> {
     const rows = await this.prisma.$queryRaw<Array<{
@@ -293,7 +336,7 @@ export class EquipamentosService {
       const n = (r.propriedades_schema as any)?.pontos_nativos ?? {};
       return {
         id: r.id, codigo: r.codigo, nome: r.nome, sigla: r.sigla,
-        pontos_nativos: pontosNativos(n),
+        pontos_nativos: pontosNativos(n, r.codigo),
         // tipo só de desenho (ex.: Carga): sem SCS/medição/comando no cadastro
         somente_visual: (r.propriedades_schema as any)?.somente_visual === true,
       };
@@ -313,10 +356,10 @@ export class EquipamentosService {
     const rows = await this.prisma.$queryRaw<Array<{
       tag: string | null; localizacao_especifica: string | null;
       scs: boolean | null; scs_comando: boolean | null; scs_status: boolean | null; scs_medicao: string | null;
-      tipo_id: string | null; tipo_nome: string | null; sigla: string | null; propriedades_schema: any;
+      tipo_id: string | null; tipo_codigo: string | null; tipo_nome: string | null; sigla: string | null; propriedades_schema: any;
     }>>`
       SELECT e.tag, e.localizacao_especifica, e.scs, e.scs_comando, e.scs_status, e.scs_medicao,
-             TRIM(t.id) AS tipo_id, t.nome AS tipo_nome, t.sigla, t.propriedades_schema
+             TRIM(t.id) AS tipo_id, t.codigo AS tipo_codigo, t.nome AS tipo_nome, t.sigla, t.propriedades_schema
       FROM equipamentos e
       LEFT JOIN tipos_equipamentos t ON TRIM(t.id) = TRIM(e.tipo_equipamento_id)
       WHERE TRIM(e.id) = ${eid} AND e.deleted_at IS NULL LIMIT 1`;
@@ -332,12 +375,19 @@ export class EquipamentosService {
       select: { id: true, tipo: true, nome: true, ativo: true },
       orderBy: [{ ordem: 'asc' }, { nome: 'asc' }],
     });
+    const [marcados, fatos, isolamento] = await Promise.all([
+      lerPontosMarcados(this.prisma, [eid]), lerFatos(this.prisma, [eid]), this.lerIsolamento(eid),
+    ]);
+    const x = fatos.get(eid);
+    const semOrigem = (codigo: string, evento: EventoCadastravel) =>
+      !x || !temOrigem(codigo, marcados.some((p) => p.codigo === codigo && p.ligado), x, evento);
+    const padrao = pontosNativos(nativos, r.tipo_codigo);
 
     return {
       tag: r.tag?.trim() ?? '',
       localizacao_especifica: r.localizacao_especifica ?? '',
       possui_medicao: !!r.scs_medicao && r.scs_medicao !== 'nenhuma',
-      possui_scs: !!r.scs_comando || !!r.scs_status,
+      possui_scs: !!r.scs_comando || !!r.scs_status || marcados.length > 0,
       scs_comando: !!r.scs_comando,
       scs_status: !!r.scs_status,
       scs_medicao: r.scs_medicao ?? 'nenhuma',
@@ -345,9 +395,11 @@ export class EquipamentosService {
       tipo_nome: r.tipo_nome ?? null,
       sigla: r.sigla ?? null,
       somente_visual: (r.propriedades_schema as any)?.somente_visual === true,
-      pontos_nativos: pontosNativos(nativos),
+      pontos_nativos: { ...padrao, alarme: padrao.alarme.map((p) => ({ ...p, sem_origem: semOrigem(p.codigo, p.evento) })) },
+      isolamento,
       pontos_comando: pontos.filter((p) => p.tipo === 'comando').map((p) => p.nome.trim()),
       pontos_status: pontos.filter((p) => p.tipo === 'status').map((p) => p.nome.trim()),
+      pontos_alarme: marcados.map((p) => ({ nome: p.rotulo, codigo: p.codigo, evento: p.evento, sem_origem: semOrigem(p.codigo, p.evento) })),
     };
   }
 
@@ -362,12 +414,18 @@ export class EquipamentosService {
       tag?: string; localizacao_especifica?: string; tipo_equipamento_id?: string;
       possui_medicao?: boolean; possui_scs?: boolean; scs_comando?: boolean; scs_status?: boolean;
       pontos_comando?: string[]; pontos_status?: string[];
+      /** Ausente (cliente antigo) = não mexe nos alarmes. */
+      pontos_alarme?: Array<{ nome: string; evento?: string }>;
+      isolamento?: string | null;
     },
   ) {
     const eid = id?.trim();
-    const rows = await this.prisma.$queryRaw<Array<{ scs_medicao: string | null }>>`
-      SELECT scs_medicao FROM equipamentos WHERE TRIM(id) = ${eid} AND deleted_at IS NULL LIMIT 1`;
+    const rows = await this.prisma.$queryRaw<Array<{ scs_medicao: string | null; tipo_codigo: string | null }>>`
+      SELECT e.scs_medicao, t.codigo AS tipo_codigo
+        FROM equipamentos e LEFT JOIN tipos_equipamentos t ON t.id = e.tipo_equipamento_id
+       WHERE TRIM(e.id) = ${eid} AND e.deleted_at IS NULL LIMIT 1`;
     if (!rows[0]) throw new NotFoundException('Equipamento não encontrado');
+    let codigoTipo = rows[0].tipo_codigo;
     const data: Record<string, unknown> = {};
     if (dto.tag !== undefined) {
       const t = dto.tag?.trim() || null;
@@ -382,12 +440,22 @@ export class EquipamentosService {
       if (!tipo) throw new BadRequestException('Tipo inválido para o unifilar');
       data.tipo_equipamento_id = tipo.id;
       data.tipo_equipamento = tipo.codigo;
+      codigoTipo = tipo.codigo;
     }
+    // Tudo conferido antes da primeira gravação: alarme inválido não deixa o cadastro pela metade.
+    const trafo = ehTransformador(codigoTipo);
+    const isolamento = !trafo ? null : dto.isolamento !== undefined ? isolamentoValido(dto.isolamento) : await this.lerIsolamento(eid);
+    const alarmes = !dto.possui_scs
+      ? new Map<string, AlarmeEscolhido>()
+      : dto.pontos_alarme === undefined ? null : this.alarmesDoCadastro(dto.pontos_alarme, codigoTipo, isolamento);
     if (Object.keys(data).length) {
       await this.prisma.equipamentos.update({ where: { id: eid }, data: data as any });
     }
     const s = this.computeScs({ ...dto, scs_medicao_atual: rows[0].scs_medicao });
-    await this.persistScs(eid, s);
+    const temAlarmes = alarmes ? alarmes.size > 0
+      : (await this.prisma.equipamento_pontos.count({ where: { equipamento_id: eid, tipo: 'alarme', deleted_at: null } })) > 0;
+    await this.persistScs(eid, s, temAlarmes);
+    if (trafo && dto.isolamento !== undefined) await this.gravarIsolamento(eid, isolamento);
 
     // Pontos: só mexe no que veio no payload. Sem comando/status, zera o respectivo.
     if (dto.pontos_comando !== undefined || !s.scs_comando) {
@@ -396,6 +464,7 @@ export class EquipamentosService {
     if (dto.pontos_status !== undefined || !s.scs_status) {
       await this.sincronizarPontos(eid, 'status', s.scs_status ? (dto.pontos_status ?? []) : []);
     }
+    if (alarmes) await this.sincronizarPontos(eid, 'alarme', [...alarmes.keys()], alarmes);
     return { ok: true, ...s };
   }
 
@@ -504,7 +573,8 @@ export class EquipamentosService {
       // No update, syncPontos faz upsert seletivo preservando IDs (ver update()).
       if (pontos && pontos.length > 0) {
         await prisma.equipamento_pontos.createMany({
-          data: pontos.map((p, idx) => ({
+          // Alarme só nasce no cadastro do unifilar, que grava código e evento.
+          data: pontos.filter((p) => p.tipo !== 'alarme').map((p, idx) => ({
             equipamento_id: equipamento.id,
             tipo: p.tipo,
             nome: p.nome.trim(),
@@ -722,7 +792,7 @@ export class EquipamentosService {
 
           if (pontos && pontos.length > 0) {
             await tx.equipamento_pontos.createMany({
-              data: pontos.map((p, idx) => ({
+              data: pontos.filter((p) => p.tipo !== 'alarme').map((p, idx) => ({
                 equipamento_id: equipamento.id,
                 tipo: p.tipo,
                 nome: p.nome.trim(),
@@ -874,6 +944,10 @@ export class EquipamentosService {
     if (!tipoEquipamento) {
       throw new NotFoundException('Tipo de equipamento não encontrado');
     }
+    const isolamento = ehTransformador(tipoEquipamento.codigo) ? isolamentoValido(dto.isolamento) : null;
+    const alarmes = dto.possui_scs
+      ? this.alarmesDoCadastro(dto.pontos_alarme ?? [], tipoEquipamento.codigo, isolamento)
+      : new Map<string, AlarmeEscolhido>();
 
     // Nome unificado com a TAG (Fase 7): a TAG (sigla do tipo + sequencial por
     // unidade) é a identidade do equipamento. Nome explícito só se vier no dto.
@@ -938,14 +1012,16 @@ export class EquipamentosService {
         scs_comando: dto.scs_comando,
         scs_status: dto.scs_status,
       });
-      await this.persistScs(equipamento.id, s);
+      await this.persistScs(equipamento.id, s, alarmes.size > 0);
       if (s.scs_comando && dto.pontos_comando?.length) {
         await this.sincronizarPontos(equipamento.id, 'comando', dto.pontos_comando);
       }
       if (s.scs_status && dto.pontos_status?.length) {
         await this.sincronizarPontos(equipamento.id, 'status', dto.pontos_status);
       }
+      if (alarmes.size) await this.sincronizarPontos(equipamento.id, 'alarme', [...alarmes.keys()], alarmes);
     }
+    if (isolamento) await this.gravarIsolamento(equipamento.id, isolamento);
 
     return {
       success: true,
@@ -1286,10 +1362,18 @@ export class EquipamentosService {
       include: {
         dados_tecnicos: { select: { campo: true, valor: true } },
         unidade: { select: { id: true, planta_id: true } },
+        equipamento_pontos: { where: { deleted_at: null }, select: { tipo: true, nome: true, evento: true }, orderBy: { nome: 'asc' } },
       },
     });
     if (!eq) return null;
-    const { dados_tecnicos, unidade, ...linha } = eq as any;
+    const { dados_tecnicos, unidade, equipamento_pontos, ...linha } = eq as any;
+    // Pontos por grupo, para a trilha dizer o que entrou e saiu ("Trip (falha), Mola descarregada (alerta)").
+    for (const tipo of ['comando', 'status', 'alarme']) {
+      linha[`pontos_${tipo}`] = (equipamento_pontos ?? [])
+        .filter((p: any) => p.tipo === tipo)
+        .map((p: any) => `${p.nome.trim()}${p.evento ? ` (${p.evento})` : ''}`)
+        .join(', ');
+    }
     const dadosTecnicos: Record<string, string> = {};
     for (const d of dados_tecnicos ?? []) dadosTecnicos[String(d.campo).trim()] = String(d.valor ?? '');
     return {
@@ -1464,6 +1548,8 @@ export class EquipamentosService {
               where: { id: trimmedId },
               data,
             });
+          } else if (p.tipo === 'alarme') {
+            continue; // alarme só nasce no cadastro do unifilar, que grava código e evento
           } else if (softByNome.has(nome)) {
             // Reativa soft-deletado com mesmo nome
             await prisma.equipamento_pontos.update({
@@ -2289,14 +2375,32 @@ export class EquipamentosService {
   }
 }
 
+export interface PontosNativosDoTipo {
+  comando: string[];
+  status: string[];
+  opcionais: string[];
+  /** Calculados pelo NexON, sem ponto próprio: a tela só mostra. */
+  automaticos: string[];
+  alarme: Array<{ codigo: string; nome: string; evento: EventoCadastravel; oleo: boolean }>;
+  premarcar: boolean;
+}
+
 /**
- * Rótulos dos pontos nativos do tipo. `opcionais` = os marcados com "padrao": false
- * (ex.: Pivô → Ligar_bomba, Canhao): aparecem no cadastro, mas vêm desmarcados.
+ * Pontos padrão do tipo: os do schema (tipos_equipamentos) somados aos do catálogo (NEXON-248).
+ * `opcionais` = aparecem no cadastro, mas vêm desmarcados ("padrao": false no schema, ex.: Fluxometro).
  */
-function pontosNativos(n: any): { comando: string[]; status: string[]; opcionais: string[] } {
+function pontosNativos(n: any, codigoTipo: string | null): PontosNativosDoTipo {
   const lista = (arr: any): any[] => (Array.isArray(arr) ? arr : []);
   const rotulo = (p: any) => String(p?.label ?? p?.id ?? '').trim();
   const rotulos = (arr: any): string[] => lista(arr).map(rotulo).filter(Boolean);
+  const cat = catalogoDoTipo(codigoTipo);
   const opcionais = [...lista(n?.comando), ...lista(n?.status)].filter((p) => p?.padrao === false).map(rotulo).filter(Boolean);
-  return { comando: rotulos(n?.comando), status: rotulos(n?.status), opcionais };
+  return {
+    comando: [...new Set([...rotulos(n?.comando), ...cat.comando])],
+    status: [...new Set([...rotulos(n?.status), ...cat.status])],
+    opcionais: [...opcionais, ...cat.opcionais],
+    automaticos: cat.automaticos,
+    alarme: alarmesDoTipo(codigoTipo).map((p) => ({ codigo: p.codigo, nome: p.rotulo, evento: p.evento, oleo: !!p.oleo })),
+    premarcar: cat.premarcar,
+  };
 }

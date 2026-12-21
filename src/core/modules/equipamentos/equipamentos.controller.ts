@@ -133,8 +133,15 @@ export class EquipamentosController {
   })
   @ApiResponse({ status: 400, description: 'Dados inválidos' })
   @ApiResponse({ status: 404, description: 'Unidade ou tipo de equipamento não encontrado' })
-  criarEquipamentoRapido(@Body() createDto: CreateEquipamentoRapidoDto) {
-    return this.equipamentosService.criarEquipamentoRapido(createDto);
+  async criarEquipamentoRapido(
+    @Body() createDto: CreateEquipamentoRapidoDto,
+    @CurrentUser() user?: any,
+    @Cliente() cliente?: ClienteInfo,
+  ) {
+    const resultado = await this.equipamentosService.criarEquipamentoRapido(createDto);
+    const id = String(resultado?.data?.id ?? '').trim();
+    if (id) await this.auditarEdicao(id, { linha: {}, dadosTecnicos: {}, plantaId: null, unidadeId: null }, user, cliente, 'criacao');
+    return resultado;
   }
 
   @Get()
@@ -324,15 +331,21 @@ export class EquipamentosController {
   @UsePlantaScope({ entity: 'equipamento' })
   @Permissions('equipamentos.manage')
   @ApiOperation({ summary: 'Editar cadastro simplificado do unifilar (tag, localização, tipo, checks SCS)' })
-  editarCadastroUnifilar(
+  async editarCadastroUnifilar(
     @Param('id') id: string,
     @Body() dto: {
       tag?: string; localizacao_especifica?: string; tipo_equipamento_id?: string;
       possui_medicao?: boolean; possui_scs?: boolean; scs_comando?: boolean; scs_status?: boolean;
       pontos_comando?: string[]; pontos_status?: string[];
+      pontos_alarme?: Array<{ nome: string; evento?: string }>; isolamento?: string | null;
     },
+    @CurrentUser() user?: any,
+    @Cliente() cliente?: ClienteInfo,
   ) {
-    return this.equipamentosService.editarCadastroUnifilar(id, dto ?? {});
+    const antes = await this.equipamentosService.retratoParaAuditoria(id).catch(() => null);
+    const resultado = await this.equipamentosService.editarCadastroUnifilar(id, dto ?? {});
+    await this.auditarEdicao(id, antes, user, cliente, 'cadastro-unifilar');
+    return resultado;
   }
 
   @Patch(':id')
@@ -363,7 +376,7 @@ export class EquipamentosController {
    * Grava só o que mudou (campos da linha e dados técnicos, ex.: "alimenta" do disjuntor), com
    * nome/tag, planta e unidade para a busca. Falha na trilha só loga: a edição já foi feita.
    */
-  private async auditarEdicao(id: string, antes: Awaited<ReturnType<EquipamentosService['retratoParaAuditoria']>>, user: any, cliente?: ClienteInfo) {
+  private async auditarEdicao(id: string, antes: Awaited<ReturnType<EquipamentosService['retratoParaAuditoria']>>, user: any, cliente?: ClienteInfo, sub: '' | 'cadastro-unifilar' | 'criacao' = '') {
     if (!this.auditoria || !antes) return;
     try {
       const depois = await this.equipamentosService.retratoParaAuditoria(id);
@@ -394,13 +407,13 @@ export class EquipamentosController {
         alvoUsuarioId: null,
         autorNome: user?.nome ?? null,
         acao: 'equipamento_cadastro',
-        mensagem: `Cadastro do equipamento ${tag ?? nome} alterado: ${alteracoes.map((x) => x.campo.replace('dados_tecnicos.', '')).join(', ')}`,
+        mensagem: sub === 'criacao' ? `Equipamento ${tag ?? nome} criado no unifilar` : `Cadastro do equipamento ${tag ?? nome} alterado: ${alteracoes.map((x) => x.campo.replace('dados_tecnicos.', '')).join(', ')}`,
         plantaIds,
         unidadeIds,
         objetoTipo: 'equipamento',
         objetoId: eqId,
         dispositivo: cliente?.dispositivo ?? null,
-        rota: `PATCH /equipamentos/${eqId}`,
+        rota: sub === 'criacao' ? 'POST /equipamentos/rapido' : `PATCH /equipamentos/${eqId}${sub ? `/${sub}` : ''}`,
         resultado: 'ok',
         detalhes: {
           usuario: user

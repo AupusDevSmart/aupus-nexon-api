@@ -1,9 +1,22 @@
-import { IsString, IsOptional, IsNotEmpty, IsEnum, IsBoolean, IsArray } from 'class-validator';
+import { Type } from 'class-transformer';
+import { ArrayMaxSize, IsString, IsOptional, IsNotEmpty, IsEnum, IsBoolean, IsArray, IsIn, MaxLength, ValidateNested } from 'class-validator';
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 
 export enum ClassificacaoEquipamento {
   UC = 'UC',
   UAR = 'UAR'
+}
+
+/** Ponto do grupo Alarmes (NEXON-248). */
+export class PontoAlarmeDto {
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(100)
+  nome: string;
+
+  @IsOptional()
+  @IsIn(['falha', 'alerta', 'falta_energia'])
+  evento?: string;
 }
 
 /**
@@ -90,4 +103,17 @@ export class CreateEquipamentoRapidoDto {
   @IsArray()
   @IsString({ each: true })
   pontos_status?: string[];
+
+  @ApiPropertyOptional({ description: 'Pontos de alarme: nome e evento (falha | alerta | falta_energia)' })
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(60)
+  @ValidateNested({ each: true })
+  @Type(() => PontoAlarmeDto)
+  pontos_alarme?: PontoAlarmeDto[];
+
+  @ApiPropertyOptional({ description: 'Transformador: seco ou oleo' })
+  @IsOptional()
+  @IsIn(['seco', 'oleo'])
+  isolamento?: 'seco' | 'oleo';
 }

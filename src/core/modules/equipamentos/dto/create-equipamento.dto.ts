@@ -50,10 +50,10 @@ export class EquipamentoPontoDto {
   @IsString()
   id?: string;
 
-  @ApiProperty({ enum: ['comando', 'status', 'medicao'], example: 'comando' })
+  @ApiProperty({ enum: ['comando', 'status', 'medicao', 'alarme'], example: 'comando' })
   @IsString()
-  @IsEnum(['comando', 'status', 'medicao'])
-  tipo: 'comando' | 'status' | 'medicao';
+  @IsEnum(['comando', 'status', 'medicao', 'alarme'])
+  tipo: 'comando' | 'status' | 'medicao' | 'alarme';
 
   @ApiProperty({ example: 'abrir' })
   @IsString()
