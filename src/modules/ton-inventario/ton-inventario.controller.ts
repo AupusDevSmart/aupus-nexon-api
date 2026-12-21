@@ -1,9 +1,9 @@
-import { Body, Controller, Delete, Get, Param, ParseIntPipe, Post, Res, UseGuards } from '@nestjs/common';
+import { Body, Controller, Delete, Get, Param, ParseIntPipe, Patch, Post, Res, UseGuards } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import type { Response } from 'express';
 import { JwtAuthGuard, CurrentUser, ScopedUser } from '@/core';
 import { MANUAL_SMART_TON_URL, TonInventarioService } from './ton-inventario.service';
-import { CriarTonDto, EtiquetasDto, ImportarTonsDto } from './ton-inventario.dto';
+import { CriarTonDto, DefeitoTonDto, EtiquetasDto, ImportarTonsDto } from './ton-inventario.dto';
 
 /**
  * Inventário das placas TON (SN físico da etiqueta A) + geração das etiquetas para a Elgin i8.
@@ -35,6 +35,13 @@ export class TonInventarioController {
   async importar(@Body() body: ImportarTonsDto, @CurrentUser() user?: ScopedUser) {
     this.service.assertPode(user);
     return { data: await this.service.importar(body.texto, user) };
+  }
+
+  @Patch(':seq/defeito')
+  @ApiOperation({ summary: 'Marca ou desmarca a placa como com defeito' })
+  async defeito(@Param('seq', ParseIntPipe) seq: number, @Body() body: DefeitoTonDto, @CurrentUser() user?: ScopedUser) {
+    this.service.assertPode(user);
+    return { data: await this.service.marcarDefeito(seq, body.defeito, body.defeito_obs) };
   }
 
   @Delete(':seq')

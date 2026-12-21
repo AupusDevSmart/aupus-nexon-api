@@ -1,5 +1,5 @@
 import { Type } from 'class-transformer';
-import { ArrayMaxSize, ArrayMinSize, IsArray, IsIn, IsInt, IsOptional, IsString, Matches, Max, MaxLength, Min } from 'class-validator';
+import { ArrayMaxSize, ArrayMinSize, IsArray, IsBoolean, IsIn, IsInt, IsOptional, IsString, Matches, Max, MaxLength, Min } from 'class-validator';
 
 const MAC = /^([0-9A-Fa-f]{2}[:-]?){5}[0-9A-Fa-f]{2}$/;
 
@@ -19,6 +19,20 @@ export class CriarTonDto {
 
   @IsOptional() @IsString() @MaxLength(200)
   observacao?: string;
+
+  @IsOptional() @IsBoolean()
+  defeito?: boolean;
+
+  @IsOptional() @IsString() @MaxLength(300)
+  defeito_obs?: string;
+}
+
+export class DefeitoTonDto {
+  @IsBoolean()
+  defeito!: boolean;
+
+  @IsOptional() @IsString() @MaxLength(300)
+  defeito_obs?: string;
 }
 
 export class ImportarTonsDto {

@@ -17,6 +17,10 @@ export interface TonInventario {
   observacao: string | null;
   criado_em: Date;
   impresso_em: Date | null;
+  /** Placa com defeito (marcada no cadastro ou depois). */
+  defeito: boolean;
+  defeito_obs: string | null;
+  defeito_em: Date | null;
   /** SN do cadastro: "3 - V1 - 00015 - 28:37:2F:9D:8E:08". */
   sn_completo: string;
   /** SN da etiqueta: "TS 3-000015" (V2: "TS 300-000015"). */
@@ -51,6 +55,7 @@ export class TonInventarioService {
   async listar(): Promise<TonInventario[]> {
     const rows = await this.prisma.$queryRaw<any[]>`
       SELECT t.seq, t.tipo, t.versao, t.mac, t.observacao, t.criado_em, t.impresso_em,
+             t.defeito, t.defeito_obs, t.defeito_em,
              e.id AS eq_id, e.nome AS eq_nome, u.nome AS unidade, p.nome AS planta
       FROM ton_inventario t
       LEFT JOIN LATERAL (
@@ -64,6 +69,7 @@ export class TonInventarioService {
     return rows.map((r) => ({
       seq: r.seq, tipo: r.tipo, versao: r.versao, mac: r.mac, observacao: r.observacao,
       criado_em: r.criado_em, impresso_em: r.impresso_em,
+      defeito: !!r.defeito, defeito_obs: r.defeito_obs ?? null, defeito_em: r.defeito_em ?? null,
       sn_completo: `${r.tipo} - ${r.versao} - ${seq6(r.seq)} - ${r.mac}`,
       sn_etiqueta: snEtiqueta(r.tipo, r.versao, r.seq),
       equipamento: r.eq_id ? { id: r.eq_id, nome: r.eq_nome, unidade: r.unidade?.trim() ?? null, planta: r.planta?.trim() ?? null } : null,
@@ -75,7 +81,7 @@ export class TonInventarioService {
     return r.n;
   }
 
-  async criar(d: { tipo: number; versao: string; mac: string; seq?: number; observacao?: string }, user?: ScopedUser) {
+  async criar(d: { tipo: number; versao: string; mac: string; seq?: number; observacao?: string; defeito?: boolean; defeito_obs?: string }, user?: ScopedUser) {
     const mac = normMac(d.mac);
     const [jaMac] = await this.prisma.$queryRaw<any[]>`SELECT seq FROM ton_inventario WHERE mac = ${mac}`;
     if (jaMac) throw new ConflictException(`Este MAC já está cadastrado (SN ${seq6(jaMac.seq)}).`);
@@ -88,8 +94,9 @@ export class TonInventarioService {
       const seq = d.seq ?? (await this.proximoSeq());
       try {
         await this.prisma.$executeRaw`
-          INSERT INTO ton_inventario (seq, tipo, versao, mac, observacao, criado_por)
-          VALUES (${seq}, ${d.tipo}, ${d.versao}, ${mac}, ${d.observacao?.trim() || null}, ${user?.id ?? null})`;
+          INSERT INTO ton_inventario (seq, tipo, versao, mac, observacao, criado_por, defeito, defeito_obs, defeito_em)
+          VALUES (${seq}, ${d.tipo}, ${d.versao}, ${mac}, ${d.observacao?.trim() || null}, ${user?.id ?? null},
+                  ${!!d.defeito}, ${d.defeito ? d.defeito_obs?.trim() || null : null}, ${d.defeito ? new Date() : null})`;
         return (await this.listar()).find((t) => t.seq === seq)!;
       } catch (e: any) {
         if (d.seq == null && /ton_inventario_pkey/.test(String(e?.message))) continue;
@@ -129,6 +136,18 @@ export class TonInventarioService {
       inseridos.push(a.seq);
     }
     return { lidos: achados.size, inseridos: inseridos.length, ja_existiam: iguais.length, conflitos };
+  }
+
+  /** Marca/desmarca defeito. Desmarcar limpa a descrição. */
+  async marcarDefeito(seq: number, defeito: boolean, obs?: string) {
+    const n = await this.prisma.$executeRaw`
+      UPDATE ton_inventario
+         SET defeito = ${defeito},
+             defeito_obs = ${defeito ? obs?.trim() || null : null},
+             defeito_em = CASE WHEN ${defeito}::boolean THEN COALESCE(defeito_em, now()) ELSE NULL END
+       WHERE seq = ${seq}`;
+    if (!n) throw new NotFoundException(`SN ${seq6(seq)} não encontrado.`);
+    return (await this.listar()).find((t) => t.seq === seq)!;
   }
 
   async remover(seq: number) {
