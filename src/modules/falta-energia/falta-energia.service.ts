@@ -16,6 +16,7 @@ import {
   lerRetornoWhatsaupus,
   MAX_TENTATIVAS,
   minutosConfirmacao,
+  montarCancelamentoWhatsaupus,
   montarPayloadWhatsaupus,
   normalizarUc,
   pendenciasParaRobo,
@@ -184,6 +185,21 @@ export class FaltaEnergiaService implements OnModuleInit {
     const inst = await this.instalacaoDoEvento(ev);
     this.logger.log(`[falta-energia] retorno WhatsAupus evento=${ev.id} status=${r.status} protocolo=${r.protocolo ?? '-'}`);
 
+    // cancelled: o WhatsAupus encerrou a conversa depois do nosso aviso de que a energia voltou.
+    if (r.status === 'cancelled' || r.status === 'canceled') {
+      if (ev.status === 'CANCELADO') return { ok: true, repetido: true };
+      await this.prisma.falta_energia_eventos.update({
+        where: { id: ev.id },
+        data: { status: 'CANCELADO', callback_em: new Date(), ultimo_erro: null },
+      });
+      if (ev.chamado_id) await this.nota(ev.chamado_id, 'A energia voltou e o WhatsApp da concessionária encerrou a conversa: nenhuma reclamação foi aberta.');
+      await this.auditar('falta_energia_retorno', ev, inst, {
+        mensagem: `Conversa com a ${ev.concessionaria ?? 'concessionária'} cancelada (energia voltou) — ${inst.planta.nome}, UC ${ev.uc ?? '-'}`,
+        extra: { whatsaupus_id: r.complaintId, cancelado: true },
+      });
+      return { ok: true };
+    }
+
     if (r.status === 'completed' && r.protocolo) {
       if (ev.status === 'PROTOCOLO' && ev.protocolo === r.protocolo) return { ok: true, repetido: true };
       const agora = new Date();
@@ -279,9 +295,21 @@ export class FaltaEnergiaService implements OnModuleInit {
         take: 20,
       });
       for (const ev of pendentes) {
+        // Energia voltou antes de entregar ao robô: não manda mais.
+        if (ev.fim_em) { await this.desistirAntesDeEntregar(ev); continue; }
         // Espera crescente entre tentativas: 0, 1, 2, 4, 8 min.
         const espera = ev.tentativas ? 60_000 * 2 ** (ev.tentativas - 1) : 0;
         if (Date.now() - ev.updated_at.getTime() >= espera) await this.enviar(ev.id);
+      }
+
+      const cancelar = await this.prisma.falta_energia_eventos.findMany({
+        where: { cancelar_status: 'PENDENTE' },
+        orderBy: { updated_at: 'asc' },
+        take: 20,
+      });
+      for (const ev of cancelar) {
+        const espera = ev.cancelar_tentativas ? 60_000 * 2 ** (ev.cancelar_tentativas - 1) : 0;
+        if (!ev.cancelar_em || Date.now() - ev.cancelar_em.getTime() >= espera) await this.enviarCancelamento(ev.id);
       }
     } catch (e) {
       this.logger.error(`[falta-energia] tick: ${(e as Error).message}`);
@@ -430,6 +458,66 @@ export class FaltaEnergiaService implements OnModuleInit {
     }
   }
 
+  /** ENVIANDO com a energia de volta: o robô nunca recebeu, então só encerra aqui. */
+  private async desistirAntesDeEntregar(ev: NonNullable<Evento>) {
+    const ok = await this.prisma.falta_energia_eventos.updateMany({
+      where: { id: ev.id, status: 'ENVIANDO' },
+      data: { status: 'CANCELADO', ultimo_erro: null },
+    });
+    if (!ok.count) return;
+    this.tokens.delete(ev.id);
+    if (ev.chamado_id) await this.nota(ev.chamado_id, 'A energia voltou antes de o pedido chegar ao WhatsApp da concessionária: nenhuma reclamação foi aberta.');
+  }
+
+  /**
+   * Energia voltou com a conversa da Clara em andamento (NO_ROBO): avisa o WhatsAupus para cancelar.
+   * Mesmas esperas do envio (0, 1, 2, 4, 8 min); depois de MAX_TENTATIVAS desiste e deixa nota.
+   */
+  async enviarCancelamento(eventoId: string): Promise<void> {
+    const ev = await this.prisma.falta_energia_eventos.findUnique({ where: { id: eventoId } });
+    if (!ev || ev.cancelar_status !== 'PENDENTE') return;
+    // Protocolo chegou enquanto isso: não há mais o que cancelar.
+    if (ev.status !== 'NO_ROBO') {
+      await this.prisma.falta_energia_eventos.update({ where: { id: ev.id }, data: { cancelar_status: null } });
+      return;
+    }
+    const corpo = montarCancelamentoWhatsaupus({
+      eventoId: ev.id,
+      complaintId: ev.whatsaupus_id,
+      uc: ev.uc,
+      inicio: ev.inicio_em,
+      fim: ev.fim_em ?? new Date(),
+    });
+    try {
+      const { base, apiKey } = await this.credenciaisWhatsaupus();
+      const res = await fetch(`${base}/api/v1/webhook/nexon/falta-energia/cancelar`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-api-key': apiKey },
+        body: JSON.stringify(corpo),
+        signal: AbortSignal.timeout(20_000),
+      });
+      const texto = await res.text();
+      if (!res.ok) throw new Error(`WhatsAupus HTTP ${res.status}: ${texto.slice(0, 200)}`);
+      await this.prisma.falta_energia_eventos.update({
+        where: { id: ev.id },
+        data: { cancelar_status: 'ENVIADO', cancelar_tentativas: { increment: 1 }, cancelar_em: new Date(), cancelar_erro: null },
+      });
+      if (ev.chamado_id) await this.nota(ev.chamado_id, 'Energia voltou: pedi ao WhatsApp da concessionária para cancelar a conversa. Se o protocolo já tiver saído, ele aparece aqui.');
+    } catch (e) {
+      const erro = (e as Error).message.slice(0, 500);
+      const tentativas = ev.cancelar_tentativas + 1;
+      const desiste = tentativas >= MAX_TENTATIVAS;
+      await this.prisma.falta_energia_eventos.update({
+        where: { id: ev.id },
+        data: { cancelar_tentativas: tentativas, cancelar_em: new Date(), cancelar_erro: erro, ...(desiste ? { cancelar_status: 'FALHOU' } : {}) },
+      });
+      this.logger.warn(`[falta-energia] cancelamento do evento ${ev.id} tentativa ${tentativas}: ${erro}`);
+      if (desiste && ev.chamado_id) {
+        await this.nota(ev.chamado_id, `A energia voltou, mas o aviso de cancelamento não chegou ao WhatsApp da concessionária (${erro}). A conversa com a concessionária pode seguir e abrir protocolo.`);
+      }
+    }
+  }
+
   // ---------------------------------------------------------------------------
   // Falta e retorno
   // ---------------------------------------------------------------------------
@@ -468,9 +556,15 @@ export class FaltaEnergiaService implements OnModuleInit {
     if (!aberto) return;
     const fim = em < aberto.inicio_em ? new Date() : em;
     const cancelou = aberto.status === 'AGUARDANDO';
+    // Conversa com a Clara em andamento: o tick avisa o WhatsAupus para cancelar.
+    const cancelarNoRobo = aberto.status === 'NO_ROBO' && automacaoLigada();
     await this.prisma.falta_energia_eventos.update({
       where: { id: aberto.id },
-      data: { fim_em: fim, ...(cancelou ? { status: 'CANCELADO' } : {}) },
+      data: {
+        fim_em: fim,
+        ...(cancelou ? { status: 'CANCELADO' } : {}),
+        ...(cancelarNoRobo ? { cancelar_status: 'PENDENTE', cancelar_tentativas: 0, cancelar_em: null, cancelar_erro: null } : {}),
+      },
     });
     const texto = `Energia voltou às ${horaBr(fim)} (TON ${inst.equipamento?.nome ?? ''}), depois de ${duracao(aberto.inicio_em, fim)} sem energia.`;
     if (aberto.chamado_id) {

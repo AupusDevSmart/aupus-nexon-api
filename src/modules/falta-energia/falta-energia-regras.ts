@@ -166,8 +166,21 @@ export function montarPayloadWhatsaupus(o: {
   };
 }
 
+/** Corpo do `POST /api/v1/webhook/nexon/falta-energia/cancelar`: energia voltou com a conversa em andamento. */
+export function montarCancelamentoWhatsaupus(o: { eventoId: string; complaintId: string | null; uc: string | null; inicio: Date; fim: Date }) {
+  return {
+    eventId: o.eventoId,
+    complaintId: o.complaintId ?? undefined,
+    uc: normalizarUc(o.uc) ?? undefined,
+    motivo: 'energia_voltou',
+    inicio: o.inicio.toISOString(),
+    fim: o.fim.toISOString(),
+    duracaoMin: Math.max(0, Math.round((o.fim.getTime() - o.inicio.getTime()) / 60_000)),
+  };
+}
+
 export interface RetornoWhatsaupus {
-  status: 'completed' | 'failed' | 'needs_human' | 'in_progress' | string;
+  status: 'completed' | 'failed' | 'needs_human' | 'in_progress' | 'cancelled' | string;
   protocolo: string | null;
   erro: string | null;
   complaintId: string | null;

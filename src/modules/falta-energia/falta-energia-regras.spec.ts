@@ -144,3 +144,23 @@ describe('config e textos', () => {
     expect(duracao(new Date(0), new Date(65 * 60_000))).toBe('1 h 05 min');
   });
 });
+
+describe('montarCancelamentoWhatsaupus', () => {
+  it('manda eventId, complaintId, UC e a duração da falta', () => {
+    const { montarCancelamentoWhatsaupus } = require('./falta-energia-regras');
+    const c = montarCancelamentoWhatsaupus({
+      eventoId: 'ev1', complaintId: 'cp1', uc: '0003.3306-78',
+      inicio: new Date('2026-12-21T14:00:00Z'), fim: new Date('2026-12-21T14:07:40Z'),
+    });
+    expect(c).toEqual({
+      eventId: 'ev1', complaintId: 'cp1', uc: '0003330678', motivo: 'energia_voltou',
+      inicio: '2026-12-21T14:00:00.000Z', fim: '2026-12-21T14:07:40.000Z', duracaoMin: 8,
+    });
+  });
+  it('sem complaintId nem UC, os campos somem', () => {
+    const { montarCancelamentoWhatsaupus } = require('./falta-energia-regras');
+    const c = montarCancelamentoWhatsaupus({ eventoId: 'ev1', complaintId: null, uc: null, inicio: new Date(0), fim: new Date(0) });
+    expect(c.complaintId).toBeUndefined();
+    expect(c.uc).toBeUndefined();
+  });
+});

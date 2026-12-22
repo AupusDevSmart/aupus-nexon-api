@@ -3886,6 +3886,10 @@ model falta_energia_eventos {
   callback_em         DateTime? @db.Timestamp(0)
   avisos              Int       @default(1)
   payload_ton         Json?
+  cancelar_status     String?   @db.VarChar(10)
+  cancelar_tentativas Int       @default(0)
+  cancelar_em         DateTime? @db.Timestamp(0)
+  cancelar_erro       String?   @db.VarChar(500)
   autor_id            String?   @db.VarChar(26)
   autor_nome          String?   @db.VarChar(255)
   created_at          DateTime  @default(now()) @db.Timestamp(0)
