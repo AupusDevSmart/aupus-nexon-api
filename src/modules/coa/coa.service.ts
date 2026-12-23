@@ -139,7 +139,8 @@ export class CoaService {
    */
   private async chaveDoCache(clienteId?: string, user?: ScopedUser): Promise<string> {
     const [scope, acesso] = await Promise.all([this.scopeService.getScope(user), this.scopeService.acessoPorEquipamento(user)]);
-    return `${clienteId || 'todos'}|${chaveDoEscopo(scope, acesso)}`;
+    // JSON: o clienteId vem da URL e não pode imitar a chave de quem não filtrou.
+    return JSON.stringify([clienteId || null, chaveDoEscopo(scope, acesso)]);
   }
 
   /**
