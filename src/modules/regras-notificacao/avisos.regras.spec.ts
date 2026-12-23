@@ -47,6 +47,21 @@ describe('quando avisar', () => {
     expect(motivoParaNaoAvisar(ev({ em: '2026-12-21T16:00:00Z' }), desde, agora)).toBe('antigo');
     expect(motivoParaNaoAvisar(ev(), desde, agora)).toBeNull();
   });
+  it('falta de energia só avisa depois do chamado aberto; piscada não avisa', () => {
+    const chamado = { id: 'c', numero: 4, titulo: null, status: 'ABERTO', protocolo: null };
+    const falta = (x: Partial<EventoHistorico>) => ev({ id: 'falta:1', pontos: ['falta_energia'], da_unidade: true, em: '2026-12-21T17:36:30Z', ...x });
+    expect(motivoParaNaoAvisar(falta({}), desde, agora)).toBe('cedo');
+    expect(motivoParaNaoAvisar(falta({ chamado }), desde, agora)).toBeNull();
+    expect(motivoParaNaoAvisar(falta({ fim_em: '2026-12-21T17:38:00Z' }), desde, agora)).toBe('normalizou');
+    expect(motivoParaNaoAvisar(falta({ em: '2026-12-21T17:29:00Z' }), desde, agora)).toBeNull(); // chamado não abriu
+  });
+  it('detecção espera a falta com chamado avisar primeiro; disjuntor caído não espera', () => {
+    const det = (x: Partial<EventoHistorico>) => ev({ id: 'deteccao:1', pontos: ['falta_energia'], da_unidade: true, em: '2026-12-21T17:36:30Z', ...x });
+    expect(motivoParaNaoAvisar(det({}), desde, agora)).toBe('cedo');
+    expect(motivoParaNaoAvisar(det({ fim_em: '2026-12-21T17:38:00Z' }), desde, agora)).toBe('normalizou');
+    expect(motivoParaNaoAvisar(det({ em: '2026-12-21T17:34:00Z' }), desde, agora)).toBeNull();
+    expect(motivoParaNaoAvisar(det({ pontos: ['disjuntor_aberto', 'abertura_sem_comando'] }), desde, agora)).toBeNull();
+  });
   it('abertura sem comando espera o relé dizer o motivo', () => {
     const abriu = (em: string) => ev({ id: 'pos:dj:1', pontos: ['abertura_sem_comando'], em });
     expect(motivoParaNaoAvisar(abriu('2026-12-21T17:39:20Z'), desde, agora)).toBe('cedo');

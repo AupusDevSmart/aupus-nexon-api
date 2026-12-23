@@ -70,3 +70,10 @@ ou `WHATSAUPUS_URL`/`WHATSAUPUS_API_KEY`. Base do callback: `NEXON_API_PUBLIC_UR
   protocolo; sem protocolo em 5 min (ou abertura com erro), sai sem o número. Se a falta foi avisada, o retorno é
   sempre avisado aos mesmos destinatários. Durante a falta, sem comunicação/falha/proteção da instalação não geram
   mensagem separada (entram na "Situação" da mensagem da falta).
+
+## Fluxo do aviso às pessoas (NEXON-254)
+
+180 s de falta contínua → chamado aberto → WhatsApp às pessoas com o nº do chamado → energia volta → WhatsApp da volta.
+Voltou antes dos 180 s: nenhuma mensagem. Chamado que não abre em 10 min não segura o aviso.
+O medidor A966 não conta como sinal de vida da TON (publica sozinho embaixo da base dela): com a TON fora do ar
+a detecção não abre nem fecha falta.
