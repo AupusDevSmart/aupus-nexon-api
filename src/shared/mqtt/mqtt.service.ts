@@ -1568,6 +1568,8 @@ export class MqttService extends EventEmitter implements OnModuleInit, OnModuleD
    * vida" confiável mesmo quando a TON publica só de outra unidade que ela serve.
    * Best-effort (fire-and-forget) + throttle p/ não martelar o banco. Usa
    * `starts_with` (não LIKE) porque os tópicos contêm '_' (coringa do LIKE).
+   * O gateway A966 (medidor da concessionária) publica sozinho embaixo da base da TON: não prova
+   * que ela está viva (NEXON-254, Aupus II: TON desligada aparecia online).
    */
   private touchLiveness(topic: string): void {
     try {
@@ -1580,7 +1582,9 @@ export class MqttService extends EventEmitter implements OnModuleInit, OnModuleD
       void this.prisma.$executeRaw`
         UPDATE iot_dispositivos_online
         SET last_seen = now(), online = true
-        WHERE topico_mqtt = ${topic} OR starts_with(${topic}, topico_mqtt || '/')
+        WHERE topico_mqtt = ${topic}
+           OR (starts_with(${topic}, topico_mqtt || '/')
+               AND (strpos(${topic}, '/A966/') = 0 OR strpos(topico_mqtt, '/A966') > 0))
       `.catch((e) =>
         console.error(`❌ [MQTT] touchLiveness falhou (${topic}):`, e?.message || e),
       );

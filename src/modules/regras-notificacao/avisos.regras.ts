@@ -18,6 +18,13 @@ export const REPETICAO_MS = 10 * MIN;
  * avisar "abriu sem comando" no que é trip ou comando.
  */
 export const ESPERA_CAUSA_MS = 90_000;
+/**
+ * NEXON-254: a falta só avisa depois do chamado aberto (180 s de falta contínua). Se o chamado não
+ * abrir em 10 min, avisa assim mesmo: ninguém fica sem saber por erro nosso.
+ */
+export const ESPERA_CHAMADO_MS = 10 * MIN;
+/** Detecção (falta de energia ou de fase) espera a falta com chamado, que avisa primeiro e vale por ela. */
+export const ESPERA_DETECCAO_MS = 5 * MIN;
 
 export interface EquipDaNotificacao {
   id: string;
@@ -88,6 +95,14 @@ export function motivoParaNaoAvisar(ev: EventoHistorico, valeDesde: Date, agora:
     return idade < SEM_COMUNICACAO_MS ? 'cedo' : null;
   }
   if (idade > JANELA_MS) return 'antigo';
+  if (ev.id.startsWith('falta:') && !ev.chamado) {
+    if (ev.fim_em) return 'normalizou'; // piscada: voltou antes de abrir o chamado
+    if (idade < ESPERA_CHAMADO_MS) return 'cedo';
+  }
+  if (ev.id.startsWith('deteccao:') && ev.pontos?.some((p) => p === 'falta_energia' || p === 'falta_fase')) {
+    if (ev.fim_em) return 'normalizou';
+    if (idade < ESPERA_DETECCAO_MS) return 'cedo';
+  }
   // Abriu sem que se saiba por quê (ou só "trip", sem a função): pode vir a causa.
   const semCausa = ev.pontos?.includes('abertura_sem_comando') || (ev.pontos?.includes('trip') && !ev.pontos.some((p) => p.startsWith('trip_')));
   if (!ev.da_unidade && semCausa && idade < ESPERA_CAUSA_MS) return 'cedo';
@@ -136,8 +151,9 @@ export function mensagemDoAviso(ev: EventoHistorico, c: Casamento, agora: Date, 
   const titulo = tituloDoAviso(ev, c.pontos, aupus);
   const quando = ev.pontos?.includes('sem_comunicacao') ? `desde ${hora(ev.em, agora)}` : hora(ev.em, agora);
   const base = juntar([eq.unidade, ev.da_unidade ? null : eq.nome, titulo, quando]);
+  const numero = ev.id.startsWith('falta:') ? ev.chamado?.numero : null;
   const protocolo = ev.chamado?.protocolo?.trim();
-  return protocolo ? `${base}\nProtocolo na concessionária: ${protocolo}` : base;
+  return [base, numero ? `Chamado nº ${numero} aberto` : null, protocolo ? `Protocolo na concessionária: ${protocolo}` : null].filter(Boolean).join('\n');
 }
 
 /** Vários equipamentos calados na mesma instalação = uma mensagem. */
