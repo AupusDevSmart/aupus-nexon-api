@@ -34,7 +34,7 @@ import {
 } from './cameras-regras';
 import { CamerasStorageService } from './cameras-storage.service';
 import type { AgenteInfo, Usuario } from './cameras.tipos';
-import type { ClassificacaoEventoDto, EventoAgenteDto, FimEventoDto, HeartbeatDto, MiniaturaDto, ResultadoComandoDto } from './dto/cameras-agente.dto';
+import type { ClassificacaoEventoDto, EventoAgenteDto, FimEventoDto, HeartbeatDto, MiniaturaDto, RelogioCameraDto, ResultadoComandoDto } from './dto/cameras-agente.dto';
 import type { ApagarInstalacaoDto, CriarAgenteDto, ListarAgentesDto } from './dto/cameras.dto';
 
 /**
@@ -753,6 +753,27 @@ export class CamerasAgenteService {
         ...(dto.dados ? { resultado: dto.dados as Prisma.InputJsonValue } : {}),
         concluido_em: new Date(),
       },
+    });
+    return { ok: true };
+  }
+
+  /** POST /cameras/agente/relogio (NEXON-255) — o acerto já foi feito na câmera; aqui só fica o registro. */
+  async relogioAcertado(agente: AgenteInfo, dto: RelogioCameraDto) {
+    const c = await this.cameraDoAgente(agente, dto.camera_id);
+    const ctx = await this.auditoria.contextoUnidade(c.unidade_id);
+    const br = (iso: string) => iso.slice(0, 19).replace(/^(\d{4})-(\d{2})-(\d{2})T/, '$3/$2/$1 ');
+    const ntp: Record<string, string[]> = {};
+    for (const k of ['Enable', 'Address', 'TimeZone']) {
+      const par = dto.ntp?.[k];
+      if (Array.isArray(par)) ntp[k] = par.slice(0, 2).map((x) => String(x ?? '').slice(0, 120));
+    }
+    await this.auditoria.registrar('camera_relogio', {
+      mensagem: `Data e hora da câmera "${c.nome}" acertadas: ${br(dto.de)} → ${br(dto.para)} — ${ctx.unidade?.nome ?? c.unidade_id}${ctx.planta ? ` (${ctx.planta.nome})` : ''}`,
+      user: null,
+      unidade: ctx.unidade,
+      planta: ctx.planta,
+      camera: c,
+      extra: { automatico: true, de: dto.de, para: dto.para, ntp, mac: c.mac, agente: { id: agente.id, nome: agente.nome } },
     });
     return { ok: true };
   }

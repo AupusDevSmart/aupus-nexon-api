@@ -253,3 +253,24 @@ export class SenhaConhecidaDto {
   @MaxLength(26)
   camera_id!: string;
 }
+
+/** NEXON-255: o aparelho acertou o relógio da câmera. Horas locais da câmera, sem fuso. */
+export class RelogioCameraDto {
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(26)
+  camera_id!: string;
+
+  @IsISO8601()
+  @MaxLength(40)
+  de!: string;
+
+  @IsISO8601()
+  @MaxLength(40)
+  para!: string;
+
+  /** Configuração de hora automática que mudou: { campo: [antes, depois] }. */
+  @IsOptional()
+  @IsObject()
+  ntp?: Record<string, unknown>;
+}
