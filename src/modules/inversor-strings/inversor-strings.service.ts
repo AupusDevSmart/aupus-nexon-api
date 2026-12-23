@@ -60,7 +60,14 @@ export class InversorStringsService {
     const rows = await this.prisma.$queryRaw<Array<{ ts: Date; dc: Record<string, unknown> | null }>>`
       SELECT timestamp_dados AS ts, dados->'dc' AS dc
       FROM equipamentos_dados
-      WHERE equipamento_id = ${id}::bpchar AND timestamp_dados >= ${desde}
+      WHERE equipamento_id = ${id}::bpchar
+        -- Uma leitura a cada 5 min, das 6h às 19h: a escolha sai só do índice e evita ler o JSON
+        -- das ~20 mil leituras da janela (NEXON-253).
+        AND timestamp_dados IN (
+          SELECT MIN(timestamp_dados) FROM equipamentos_dados
+          WHERE equipamento_id = ${id}::bpchar AND timestamp_dados >= ${desde}
+            AND extract(hour FROM timestamp_dados - interval '3 hours') BETWEEN 6 AND 18
+          GROUP BY floor(extract(epoch FROM timestamp_dados) / 300))
         AND COALESCE(NULLIF(dados->'power'->>'active_total', '')::numeric, 0) > 0
       ORDER BY timestamp_dados DESC
       LIMIT ${MAX_LEITURAS}`;

@@ -1,4 +1,5 @@
 import { ForbiddenException, Injectable, Logger } from '@nestjs/common';
+import { Interval } from '@nestjs/schedule';
 import { PrismaService, PermissionScopeService, ScopedUser, AcessoOperador } from '@/core';
 import { Prisma } from '@/core';
 import { CalculoCustosService } from '../equipamentos-dados/services/calculo-custos.service';
@@ -7,6 +8,8 @@ import { ehUnidadeGeracao, energiaDaUnidade, type ParcelaInversores } from './en
 import { CATEGORIA_SINAL_PAIRS } from '../../shared/util/categoria-fluxo.backend';
 import { condicaoStatus } from '../logs-mqtt/logs-mqtt-filtros';
 import { DiaFonteCalc, FonteGeracaoService, InversorFonte } from '../geracao-analise/fonte-geracao.service';
+import { CacheRevalidado } from '../../shared/util/cache-revalidado';
+import { chaveDoEscopo } from './chave-escopo';
 import { cargaPorInstalacao, type CargaInstalacao } from './carga-instalacao';
 
 /** Energia de ontem por unidade + parcela dos inversores (cache de 10 min). */
@@ -110,8 +113,8 @@ export interface Alerta {
 @Injectable()
 export class CoaService {
   private readonly logger = new Logger(CoaService.name);
-  private cache = new Map<string, { data: any; timestamp: number }>();
-  private readonly CACHE_TTL = 30000; // 30 segundos
+  private readonly cache = new CacheRevalidado<DashboardData>(30_000, 120_000, (e) =>
+    this.logger.warn(`[COA] atualização em segundo plano falhou: ${e instanceof Error ? e.message : e}`));
   private readonly TEMPO_OFFLINE = 10 * 60 * 1000; // 10 minutos
 
   constructor(
@@ -122,48 +125,33 @@ export class CoaService {
   ) {}
 
   /**
-   * Retorna dados agregados para o dashboard COA
-   * Com cache de 30 segundos para otimização. Cache key inclui o user para
-   * nao compartilhar dados entre usuarios com scopes diferentes.
+   * Dados agregados do dashboard COA. Até 30 s devolve o guardado; até 2 min devolve o
+   * guardado e atualiza por trás (NEXON-253).
    */
   async getDashboardData(clienteId?: string, user?: ScopedUser): Promise<DashboardData> {
-    this.logger.log(`[COA] getDashboardData chamado - clienteId: ${clienteId || 'none'} user=${user?.id || 'none'} role=${user?.role || 'none'}`);
-    const cacheKey = `dashboard-${user?.id?.trim() || 'anon'}-${clienteId || 'all'}`;
-    const cached = this.cache.get(cacheKey);
+    const chave = await this.chaveDoCache(clienteId, user);
+    return this.cache.obter(chave, () => this.fetchDashboardData(clienteId, user));
+  }
 
-    // Retorna cache se ainda válido
-    if (cached && Date.now() - cached.timestamp < this.CACHE_TTL) {
-      this.logger.log(`[COA] Retornando dados do cache para ${cacheKey}`);
-      return cached.data;
-    }
+  /**
+   * Quem enxerga exatamente o mesmo divide o cálculo. A chave é o próprio escopo, então acesso
+   * retirado vale já no próximo pedido, sem esperar o cache vencer.
+   */
+  private async chaveDoCache(clienteId?: string, user?: ScopedUser): Promise<string> {
+    const [scope, acesso] = await Promise.all([this.scopeService.getScope(user), this.scopeService.acessoPorEquipamento(user)]);
+    return `${clienteId || 'todos'}|${chaveDoEscopo(scope, acesso)}`;
+  }
 
-    this.logger.log(`[COA] Buscando dados frescos para ${cacheKey}`);
-
-    try {
-      // Buscar dados agregados
-      const data = await this.fetchDashboardData(clienteId, user);
-
-      // Atualizar cache
-      this.cache.set(cacheKey, {
-        data,
-        timestamp: Date.now()
-      });
-
-      // Limpar cache antigo periodicamente
-      this.cleanupCache();
-
-      return data;
-    } catch (error) {
-      this.logger.error('Erro ao buscar dados do dashboard:', error);
-
-      // Se houver erro, retorna cache mesmo vencido
-      if (cached) {
-        this.logger.warn('Retornando cache vencido devido a erro');
-        return cached.data;
-      }
-
-      throw error;
-    }
+  /**
+   * Mantém o Início pronto. Sem isto, quem abria o app depois de um tempo parado esperava o
+   * Postgres reler do disco as leituras de ontem e hoje (6 a 20 s). Recalcular a visão global
+   * custa ~0,5 s por minuto e deixa essas páginas em memória também para quem tem recorte.
+   */
+  @Interval(60_000)
+  async aquecer(): Promise<void> {
+    if (process.env.NODE_ENV !== 'production' || process.env.COA_AQUECER === 'off') return;
+    await this.cache.recalcular(await this.chaveDoCache(), () => this.fetchDashboardData())
+      .catch((e) => this.logger.warn(`[COA] aquecimento falhou: ${e?.message ?? e}`));
   }
 
   /**
@@ -1372,26 +1360,10 @@ export class CoaService {
   }
 
   /**
-   * Limpa entradas antigas do cache
-   */
-  private cleanupCache(): void {
-    const now = Date.now();
-    const expirationTime = this.CACHE_TTL * 2; // Limpar caches com mais de 60 segundos
-
-    for (const [key, value] of this.cache.entries()) {
-      if (now - value.timestamp > expirationTime) {
-        this.cache.delete(key);
-        this.logger.debug(`Cache removido: ${key}`);
-      }
-    }
-  }
-
-  /**
    * Força atualização do cache (útil para testes ou refresh manual)
    */
   async refreshCache(clienteId?: string, user?: ScopedUser): Promise<DashboardData> {
-    const cacheKey = `dashboard-${user?.id?.trim() || 'anon'}-${clienteId || 'all'}`;
-    this.cache.delete(cacheKey);
-    return this.getDashboardData(clienteId, user);
+    const chave = await this.chaveDoCache(clienteId, user);
+    return this.cache.recalcular(chave, () => this.fetchDashboardData(clienteId, user));
   }
 }
