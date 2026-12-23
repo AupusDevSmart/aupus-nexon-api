@@ -150,7 +150,9 @@ export class RegrasLogsMqttService {
     if (user) await this.scopeService.assertEntityInScope('equipamento', equipamentoId.trim(), user);
     const ultimoDado = await this.prisma.equipamentos_dados.findFirst({
       where: { equipamento_id: equipamentoId.trim() },
-      orderBy: { created_at: 'desc' },
+      // Pelo índice (equipamento_id, timestamp_dados). Por created_at o Postgres varria a tabela
+      // inteira quando o equipamento não tem leitura: 24 min de disco ocupado (NEXON-253).
+      orderBy: { timestamp_dados: 'desc' },
       select: { dados: true },
     });
 

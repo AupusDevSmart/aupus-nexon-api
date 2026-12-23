@@ -52,6 +52,8 @@ export interface QueryHistorico {
 
 const DIA_MS = 86_400_000;
 const LIMITE_HISTORICO_DIAS = 180;
+/** Primeira tentativa do histórico de um equipamento, antes da janela inteira. */
+const DIAS_BUSCA_CURTA = 3;
 
 /** Data → início do dia em Brasília (UTC−3, sem horário de verão). */
 function inicioDoDiaSP(agora: Date): Date {
@@ -103,13 +105,20 @@ export class HistoricoEventosService {
     const ate = q.ate && !Number.isNaN(new Date(q.ate).getTime()) ? new Date(q.ate) : new Date();
     // tela geral junta todos os equipamentos visíveis: janela menor para não pesar no banco
     const dias = Math.min(Math.max(Number(q.dias) || (eqId ? 30 : 7), 1), eqId ? 90 : 31);
-    const desde = new Date(ate.getTime() - dias * DIA_MS);
     if (!equipamentos.length) return { eventos: [], proximo: null };
 
     const viewerAupus = this.viewerAupus(user);
-    const { eventos, giros, perdas } = await this.montar(equipamentos, desde, ate, viewerAupus);
-    await this.juntarAvisos(eventos, equipamentos, desde, ate);
-    const ordenados = eventos.filter((e) => new Date(e.em) < ate && new Date(e.em) >= desde).sort((a, b) => +new Date(b.em) - +new Date(a.em));
+    const buscar = async (n: number) => {
+      const desde = new Date(ate.getTime() - n * DIA_MS);
+      const { eventos, giros, perdas } = await this.montar(equipamentos, desde, ate, viewerAupus);
+      await this.juntarAvisos(eventos, equipamentos, desde, ate);
+      const ordenados = eventos.filter((e) => new Date(e.em) < ate && new Date(e.em) >= desde).sort((a, b) => +new Date(b.em) - +new Date(a.em));
+      return { desde, giros, perdas, ordenados };
+    };
+    // Ficha do equipamento pede só os últimos eventos: quase sempre cabem em 3 dias, e ler 30 dias
+    // de relé do disco levava ~10 s (NEXON-253). Não encheu a página, abre a janela inteira.
+    const curta = eqId && !q.dias && dias > DIAS_BUSCA_CURTA ? await buscar(DIAS_BUSCA_CURTA) : null;
+    const { desde, giros, perdas, ordenados } = curta && curta.ordenados.length > limit ? curta : await buscar(dias);
     const pagina = ordenados.slice(0, limit);
     await this.enriquecer(pagina, giros, perdas, user);
 

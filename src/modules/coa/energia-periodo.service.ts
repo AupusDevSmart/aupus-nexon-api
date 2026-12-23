@@ -1,8 +1,11 @@
 import { Injectable, Logger } from '@nestjs/common';
+import { Interval } from '@nestjs/schedule';
 import { PrismaService, PermissionScopeService, ScopedUser } from '@/core';
 import { AgregadoDiarioService } from '../equipamentos-dados/services/agregado-diario.service';
 import { diaLocal, somarDias } from '../equipamentos-dados/services/agregado-diario';
 import { FonteGeracaoService } from '../geracao-analise/fonte-geracao.service';
+import { CacheRevalidado } from '../../shared/util/cache-revalidado';
+import { chaveDoEscopo } from './chave-escopo';
 import { somarPeriodos, type TotaisPeriodo } from './energia-periodo';
 
 export interface EnergiaPeriodoResposta extends TotaisPeriodo {
@@ -25,7 +28,8 @@ const CACHE_MS = 2 * 60_000;
 @Injectable()
 export class EnergiaPeriodoService {
   private readonly logger = new Logger(EnergiaPeriodoService.name);
-  private readonly cache = new Map<string, { ts: number; valor: EnergiaPeriodoResposta }>();
+  private readonly cache = new CacheRevalidado<EnergiaPeriodoResposta>(CACHE_MS, 5 * 60_000, (e) =>
+    this.logger.warn(`[energia-periodo] atualização em segundo plano falhou: ${e instanceof Error ? e.message : e}`));
 
   constructor(
     private readonly prisma: PrismaService,
@@ -35,13 +39,19 @@ export class EnergiaPeriodoService {
   ) {}
 
   async totais(user?: ScopedUser, agora = new Date()): Promise<EnergiaPeriodoResposta> {
-    const chave = `${user?.id ?? 'anon'}|${user?.role ?? ''}`;
-    const c = this.cache.get(chave);
-    if (c && agora.getTime() - c.ts < CACHE_MS && agora.getTime() >= c.ts) return c.valor;
-    const valor = await this.calcular(user, agora);
-    if (this.cache.size > 500) this.cache.clear();
-    this.cache.set(chave, { ts: agora.getTime(), valor });
-    return valor;
+    return this.cache.obter(await this.chaveDoCache(user), () => this.calcular(user, agora));
+  }
+
+  private async chaveDoCache(user?: ScopedUser): Promise<string> {
+    return chaveDoEscopo(...(await Promise.all([this.scopeService.getScope(user), this.scopeService.acessoPorEquipamento(user)])));
+  }
+
+  /** Totais globais sempre prontos (NEXON-253; ver CoaService.aquecer). */
+  @Interval(110_000)
+  async aquecer(): Promise<void> {
+    if (process.env.NODE_ENV !== 'production' || process.env.COA_AQUECER === 'off') return;
+    await this.cache.recalcular(await this.chaveDoCache(), () => this.calcular(undefined, new Date()))
+      .catch((e) => this.logger.warn(`[energia-periodo] aquecimento falhou: ${e?.message ?? e}`));
   }
 
   private async calcular(user: ScopedUser | undefined, agora: Date): Promise<EnergiaPeriodoResposta> {
