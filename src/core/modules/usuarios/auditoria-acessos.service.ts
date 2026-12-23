@@ -77,6 +77,8 @@ export type AcaoAuditoria =
   | 'camera_download'
   // NEXON-108: o agente achou a câmera (mesmo MAC) em outro IP e a API atualizou o cadastro
   | 'camera_ip_atualizado'
+  // NEXON-255: o aparelho acertou a data e a hora da câmera (carimbo do vídeo), antes → depois
+  | 'camera_relogio'
   // NEXON-108: admin viu a senha da câmera (gerada pelo cadastro automático ou digitada)
   | 'camera_senha_vista'
   // NEXON-108: atualizar / reiniciar / ler registros do aparelho pela web
