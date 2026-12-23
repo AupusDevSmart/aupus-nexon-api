@@ -394,7 +394,8 @@ export class AgregadoDiarioService {
   ): Promise<Array<{ equipamento_id: string; dia: string; energia: number }>> {
     if (!ids.length) return [];
     const linhas = await this.prisma.$queryRaw<Array<{ equipamento_id: string; dia: string; energia: number }>>`
-      WITH l AS (
+      -- MATERIALIZED: só os números seguem para a ordenação; sem isso o JSON ia junto para o disco.
+      WITH l AS MATERIALIZED (
         SELECT equipamento_id AS eq, timestamp_dados AS ts,
                CASE WHEN timestamp_dados < ${inicio}::timestamp THEN NULL
                     ELSE ((timestamp_dados AT TIME ZONE 'UTC') AT TIME ZONE 'America/Sao_Paulo')::date END AS dia,
