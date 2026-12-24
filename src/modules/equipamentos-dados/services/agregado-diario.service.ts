@@ -17,6 +17,7 @@ import {
 } from './agregado-diario';
 import { CATEGORIA_FLUXO, type FluxoEnergia } from '@/shared/util/categoria-fluxo.backend';
 import { ATRASO_MAX_SSU_DIAS, KW_FLUXO_SQL, LACUNA_MAX_S, MEDIDO_EM_SSU_SQL, completarDias, fluxoFaltante, kwhSsuSql, type FluxoDiaMedido } from './fluxo-energia';
+import { mesesDoIntervalo, montarMeiasHoras, type ConsumoMeiaHoraDia } from './custos-horario';
 
 /**
  * Resumo diário por equipamento (energia, potência média, leituras) para os gráficos
@@ -35,6 +36,8 @@ export class AgregadoDiarioService {
   private semTabela = false;
   /** Colunas do fluxo (migração 2026-12-14d) ausentes: fluxo calculado na hora, sem guardar. */
   private semColunasFluxo = false;
+  /** Coluna `consumida_meia_hora` (migração 2026-12-24) ausente: calculada na hora, sem guardar. */
+  private semColunaMeiaHora = false;
 
   constructor(private readonly prisma: PrismaService) {}
 
@@ -223,8 +226,88 @@ export class AgregadoDiarioService {
     return linhas.map((l) => ({ ...l, leituras: Number(l.leituras) || 0 }));
   }
 
+  /**
+   * Consumo por meia hora local em [inicio, fim), base do «Custos por horário» (NEXON-256). Mesma conta e
+   * mesma guarda do `fluxoPorDia`: a soma do dia bate com a barra «Consumida» do gráfico. Dia sem consumo
+   * não vai ao banco de leituras. Lê mês a mês, então um ano nunca vira uma consulta só.
+   */
+  async consumoMeiaHora(id: string, inicio: string, fim: string): Promise<ConsumoMeiaHoraDia[]> {
+    if (!id || inicio >= fim) return [];
+    const { fechado, vivo } = dividirIntervalo(inicio, fim, diaLocal(new Date()));
+    const out: ConsumoMeiaHoraDia[] = [];
+    for (const mes of fechado ? mesesDoIntervalo(fechado.inicio, fechado.fim) : []) {
+      out.push(...(await this.meiasHorasFechadas(id, mes.inicio, mes.fim)));
+    }
+    if (vivo) out.push(...(await this.calcularMeiasHoras(id, vivo.inicio, vivo.fim)));
+    return out;
+  }
+
+  private async meiasHorasFechadas(id: string, inicio: string, fim: string): Promise<ConsumoMeiaHoraDia[]> {
+    // Garante a linha de cada dia e diz quais têm consumo.
+    const comConsumo = (await this.fluxoPorDia(id, inicio, fim)).filter((d) => Number(d.consumida_kwh) > 0).map((d) => d.dia).sort();
+    if (!comConsumo.length) return [];
+    const guardados = new Map<string, number[]>();
+    if (!this.semTabela && !this.semColunaMeiaHora) {
+      try {
+        const linhas = await this.prisma.$queryRaw<ConsumoMeiaHoraDia[]>`
+          SELECT dia::text AS dia, consumida_meia_hora AS slots FROM equipamentos_dados_dia
+          WHERE equipamento_id = ${id}::bpchar AND dia >= ${inicio}::date AND dia < ${fim}::date
+            AND consumida_meia_hora IS NOT NULL`;
+        for (const l of linhas) guardados.set(l.dia, l.slots.map(Number));
+      } catch (e: any) {
+        if (String(e?.message ?? '').includes('consumida_meia_hora')) this.semColunaMeiaHora = true;
+        this.logger.warn(`Consumo por meia hora indisponível no resumo diário, calculando na hora: ${e?.message ?? e}`);
+      }
+    }
+    const faltam = comConsumo.filter((dia) => !guardados.has(dia));
+    if (faltam.length) {
+      const falta = new Set(faltam);
+      const calculados = (await this.calcularMeiasHoras(id, faltam[0], somarDias(faltam[faltam.length - 1], 1))).filter((c) => falta.has(c.dia));
+      for (const c of calculados) guardados.set(c.dia, c.slots);
+      await this.guardarMeiasHoras(id, calculados);
+    }
+    return comConsumo.map((dia) => ({ dia, slots: guardados.get(dia)! }));
+  }
+
+  /** Meia hora = a do início da leitura (a leitura vale até a próxima, no máximo 5 min), como no resumo do dia. */
+  private async calcularMeiasHoras(id: string, inicio: string, fim: string): Promise<ConsumoMeiaHoraDia[]> {
+    const ate = inicioDoDiaUtcSql(fim);
+    const linhas = await this.prisma.$queryRaw<Array<{ dia: string; slot: number; kwh: number }>>`
+      WITH l AS MATERIALIZED (
+        SELECT timestamp_dados AS ts, ${KW_FLUXO_SQL} AS kw
+        FROM equipamentos_dados
+        WHERE equipamento_id = ${id}::bpchar
+          AND timestamp_dados >= ${inicioDoDiaUtcSql(inicio)}::timestamp
+          AND timestamp_dados < ${ate}::timestamp + interval '5 minutes'
+          AND (potencia_ativa_kw IS NULL OR ABS(potencia_ativa_kw) < ${CAP_POTENCIA_GLITCH_KW})
+      ), h AS (
+        SELECT ts - interval '3 hours' AS local, ts, kw,
+               LEAST(EXTRACT(EPOCH FROM (LEAD(ts) OVER (ORDER BY ts) - ts)), ${LACUNA_MAX_S}) / 3600.0 AS dt
+        FROM l WHERE kw IS NOT NULL
+      )
+      SELECT local::date::text AS dia,
+             (EXTRACT(HOUR FROM local) * 2 + FLOOR(EXTRACT(MINUTE FROM local) / 30))::int AS slot,
+             COALESCE(SUM(kw * dt), 0)::float8 AS kwh
+      FROM h
+      WHERE kw > 0 AND ts < ${ate}::timestamp
+      GROUP BY 1, 2`;
+    return montarMeiasHoras(diasEntre(inicio, fim), linhas);
+  }
+
+  private async guardarMeiasHoras(id: string, dias: ConsumoMeiaHoraDia[]): Promise<void> {
+    if (!dias.length || this.semTabela || this.semColunaMeiaHora) return;
+    try {
+      await this.prisma.$executeRaw`
+        UPDATE equipamentos_dados_dia d SET consumida_meia_hora = x.slots
+        FROM jsonb_to_recordset(${JSON.stringify(dias)}::jsonb) AS x(dia date, slots double precision[])
+        WHERE d.equipamento_id = ${id}::bpchar AND d.dia = x.dia`;
+    } catch (e: any) {
+      this.logger.warn(`Falha ao guardar consumo por meia hora: ${e?.message ?? e}`);
+    }
+  }
+
   /** Medidor da concessionária lido pela SSU (TON-V2 ou A-966): a leitura é um bloco de pulsos. */
-  private async lePulsosSsu(id: string): Promise<boolean> {
+  async lePulsosSsu(id: string): Promise<boolean> {
     const [x] = await this.prisma.$queryRaw<Array<{ ssu: boolean | null }>>`
       SELECT (dados ? 'NSU') AS ssu FROM equipamentos_dados
       WHERE equipamento_id = ${id}::bpchar ORDER BY timestamp_dados DESC LIMIT 1`;
