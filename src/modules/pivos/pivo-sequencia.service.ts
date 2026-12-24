@@ -2072,8 +2072,9 @@ export class PivoSequenciaService implements OnModuleInit {
   }
 
   private async pontos(id: string) {
-    const rows = await this.prisma.$queryRaw<Array<{ id: string; tipo: string; nome: string; ton_id: string | null; bi: number | null; inv: boolean | null }>>`
-      SELECT TRIM(p.id) AS id, p.tipo, p.nome, TRIM(b.ton_id) AS ton_id, b.bi_numero AS bi, b.invertido AS inv
+    const rows = await this.prisma.$queryRaw<Array<{ id: string; tipo: string; nome: string; ton_id: string | null; bi: number | null; inv: boolean | null; tem_bo?: boolean | null }>>`
+      SELECT TRIM(p.id) AS id, p.tipo, p.nome, TRIM(b.ton_id) AS ton_id, b.bi_numero AS bi, b.invertido AS inv,
+        EXISTS (SELECT 1 FROM ton_bo o WHERE o.equipamento_ponto_id = p.id AND o.deleted_at IS NULL AND o.ativo) AS tem_bo
       FROM equipamento_pontos p
       LEFT JOIN ton_bi b ON b.equipamento_ponto_id = p.id AND b.deleted_at IS NULL AND b.ativo
       WHERE p.equipamento_id = ${id}::bpchar AND p.deleted_at IS NULL AND p.ativo
@@ -2086,6 +2087,9 @@ export class PivoSequenciaService implements OnModuleInit {
     let libera = false;
     for (const r of rows) {
       const n = norm(r.nome);
+      // Comando sem BO ativa na TON não existe de fato (24/12, Pivô 6 da Faz. NS Aparecida: pontos do
+      // padrão criados sem vínculo, só a bomba acompanhada) — não conta, senão a ficha oferecia "Ligar".
+      if (r.tipo === 'comando' && r.tem_bo === false) continue;
       if (r.tipo === 'comando' && /^(?!.*deslig).*ligad/.test(n)) libera = true;
       if (r.tipo === 'status' && PAPEL_MODO_TON.test(n)) {
         if (!modoTon && r.ton_id && r.bi) modoTon = { ton_id: r.ton_id, bi: r.bi, inv: !!r.inv };

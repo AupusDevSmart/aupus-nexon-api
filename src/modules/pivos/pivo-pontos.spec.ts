@@ -4,14 +4,14 @@ import { PivoSequenciaService } from './pivo-sequencia.service';
  * Ligar (bomba), canhão e permissivo como pontos do pivô (docs/IOT-PIVO-LIGAR-BOMBA-CANHAO.md):
  * papéis pelo nome, bomba pelo Ligar/Ligado da Topologia e o canhão que alterna.
  */
-type Ponto = { id: string; tipo: 'comando' | 'status'; nome: string; ton_id?: string; bi?: number; inv?: boolean };
+type Ponto = { id: string; tipo: 'comando' | 'status'; nome: string; ton_id?: string; bi?: number; inv?: boolean; semBo?: boolean };
 
 function montar(pontos: Ponto[], bos: Record<string, { ton_id: string; bo: number; pulso_ms: number }>, entradas: Record<string, number | null>) {
   const prisma = {
     $queryRaw: jest.fn(async (strings: TemplateStringsArray, ...vals: unknown[]) => {
       const sql = strings.join('?');
       if (sql.includes('FROM equipamento_pontos')) {
-        return pontos.map((p) => ({ id: p.id, tipo: p.tipo, nome: p.nome, ton_id: p.ton_id ?? null, bi: p.bi ?? null, inv: p.inv ?? false }));
+        return pontos.map((p) => ({ id: p.id, tipo: p.tipo, nome: p.nome, ton_id: p.ton_id ?? null, bi: p.bi ?? null, inv: p.inv ?? false, tem_bo: !p.semBo }));
       }
       if (sql.includes('FROM ton_bo')) {
         const m = bos[String(vals[0])];
@@ -55,6 +55,20 @@ describe('pivô: Ligar (bomba), canhão e permissivo como pontos', () => {
     expect(pts.st.canhao).toEqual({ ton_id: 'TON-B', bi: 5, inv: false });
     expect(pts.st.desligado).toEqual({ ton_id: 'TON-B', bi: 3, inv: false });
     expect(pts.st.permissivo).toEqual({ ton_id: 'TON-B', bi: 4, inv: false });
+  });
+
+  it('comando sem BO ativa na TON não conta (pontos do padrão sem vínculo, só a bomba acompanhada)', async () => {
+    const semBo: Ponto[] = [
+      { id: 'x-dir', tipo: 'comando', nome: 'Girar_direita', semBo: true },
+      { id: 'x-esq', tipo: 'comando', nome: 'Girar_esquerda', semBo: true },
+      { id: 'x-bomba', tipo: 'comando', nome: 'Bombeamento', semBo: true },
+      { id: 'x-lib', tipo: 'comando', nome: 'Pivo_ligado', semBo: true },
+      { id: 'x-canhao', tipo: 'comando', nome: 'Canhao' },
+    ];
+    const { svc } = montar(semBo, {}, {});
+    const pts = await svc.pontos('PIV');
+    expect(pts.cmd).toEqual({ canhao: 'x-canhao' });
+    expect(pts.libera).toBe(false);
   });
 
   it('pontos do padrão: Bombeamento = ligar, Valvula = valvula, Pressao_ok = pressão', async () => {
