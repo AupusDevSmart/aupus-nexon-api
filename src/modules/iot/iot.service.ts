@@ -306,11 +306,12 @@ export class IoTService {
    */
   private async resumoHojeDoPm(pmId: string) {
     try {
-      const rows = await this.prisma.$queryRaw<Array<{ fp_min: number | null; pt_max_kw: number | null; leituras: bigint }>>`
+      const rows = await this.prisma.$queryRaw<Array<{ fp_min: number | null; pt_max_kw: number | null; corrente_max_a: number | null; leituras: bigint }>>`
         WITH d AS (
           SELECT NULLIF(dados->>'Pt', '')::numeric AS pt,
                  NULLIF(dados->>'Qt', '')::numeric AS qt,
-                 NULLIF(dados->>'St', '')::numeric AS st
+                 NULLIF(dados->>'St', '')::numeric AS st,
+                 GREATEST(NULLIF(dados->>'Ia', '')::numeric, NULLIF(dados->>'Ib', '')::numeric, NULLIF(dados->>'Ic', '')::numeric) AS i
           FROM equipamentos_dados
           WHERE equipamento_id = ${pmId}::bpchar
             AND created_at >= (date_trunc('day', now() AT TIME ZONE 'America/Sao_Paulo') + interval '3 hours')
@@ -321,12 +322,15 @@ export class IoTService {
         )
         SELECT (SELECT fp FROM pior) AS fp_min,
                MAX(pt) / 1000.0 AS pt_max_kw,
+               -- NEXON-256: maior corrente de fase do dia (acima de 10 kA é leitura corrompida)
+               (MAX(i) FILTER (WHERE i < 10000))::float8 AS corrente_max_a,
                COUNT(*) AS leituras
         FROM d`;
       const r = rows[0];
       return {
         fp_min: r?.fp_min != null ? Number(r.fp_min) : null,
         pt_max_kw: r?.pt_max_kw != null ? Number(r.pt_max_kw) : null,
+        corrente_max_a: r?.corrente_max_a != null ? Number(r.corrente_max_a) : null,
         leituras: Number(r?.leituras ?? 0),
       };
     } catch (e) {

@@ -18,6 +18,7 @@ import { SsuMedidorService, type PeriodoSsu } from './services/ssu-medidor.servi
 import { FluxoEnergiaService } from './services/fluxo-energia.service';
 import type { PeriodoFluxo } from './services/fluxo-energia';
 import { diaLocal, diasEntre, somarDias } from './services/agregado-diario';
+import { intervaloDoCusto, type PeriodoCusto } from './services/custos-horario';
 import { EquipamentoDadosQueryDto } from './dto/equipamento-dados-query.dto';
 import { CustosEnergiaQueryDto, PeriodoTipo } from './dto/custos-energia-query.dto';
 import { UpsertConfiguracaoCustoDto } from './dto/configuracao-custo.dto';
@@ -532,6 +533,35 @@ export class EquipamentosDadosController {
 
     // Montar response DTO
     return this.montarResponseCustos(resultado, query, dataInicio, dataFim);
+  }
+
+  /**
+   * GET /equipamentos-dados/:id/custos-horario?periodo=dia|mes|ano&data=YYYY-MM-DD (default: hoje em Brasília)
+   * «Custos por horário» do disjuntor só com medição (NEXON-256): kWh, tarifa com impostos e R$ por posto,
+   * do consumo integrado da potência (a mesma base de `/fluxo`). Mês e ano vão até hoje.
+   */
+  @Get(':id/custos-horario')
+  async getCustosHorario(
+    @Param('id') id: string,
+    @Query('periodo') periodo?: string,
+    @Query('data') data?: string,
+    @CurrentUser() user?: any,
+  ) {
+    const p = (periodo || 'dia') as PeriodoCusto;
+    if (!['dia', 'mes', 'ano'].includes(p)) throw new BadRequestException('Período inválido: use dia, mes ou ano');
+    const hoje = diaLocal(new Date());
+    const dia = data || hoje;
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(dia) || dia < '2020-01-01' || dia > hoje || Number.isNaN(Date.parse(`${dia}T00:00:00Z`))) {
+      throw new BadRequestException('Data inválida: use AAAA-MM-DD, até hoje');
+    }
+    await this.assertVerValores(id, user);
+    const eqId = id.trim();
+    if (await this.agregadoDiario.lePulsosSsu(eqId)) {
+      throw new BadRequestException('Medidor da concessionária: use a ficha do medidor para os custos.');
+    }
+    const { inicio, fim } = intervaloDoCusto(p, dia, hoje);
+    const dias = await this.agregadoDiario.consumoMeiaHora(eqId, inicio, fim);
+    return { equipamento_id: eqId, periodo: p, inicio, fim: somarDias(fim, -1), ...(await this.custosService.custosPorHorario(eqId, dias)) };
   }
 
   /**

@@ -5,6 +5,7 @@ import {
 } from '@nestjs/common';
 import { PrismaService } from '@/core';
 import { ClassificacaoHorariosService } from './classificacao-horarios.service';
+import { instanteDoSlot, type ConsumoMeiaHoraDia } from './custos-horario';
 import { ConfiguracaoCustoService, ConfiguracaoCustoData } from './configuracao-custo.service';
 import {
   TipoHorario,
@@ -138,6 +139,65 @@ export class CalculoCustosService {
       periodo_tipo: periodo,
       tributos,
       tarifa_fonte: tarifaFonte,
+      ...(aviso ? { aviso } : {}),
+    };
+  }
+
+  /**
+   * «Custos por horário» (NEXON-256): classifica o consumo de cada meia hora local e aplica a mesma tarifa
+   * com impostos de `calcularCustos`. O desconto do irrigante, quando a unidade tem, entra em Reservado.
+   * Sem tarifa cadastrada, tarifa e custo vêm null (nunca R$ 0,00) e `aviso` diz o motivo.
+   */
+  async custosPorHorario(equipamentoId: string, dias: ConsumoMeiaHoraDia[]) {
+    const { unidade, tarifas: daConcessionaria, horarios } = await this.buscarDadosUnidadeETarifas(equipamentoId);
+    const config = await this.configuracaoCustoService.buscarOuDefault(equipamentoId);
+    const tarifas = config.usa_tarifa_personalizada ? this.aplicarTarifaPersonalizada(daConcessionaria, config) : daConcessionaria;
+    const aviso = this.detectarTarifaFaltando(unidade, tarifas)?.replace(' Custos exibidos com tarifa zerada.', '');
+
+    const vazia = (): AgregacaoEnergia => ({
+      energia_ponta_kwh: 0, energia_fora_ponta_kwh: 0, energia_reservado_kwh: 0, energia_irrigante_kwh: 0,
+      energia_total_kwh: 0, demanda_maxima_kw: 0, num_leituras: 0,
+    });
+    const campo = {
+      [TipoHorario.PONTA]: 'energia_ponta_kwh',
+      [TipoHorario.FORA_PONTA]: 'energia_fora_ponta_kwh',
+      [TipoHorario.RESERVADO]: 'energia_reservado_kwh',
+      [TipoHorario.IRRIGANTE]: 'energia_irrigante_kwh',
+    } as const;
+    const custear = (a: AgregacaoEnergia) => this.calcularCustosPorCategoria(a, unidade, tarifas, false, config);
+
+    const ag = vazia();
+    for (const { dia, slots } of dias) {
+      slots.forEach((kwh, slot) => {
+        if (!(kwh > 0)) return;
+        ag[campo[this.classificacaoService.classificar(instanteDoSlot(dia, slot), unidade, tarifas, horarios).tipo]] += kwh;
+        ag.energia_total_kwh += kwh;
+      });
+    }
+    const custos = custear(ag);
+    // Posto sem consumo ainda mostra a sua tarifa: o custo de 1 kWh nele.
+    const de1kWh = (tipo: TipoHorario) => custear({ ...vazia(), [campo[tipo]]: 1, energia_total_kwh: 1 }).custo_total;
+    const linha = (posto: 'ponta' | 'fora_ponta' | 'reservado' | 'unico', tipo: TipoHorario, kwh: number, custo: number) => ({
+      posto, kwh, tarifa: aviso ? null : kwh > 0 ? custo / kwh : de1kWh(tipo), custo: aviso ? null : custo,
+    });
+
+    const reservadoKwh = ag.energia_reservado_kwh + ag.energia_irrigante_kwh;
+    const reservadoRs = custos.custo_reservado + custos.custo_irrigante;
+    // Janela de reservado com início igual ao fim = concessionária sem horário reservado.
+    const temReservado = horarios.hora_inicio_irrigante_decimal !== horarios.hora_fim_irrigante;
+    const linhas = unidade.grupo === 'A'
+      ? [
+          linha('ponta', TipoHorario.PONTA, ag.energia_ponta_kwh, custos.custo_ponta),
+          linha('fora_ponta', TipoHorario.FORA_PONTA, ag.energia_fora_ponta_kwh, custos.custo_fora_ponta),
+          ...(temReservado || reservadoKwh > 0
+            ? [linha('reservado', unidade.irrigante ? TipoHorario.IRRIGANTE : TipoHorario.RESERVADO, reservadoKwh, reservadoRs)]
+            : []),
+        ]
+      : [linha('unico', TipoHorario.FORA_PONTA, ag.energia_total_kwh, custos.custo_total)];
+    return {
+      energia_kwh: ag.energia_total_kwh,
+      custo_total: aviso ? null : custos.custo_total,
+      linhas,
       ...(aviso ? { aviso } : {}),
     };
   }
