@@ -258,11 +258,11 @@ export function horasLigadoDesde(rows: LinhaSeq[], desde: Date, agora: Date, lig
   return h1(intervalosLigado(rows, agora, ligadoAgora).reduce((a, i) => a + Math.max(0, i.fim - Math.max(i.ini, d)), 0));
 }
 
-/** Última irrigação (em curso ou a última que terminou): horas e se está em curso. */
-export function ultimaIrrigacao(rows: LinhaSeq[], agora: Date, ligadoAgora = true): { horas: number; em_curso: boolean } | null {
+/** Última irrigação (em curso ou a última que terminou): horas, se está em curso e a janela (custos, NEXON-257). */
+export function ultimaIrrigacao(rows: LinhaSeq[], agora: Date, ligadoAgora = true): { horas: number; em_curso: boolean; inicio: string; fim: string } | null {
   const v = intervalosLigado(rows, agora, ligadoAgora);
   const u = v[v.length - 1];
-  return u ? { horas: h1(u.fim - u.ini), em_curso: u.aberto } : null;
+  return u ? { horas: h1(u.fim - u.ini), em_curso: u.aberto, inicio: new Date(u.ini).toISOString(), fim: new Date(u.fim).toISOString() } : null;
 }
 
 /** 1º dia do mês corrente, 00:00 em São Paulo. */

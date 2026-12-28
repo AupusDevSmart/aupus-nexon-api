@@ -77,6 +77,6 @@ describe('horímetro do mês e da irrigação (12/11)', () => {
     expect(mes.toISOString()).toBe('2026-11-01T03:00:00.000Z');
     // 01/11 03:00 → 05:00 UTC = 2 h + 40 min
     expect(horasLigadoDesde(rows, mes, t(13, 12), false)).toBeCloseTo(2 + 40 / 60, 3);
-    expect(ultimaIrrigacao(rows, t(13, 12), false)).toEqual({ horas: 0.6667, em_curso: false });
+    expect(ultimaIrrigacao(rows, t(13, 12), false)).toMatchObject({ horas: 0.6667, em_curso: false });
   });
 });

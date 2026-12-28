@@ -56,6 +56,13 @@ export class PivosController {
     return this.sequencia.estado(id, user);
   }
 
+  @Post(':id/consultar')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Pergunta o estado à TON na hora (ao abrir a ficha) e devolve o mesmo corpo de /estado + `consulta.respondeu`. Só leitura; até ~20 s pelo LoRa' })
+  consultar(@Param('id') id: string, @CurrentUser() user?: any, @Cliente() cliente?: ClienteInfo) {
+    return this.sequencia.consultar(id, user, cliente);
+  }
+
   @Post(':id/acionar')
   @HttpCode(HttpStatus.OK)
   @Permissions('equipamentos.acionar_ponto')

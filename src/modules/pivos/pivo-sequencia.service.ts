@@ -6,7 +6,9 @@ import { capacidades, MSG_SOMENTE_LEITURA, papelCanonico } from '../../core/modu
 import { EquipamentosCmdService } from '../equipamentos-cmd/equipamentos-cmd.service';
 import { FUSO_OPERACAO, JanelaComAtivo, janelaValida, momentoEmSaoPaulo } from '../../shared/util/janela-horario';
 import { anguloDoEncoder, brutoDoEncoder, parametrosEncoder } from './pivo-posicao.util';
-import { PivoTonService, TXT_FALHA, comandoCanhao } from './pivo-ton.service';
+import { PivoTonService, TXT_FALHA, comandoCanhao, idCurto } from './pivo-ton.service';
+import { situacaoDoPivo } from './pivo-situacao.util';
+import { deviceVinculado } from '../../core/modules/equipamentos/services/leitura-vinculada';
 import { calibracaoVigente } from './pivo-calibracao.repo';
 import { FaixaCanhao, normalizarFaixasCanhao, dentroDaPonta, duracaoParadaMs, horasLigado, horasLigadoDesde, inicioDoMesSP, ultimaIrrigacao, fmtPercentual, Irrigacao, leituraMaisAntiga, mudancasConfig, normalizarIrrigacao, normalizarPercentual, OrigemSequencia, percentualDaLamina, resumoIrrigacao } from './pivo-automacao.util';
 
@@ -81,6 +83,8 @@ export interface AcionarOpts {
 const BOMBA_DESLIGADA_SUSTENTADA_MS = 60_000;
 /** Descanso entre a parada confirmada e a nova partida no reinício (bomba e painel assentam). */
 const PAUSA_REINICIO_S = 10;
+/** Corrente média acima disto = motor da bomba girando (o medidor em vazio lê ~0 A). */
+const CORRENTE_BOMBA_A = 5;
 
 interface Passo { t: string; etapa: string; msg: string; ok: boolean | null }
 type Autor = ScopedUser & { nome?: string };
@@ -212,11 +216,12 @@ export class PivoSequenciaService implements OnModuleInit {
     if (this.vigiando || !this.ton || process.env.PIVO_VIGIA === 'off') return;
     this.vigiando = true;
     try {
-      const rows = await this.prisma.$queryRaw<Array<{ id: string; acao: string; status: string; irrigacao: any }>>`
-        SELECT DISTINCT ON (equipamento_id) TRIM(equipamento_id) AS id, acao, status, irrigacao
+      const rows = await this.prisma.$queryRaw<Array<{ id: string; seq_id: string; acao: string; status: string; irrigacao: any }>>`
+        SELECT DISTINCT ON (equipamento_id) TRIM(equipamento_id) AS id, TRIM(id) AS seq_id, acao, status, irrigacao
         FROM pivo_sequencias WHERE status NOT IN ('agendada', 'cancelada') AND created_at > now() - interval '3 days'
         ORDER BY equipamento_id, created_at DESC`.catch(() => []);
       for (const r of rows) {
+        if (r.acao !== 'desligar' && r.status === 'falhou' && !this.rodando.has(r.id)) { await this.retomarFalhaEnganada(r); continue; }
         // executando: o acompanhamento da partida já pergunta; desligar/sem TON: nada a vigiar.
         if (r.acao === 'desligar' || r.status !== 'concluida' || !r.irrigacao?.naTon || this.rodando.has(r.id)) continue;
         const pts = await this.pontos(r.id).catch(() => null);
@@ -233,6 +238,26 @@ export class PivoSequenciaService implements OnModuleInit {
     } finally {
       this.vigiando = false;
     }
+  }
+  /**
+   * Partida dada como falha com a TON irrigando ESTA ordem (24/12/2026, Pivô 11: 37 min ligado como «falhou»):
+   * a irrigação volta a contar (ficha, horímetro, custo e parada) e a correção fica na trilha do pivô.
+   */
+  private async retomarFalhaEnganada(r: { id: string; seq_id: string }) {
+    const pts = await this.pontos(r.id).catch(() => null);
+    const ton = pts ? await this.tonLocal(pts).catch(() => null) : null;
+    if (!ton || ton.e !== 2 || ton.o !== idCurto(r.seq_id) || !this.recente(ton.quadro_em)) return;
+    const txt = 'A TON está irrigando esta ordem: a falha era um status antigo que chegou atrasado pelo rádio';
+    const passo = [{ t: new Date().toISOString(), etapa: 'ton', msg: txt, ok: true }];
+    const n = await this.prisma.$executeRaw`
+      UPDATE pivo_sequencias SET status = 'concluida', erro = NULL,
+        passos = COALESCE(passos, '[]'::jsonb) || ${JSON.stringify(passo)}::jsonb,
+        irrigacao = CASE WHEN irrigacao IS NULL THEN NULL ELSE irrigacao || '{"naTon": true}'::jsonb END
+      WHERE id = ${r.seq_id}::bpchar AND status = 'falhou'`.catch(() => 0);
+    if (n) await this.trilha(r.id, txt, null, 'manual', 'WARN').catch(() => undefined);
+  }
+  private recente(em: Date | string | null | undefined, ms = PivoSequenciaService.TON_RECENTE_MS): boolean {
+    return !!em && Date.now() - new Date(em).getTime() < ms;
   }
   /** sequências em execução neste processo: pivoId → flag de cancelamento */
   // finalizando = sequência já concluída, só esperando o ack de limpeza (perc off)
@@ -651,6 +676,18 @@ export class PivoSequenciaService implements OnModuleInit {
     const ativa = await this.irrigacaoAtiva(id);
     const lidoEm = await this.lidoEmPivo(pts);
     const tonLocal = await this.tonLocal(pts).catch(() => null);
+    const entradas = { pressao: await this.lerStatus(pts.st.pressao), tensao: await this.lerStatus(pts.st.tensao), alinhamento: await this.lerStatus(pts.st.seguranca) };
+    // O quadro da TON traz as entradas (já com a polaridade) junto da etapa e das saídas (NEXON-257): mais novo
+    // que as BIs publicadas, vale ele.
+    if (tonLocal?.quadro_em && (!lidoEm || tonLocal.quadro_em.getTime() > new Date(lidoEm).getTime())) {
+      const bit = (n: number): 0 | 1 => ((tonLocal.bi >> n) & 1) as 0 | 1;
+      if (pts.st.direita) st.direita = bit(2);
+      if (pts.st.esquerda) st.esquerda = bit(3);
+      if (pts.st.desligado && (st.direita === 1 || st.esquerda === 1)) st.desligado = 0;
+      if (pts.st.pressao) entradas.pressao = bit(0);
+      if (pts.st.tensao) entradas.tensao = bit(1);
+      if (pts.st.seguranca) entradas.alinhamento = bit(4);
+    }
     // Partida entregue à TON (11/12/2026): pelo LoRa as entradas e o status da TON podem demorar (ou não
     // chegar) — as BIs de giro lidas ANTES da partida dizem "parado" e a ficha mostrava Parado com o pivô
     // ligado. Sem nada mais novo que a partida, vale o que a TON aceitou (presumido, com aviso na tela).
@@ -688,11 +725,39 @@ export class PivoSequenciaService implements OnModuleInit {
         st.direita = 0; st.esquerda = 0; st.desligado = 1;
         statusPresumido = !tonParada;
       }
+    } else if (!ativa && tonLocal?.e === 2 && this.recente(tonLocal.em) && st.direita !== 1 && st.esquerda !== 1
+      && !(seq[0]?.acao === 'desligar' && new Date(seq[0].finished_at ?? seq[0].created_at).getTime() > tonLocal.em.getTime())) {
+      // A TON diz «girando» e o NexON não tem irrigação registrada (24/12/2026, Pivô 11: partida marcada como
+      // falha, ficha em «Parado» por 37 min com 284 A na bomba). Quem manda é a TON.
+      const esq = seq[0]?.acao === 'girar_esquerda' || (seq[0]?.acao !== 'girar_direita' && tonLocal.d === 'E');
+      st.direita = esq ? 0 : 1; st.esquerda = esq ? 1 : 0; st.desligado = 0;
+      this.avisarDivergencia(id, lidoEm, tonLocal.em, 'TON girando sem irrigação registrada no NexON — vale a TON');
     }
+    const comandos = { direita: !!pts.cmd.direita, esquerda: !!pts.cmd.esquerda };
+    const remoto = { tem: !!pts.st.remoto, valor: await this.lerStatus(pts.st.remoto) };
+    const emUsoPor = cfg.bombeamento ? await this.bombaEmUsoPor(id, cfg.bombeamento) : null;
+    const corrente = cfg.bombeamento ? await this.correnteDaBomba(id) : null;
+    const cfgAtiva = ativa?.irrigacao?.config ?? null;
+    const noticias = [lidoEm, tonLocal?.em].filter(Boolean).map((x) => new Date(x as Date).getTime());
+    const s0 = seq[0];
+    const situacao = situacaoDoPivo({
+      agora: Date.now(), status: st, presumido: statusPresumido,
+      temStatus: !!(pts.st.direita || pts.st.esquerda || pts.st.desligado),
+      lidoEm: noticias.length ? new Date(Math.max(...noticias)) : null,
+      irrigacao: ativa ? { ...(cfgAtiva ?? {}), direcao: cfgAtiva?.direcao ?? (ativa.acao === 'girar_esquerda' ? 'Reverso' : 'Avanço') } : null,
+      ton: tonLocal ? { e: tonLocal.e, bo: tonLocal.bo, pm: tonLocal.pm } : null,
+      sequencia: s0 ? { acao: s0.acao, status: s0.status, erro: s0.erro ?? null, em: new Date(s0.finished_at ?? s0.created_at), ultimoPasso: s0.passos?.at(-1)?.msg ?? null } : null,
+      entradas, libera: !!pts.libera, remoto,
+      // Rodando de fato: a BI de confirmação OU corrente no medidor da bomba (NEXON-201).
+      bombaLigada: !cfg.bombeamento ? null : bomba?.ligada === 1 || (corrente ?? 0) > CORRENTE_BOMBA_A ? true : bomba?.ligada == null && corrente == null ? null : false,
+      emUsoPor, retomaPonta: pausa?.fim ?? null, agendada: !!agendada[0],
+      comandaGiro: comandos.direita || comandos.esquerda,
+    });
     return {
+      situacao,
       pivo: {
         // Saídas mantidas: desligar = baixar as BOs de giro (não precisa do ponto Desligar)
-        comandos: { direita: !!pts.cmd.direita, esquerda: !!pts.cmd.esquerda, desligar: !!pts.cmd.desligar || (cfg.sequencia.comandos_mantidos && !!(pts.cmd.direita || pts.cmd.esquerda)), percentimetro: !!pts.cmd.percentimetro,
+        comandos: { ...comandos, desligar: !!pts.cmd.desligar || (cfg.sequencia.comandos_mantidos && !!(pts.cmd.direita || pts.cmd.esquerda)), percentimetro: !!pts.cmd.percentimetro,
           // Dá para ligar PARADO (água sem girar): pelo percentímetro em 0 % ou, sem o ponto, só com a bomba (NEXON-98)
           parado: !!(await this.boDoPonto(pts.cmd.percentimetro)) || (!!cfg.bombeamento && !!cfg.bombeamento.bi_confirma),
           libera: !!pts.libera },
@@ -702,7 +767,7 @@ export class PivoSequenciaService implements OnModuleInit {
         canhao: { comando: !!pts.cmd.canhao, tem_status: !!pts.st.canhao, ligado: await this.canhaoLigado(pts) },
         permissivo: await this.lerStatus(pts.st.permissivo),
         // Pressão OK (BI01) e Tensão OK (BI02), já com a polaridade: 1 = ok, 0 = falta, null = sem ponto/leitura
-        entradas: { pressao: await this.lerStatus(pts.st.pressao), tensao: await this.lerStatus(pts.st.tensao), alinhamento: await this.lerStatus(pts.st.seguranca) },
+        entradas,
         // Horímetro: horas com o pivô LIGADO (do ligar confirmado até o desligar), pelo histórico do NexON:
         // total (desde horimetro_desde + base), do mês corrente e da irrigação atual/última
         ...(await this.horimetro(id, !!ativa).catch(() => ({ horimetro_h: null, horimetro_mes_h: null, irrigacao_h: null }))),
@@ -712,7 +777,7 @@ export class PivoSequenciaService implements OnModuleInit {
         // Chave seletora em modo TON (NEXON-103): null = sem leitura; tem_modo_ton false = pivô sem a chave
         tem_modo_ton: !!pts.modoTon,
         // Chave Local/Remoto (BI07): valor 1 = REMOTO (TON comanda), 0 = LOCAL (TON não liga), null = sem leitura
-        remoto: { tem: !!pts.st.remoto, valor: await this.lerStatus(pts.st.remoto) },
+        remoto,
         modo_ton: await this.lerStatus(pts.modoTon ?? undefined),
         // Sequência na TON (Fase 3): estado/passo/falha/ângulo como a TON reportou (null = TON sem sequência local)
         ton_local: tonLocal,
@@ -732,9 +797,39 @@ export class PivoSequenciaService implements OnModuleInit {
         ultima: ultima[0]?.irrigacao ?? null,
         agendada: agendada[0] ? { id: agendada[0].id, acao: agendada[0].acao, irrigacao: agendada[0].irrigacao, inicio_em: agendada[0].inicio_em } : null,
         pausada_ponta: pausa ? { retoma_as: pausa.fim } : null,
-        bomba_em_uso_por: cfg.bombeamento ? await this.bombaEmUsoPor(id, cfg.bombeamento) : null,
+        bomba_em_uso_por: emUsoPor,
       },
     };
+  }
+
+  /**
+   * Consulta imediata à TON e o estado que ela devolveu (NEXON-257, ao abrir a ficha). `consulta.respondeu`:
+   * true/false; null = pivô sem TON para perguntar, ou com uma sequência em andamento (ela já pergunta).
+   */
+  async consultar(pivoId: string, user?: Autor, cliente?: ClienteInfo) {
+    const id = await this.assertPivo(pivoId, user);
+    const pts = await this.pontos(id);
+    const m = this.ton && !this.rodando.has(id) ? await this.boDoPonto(pts.cmd.direita ?? pts.cmd.esquerda) : null;
+    const respondeu = m ? await this.ton!.consultar(id, m.ton_id, user, cliente) : null;
+    return { ...(await this.estado(id, user)), consulta: { respondeu } };
+  }
+
+  /** Medidor vinculado a cada pivô (muda só no diagrama IoT): guardado por 5 min. */
+  private readonly medidorDaBomba = new Map<string, { id: string | null; em: number }>();
+  /** Corrente média da bomba no medidor vinculado, com leitura de até 5 min; null = sem medidor ou sem leitura. */
+  private async correnteDaBomba(id: string): Promise<number | null> {
+    let m = this.medidorDaBomba.get(id);
+    if (!m || Date.now() - m.em > 5 * 60_000) {
+      m = { id: await deviceVinculado(this.prisma, id).catch(() => null), em: Date.now() };
+      this.medidorDaBomba.set(id, m);
+    }
+    if (!m.id) return null;
+    const rows = await this.prisma.$queryRaw<Array<{ dados: any; ts: Date }>>`
+      SELECT dados, timestamp_dados AS ts FROM equipamentos_dados WHERE equipamento_id = ${m.id}::bpchar
+      ORDER BY timestamp_dados DESC LIMIT 1`.catch(() => []);
+    if (!rows[0] || !this.recente(rows[0].ts)) return null;
+    const v = ['Ia', 'Ib', 'Ic'].map((k) => Number(rows[0].dados?.[k] ?? NaN)).filter(Number.isFinite);
+    return v.length ? v.reduce((a, c) => a + c, 0) / v.length : null;
   }
 
   // ------------------------------------------------------------------ acionar
@@ -982,6 +1077,12 @@ export class PivoSequenciaService implements OnModuleInit {
     return ult[0]?.acao === 'desligar' && ult[0]?.status === 'concluida' && !!ult[0]?.fim && new Date(ult[0].fim).getTime() > lido;
   }
 
+  /** A TON, com notícia recente, diz que a sequência está ligada (partindo ou girando). */
+  private async girandoNaTon(pts: object): Promise<boolean> {
+    const ton = await this.tonLocal(pts as Parameters<PivoSequenciaService['tonLocal']>[0]).catch(() => null);
+    return !!ton && ton.e !== 0 && this.recente(ton.em);
+  }
+
   /** null = pode ligar; senão o motivo da recusa. */
   private async travaLigar(id: string, pts: { st: Partial<Record<string, { ton_id: string; bi: number; inv: boolean }>>; cmd: Partial<Record<PapelComando, string>> }): Promise<string | null> {
     const rem = await this.travaRemoto(pts);
@@ -1014,7 +1115,7 @@ export class PivoSequenciaService implements OnModuleInit {
     if (t.estado === 'parado' || t.estado === 'sem_status') {
       const at = await this.irrigacaoAtiva(id);
       // parado pelo status só conta como ligado se estiver irrigando parado (só a bomba)
-      if (t.estado === 'parado' ? !at?.irrigacao?.config?.semGiro : !at) return 'O pivô não está ligado. Use Ligar.';
+      if ((t.estado === 'parado' ? !at?.irrigacao?.config?.semGiro : !at) && !(await this.girandoNaTon(pts))) return 'O pivô não está ligado. Use Ligar.';
     }
     return null;
   }
@@ -1034,6 +1135,8 @@ export class PivoSequenciaService implements OnModuleInit {
     // Irrigando parado sem BI da bomba: o status diz "parado", mas a irrigação está em curso.
     if (await this.irrigacaoAtiva(id)) return null;
     const t = await this.estadoTrava(pts);
+    // A TON com a sequência ligada desmente as entradas atrasadas pelo rádio (24/12/2026, Pivô 11): nunca recusar a parada.
+    if (t.estado === 'parado' && (await this.girandoNaTon(pts))) return null;
     return t.estado === 'parado' ? 'O pivô já está desligado.' : null;
   }
 
@@ -1300,7 +1403,7 @@ export class PivoSequenciaService implements OnModuleInit {
    * girar_* concluída) até o próximo desligar/ligar registrado (desligar do operador, parada da
    * TON, ponta…). Conta o tempo inteiro ligado, inclusive o tempo parado do ciclo do percentímetro.
    */
-  async horimetro(id: string, ligadoAgora = true): Promise<{ horimetro_h: number; horimetro_mes_h: number; irrigacao_h: { horas: number; em_curso: boolean } | null }> {
+  async horimetro(id: string, ligadoAgora = true): Promise<{ horimetro_h: number; horimetro_mes_h: number; irrigacao_h: ReturnType<typeof ultimaIrrigacao> }> {
     // pivo_config.parametros: horimetro_desde (ISO; antes disso não conta) + horimetro_base_h (horas iniciais,
     // ex.: o que o horímetro do painel marcava quando o NexON começou a contar)
     const cfg = await this.prisma.$queryRaw<Array<{ desde: string | null; base: string | null }>>`

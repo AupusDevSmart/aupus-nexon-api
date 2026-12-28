@@ -797,3 +797,77 @@ describe('pivô: data do estado só pela TON do giro', () => {
     expect(agora - new Date(lido).getTime()).toBe(200_000);
   });
 });
+
+// NEXON-257 (Pivo 11, 24/12/2026): Ligar aceito, partida marcada como «falhou» por um status velho e as entradas
+// atrasadas pelo rádio. A TON irrigava e a ficha dizia «Parado» com o botão Ligar por 37 min.
+describe('estado do pivô: a TON irrigando manda sobre a sequência que falhou', () => {
+  const PTS: Ponto[] = [
+    { id: 'p-dir', tipo: 'comando', nome: 'Girar_direita' },
+    { id: 'p-esq', tipo: 'comando', nome: 'Girar_esquerda' },
+    { id: 's-dir', tipo: 'status', nome: 'Girando_direita', ton_id: 'T', bi: 3 },
+    { id: 's-esq', tipo: 'status', nome: 'Girando_esquerda', ton_id: 'T', bi: 4 },
+    { id: 's-pre', tipo: 'status', nome: 'Pressao_ok', ton_id: 'T', bi: 1 },
+    { id: 's-rem', tipo: 'status', nome: 'Remoto', ton_id: 'T', bi: 7 },
+  ];
+  const BOS = { 'p-dir': { ton_id: 'T', bo: 3, pulso_ms: 0 }, 'p-esq': { ton_id: 'T', bo: 4, pulso_ms: 0 } };
+  const SEQ_ID = 'SEQ0000000000000000PIVO11A';
+  const falhou = { id: SEQ_ID, seq_id: SEQ_ID, acao: 'girar_direita', status: 'falhou', erro: 'Falha na TON: Queda de pressão (BI01)', passos: [], created_at: new Date(Date.now() - 600_000), finished_at: new Date(Date.now() - 590_000), irrigacao: null };
+  const ton = (x: object = {}) => ({ e: 2, bi: 0b000111, bo: 0b000101, pm: 500, d: 'D', o: SEQ_ID.slice(-8).toLowerCase(), em: new Date(), quadro_em: new Date(), ...x });
+
+  function pivo(status: object | null, ultima: any = falhou, entradas: Record<string, number> = { 'T:1': 0, 'T:3': 0, 'T:4': 0, 'T:7': 1 }) {
+    const m = montar(PTS, BOS, entradas);
+    const q = m.svc.prisma.$queryRaw;
+    m.svc.prisma.$queryRaw = jest.fn(async (s: TemplateStringsArray, ...v: unknown[]) => {
+      const sql = s.join('?');
+      if (sql.includes('DISTINCT ON (equipamento_id)')) return [{ ...ultima, id: 'PIV' }];
+      if (sql.includes('FROM pivo_sequencias') && sql.includes("status NOT IN ('agendada', 'cancelada')") && sql.includes('LIMIT 1')) return ultima ? [ultima] : [];
+      if (sql.includes('count(*)')) return [{ n: 0 }];
+      return q(s, ...v);
+    });
+    m.svc.prisma.$executeRaw = jest.fn(async () => 1);
+    m.svc.cmd.lerEntradaTon = jest.fn(async (t: string, bi: number) => ({ valor: entradas[`${t}:${bi}`] ?? null, updated_at: new Date(Date.now() - 200_000) }));
+    m.svc.ton = { statusDaTon: () => status, encoderDaTon: () => null, ligadaNaTon: () => (status as any)?.e === 2, consultar: jest.fn(async () => true), lerEstadoPeloAck: jest.fn() };
+    m.svc.assertPivo = async () => 'PIV';
+    m.svc.lerConfig = async () => ({ bombeamento: null, bomba_de: null, sequencia: {} });
+    m.svc.trilha = jest.fn(async () => undefined);
+    return m;
+  }
+
+  it('quadro da TON (entradas + saídas) mais novo que as entradas publicadas: irrigando, com um botão só', async () => {
+    const r = await pivo(ton()).svc.estado('PIV');
+    expect(r.situacao).toMatchObject({ estado: 'operando', origem: 'nexon', sentido: 'direita', com_agua: true, texto: 'Irrigando · Direita · 50% · Molhado', botao: { acao: 'desligar_modificar', ativo: true } });
+    expect(r.pivo.status.direita).toBe(1);
+  });
+  it('só a resposta do «pivo status» (sem entradas): a etapa «girando» já basta', async () => {
+    const r = await pivo(ton({ quadro_em: null, bi: 0, bo: 0 })).svc.estado('PIV');
+    expect(r.situacao).toMatchObject({ estado: 'operando', sentido: 'direita' });
+  });
+  it('TON parada: segue «Parado», com a última partida na linha de baixo', async () => {
+    const r = await pivo(ton({ e: 0, bi: 0b10, bo: 0 })).svc.estado('PIV');
+    expect(r.situacao).toMatchObject({ estado: 'parado', texto: 'Parado · Pronto para ligar', botao: { acao: 'ligar', ativo: true } });
+    expect(r.situacao.detalhe).toMatch(/Última partida falhou/);
+  });
+  it('Desligar não é recusado como «já está desligado» com a TON girando', async () => {
+    const { svc } = pivo(ton());
+    const pts = await svc.pontos('PIV');
+    expect(await svc.travaDesligar('PIV', pts, { bombeamento: null })).toBeNull();
+    expect(await svc.travaReiniciar('PIV', pts)).toBeNull();
+    const parada = pivo(ton({ e: 0 })).svc;
+    expect(await parada.travaDesligar('PIV', pts, { bombeamento: null })).toMatch(/já está desligado/);
+  });
+  it('a vigia corrige a falha enganada, só da ordem que a TON executa, e registra na trilha', async () => {
+    const certo = pivo(ton()).svc;
+    await certo.vigiarTons();
+    expect(certo.prisma.$executeRaw).toHaveBeenCalledTimes(1);
+    expect(certo.trilha).toHaveBeenCalledWith('PIV', expect.stringMatching(/irrigando esta ordem/), null, 'manual', 'WARN');
+    const outra = pivo(ton({ o: 'zzzzzzzz' })).svc;
+    await outra.vigiarTons();
+    expect(outra.prisma.$executeRaw).not.toHaveBeenCalled();
+  });
+  it('consultar: pergunta à TON do giro e devolve o estado com a resposta', async () => {
+    const { svc } = pivo(ton());
+    expect(await svc.consultar('PIV')).toMatchObject({ consulta: { respondeu: true }, situacao: { estado: 'operando' } });
+    svc.rodando.set('PIV', { seqId: 'x', cancelar: false });
+    expect(await svc.consultar('PIV')).toMatchObject({ consulta: { respondeu: null } });
+  });
+});

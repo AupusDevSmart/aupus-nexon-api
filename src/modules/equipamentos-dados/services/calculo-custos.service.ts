@@ -147,8 +147,9 @@ export class CalculoCustosService {
    * «Custos por horário» (NEXON-256): classifica o consumo de cada meia hora local e aplica a mesma tarifa
    * com impostos de `calcularCustos`. O desconto do irrigante, quando a unidade tem, entra em Reservado.
    * Sem tarifa cadastrada, tarifa e custo vêm null (nunca R$ 0,00) e `aviso` diz o motivo.
+   * `comDetalhe` (planilha do pivô, NEXON-257): uma linha por intervalo com consumo, na tarifa do seu posto.
    */
-  async custosPorHorario(equipamentoId: string, dias: ConsumoMeiaHoraDia[]) {
+  async custosPorHorario(equipamentoId: string, dias: ConsumoMeiaHoraDia[], comDetalhe = false) {
     const { unidade, tarifas: daConcessionaria, horarios } = await this.buscarDadosUnidadeETarifas(equipamentoId);
     const config = await this.configuracaoCustoService.buscarOuDefault(equipamentoId);
     const tarifas = config.usa_tarifa_personalizada ? this.aplicarTarifaPersonalizada(daConcessionaria, config) : daConcessionaria;
@@ -167,11 +168,15 @@ export class CalculoCustosService {
     const custear = (a: AgregacaoEnergia) => this.calcularCustosPorCategoria(a, unidade, tarifas, false, config);
 
     const ag = vazia();
+    const consumos: Array<{ em: string; tipo: TipoHorario; kwh: number }> = [];
     for (const { dia, slots } of dias) {
       slots.forEach((kwh, slot) => {
         if (!(kwh > 0)) return;
-        ag[campo[this.classificacaoService.classificar(instanteDoSlot(dia, slot), unidade, tarifas, horarios).tipo]] += kwh;
+        const em = instanteDoSlot(dia, slot, 1440 / slots.length);
+        const { tipo } = this.classificacaoService.classificar(em, unidade, tarifas, horarios);
+        ag[campo[tipo]] += kwh;
         ag.energia_total_kwh += kwh;
+        if (comDetalhe) consumos.push({ em: em.toISOString().slice(0, 16), tipo, kwh });
       });
     }
     const custos = custear(ag);
@@ -194,10 +199,17 @@ export class CalculoCustosService {
             : []),
         ]
       : [linha('unico', TipoHorario.FORA_PONTA, ag.energia_total_kwh, custos.custo_total)];
+    const postoDe = (tipo: TipoHorario) => (unidade.grupo !== 'A' ? 'unico' : tipo === TipoHorario.PONTA ? 'ponta' : tipo === TipoHorario.FORA_PONTA ? 'fora_ponta' : 'reservado');
+    const tarifaDe = new Map(linhas.map((l) => [l.posto, l.tarifa]));
     return {
       energia_kwh: ag.energia_total_kwh,
       custo_total: aviso ? null : custos.custo_total,
       linhas,
+      // `em` = início do intervalo, hora de Brasília.
+      ...(comDetalhe ? { detalhe: consumos.map(({ em, tipo, kwh }) => {
+        const posto = postoDe(tipo), tarifa = tarifaDe.get(posto) ?? null;
+        return { em, posto, kwh, tarifa, custo: tarifa === null ? null : kwh * tarifa };
+      }) } : {}),
       ...(aviso ? { aviso } : {}),
     };
   }

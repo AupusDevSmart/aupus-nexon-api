@@ -323,6 +323,54 @@ describe('PivoTonService', () => {
     expect(e.fins).toEqual([['falhou', 'Falha na TON: A pressão não subiu no tempo de espera (BI01)']]);
   });
 
+  // 24/12/2026, Pivô 11: a parada anterior (queda de pressão) chegou atrasada pelo rádio DEPOIS do Ligar aceito e a
+  // partida virou "falhou" com o pivô irrigando 37 min.
+  it('ligar: status atrasado da parada anterior não vira falha — pergunta à TON', async () => {
+    const { svc, cmds } = montar(LAB, (c) => (c === 'pivo status' ? 'pivo_st 1 1 600 nenhuma a0' : respostaPadrao(c)));
+    const alvo = (await svc.alvo('PIV'))!;
+    svc.receberStatus('T', ST(0, 0, 3));
+    const e = exec('SEQ00000000000000000000PVXI', 'girar_direita', IRR({ tipo: 'porTempo', minutos: 30 }));
+    setTimeout(() => svc.receberStatus('T', ST(0, 0, 3)), 3200);
+    setTimeout(() => svc.receberStatus('T', ST(2)), 5500);
+    const antes = cmds.filter((c) => c === 'pivo status').length;
+    await svc.executar(e.x as any, alvo);
+    expect(e.fins).toEqual([['concluida', undefined]]);
+    expect(cmds.filter((c) => c === 'pivo status').length).toBeGreaterThan(antes);
+  }, 15_000);
+
+  it('ligar: mesma parada de antes, confirmada pela TON, é falha de verdade', async () => {
+    let ligou = false;
+    const { svc } = montar(LAB, (c) => { if (c.startsWith('pivo ligar')) ligou = true; return c === 'pivo status' && ligou ? 'pivo_st 0 0 0 queda_pressao a0' : respostaPadrao(c); });
+    const alvo = (await svc.alvo('PIV'))!;
+    svc.receberStatus('T', ST(0, 0, 3));
+    const e = exec('SEQ00000000000000000000QPRE', 'girar_direita', IRR({ tipo: 'porTempo', minutos: 30 }));
+    setTimeout(() => svc.receberStatus('T', ST(0, 0, 3)), 3200);
+    await svc.executar(e.x as any, alvo);
+    expect(e.fins).toEqual([['falhou', 'Falha na TON: Queda de pressão (BI01)']]);
+  }, 15_000);
+
+  describe('consulta imediata ao abrir a ficha (NEXON-257)', () => {
+    it('pergunta uma vez só para várias fichas e espera o quadro com entradas e saídas', async () => {
+      const { svc, cmds } = montar(LAB, respostaPadrao);
+      setTimeout(() => svc.receberStatus('T', ST(2, 0, 0, { i: 0b111, bo: 0b100 })), 600);
+      expect(await Promise.all([svc.consultar('PIV', 'T'), svc.consultar('PIV', 'T')])).toEqual([true, true]);
+      expect(cmds.filter((c) => c === 'pivo status')).toHaveLength(1);
+      expect(svc.statusDaTon('T')).toMatchObject({ e: 2, bi: 0b111, bo: 0b100 });
+      expect(svc.statusDaTon('T')!.quadro_em).toBeInstanceOf(Date);
+      expect(await svc.consultar('PIV', 'T')).toBe(true);   // quadro fresco: nem pergunta
+      expect(cmds.filter((c) => c === 'pivo status')).toHaveLength(1);
+    });
+    it('sem resposta: false', async () => {
+      const { svc } = montar(LAB, () => new BadGatewayException({ message: 'lora_no_ack' }));
+      expect(await svc.consultar('PIV', 'T')).toBe(false);
+    });
+    it('o ack traz a etapa, mas não envelhece nem renova as entradas', async () => {
+      const { svc } = montar(LAB, respostaPadrao);
+      await svc.lerEstadoPeloAck('PIV', 'T');
+      expect(svc.statusDaTon('T')!.quadro_em).toBeNull();
+    });
+  });
+
   it('desligar: a TON desliga tudo na hora e confirma no ack', async () => {
     const { svc, cmds } = montar(LAB, respostaPadrao);
     const e = exec('SEQ00000000000000000000EEEE', 'desligar');

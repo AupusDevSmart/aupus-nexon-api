@@ -1,7 +1,7 @@
 import { CalculoCustosService } from './calculo-custos.service';
 import { ClassificacaoHorariosService } from './classificacao-horarios.service';
 import { FeriadosNacionaisService } from './feriados-nacionais.service';
-import { intervaloDoCusto, mesesDoIntervalo, montarMeiasHoras } from './custos-horario';
+import { QUARTOS_HORA, intervaloDoCusto, janelaIso, mesesDoIntervalo, montarMeiasHoras } from './custos-horario';
 
 describe('custos por horário (NEXON-256)', () => {
   it('período: dia, mês e ano até hoje; mês e ano passados inteiros', () => {
@@ -10,6 +10,16 @@ describe('custos por horário (NEXON-256)', () => {
     expect(intervaloDoCusto('mes', '2026-11-10', '2026-12-24')).toEqual({ inicio: '2026-11-01', fim: '2026-12-01' });
     expect(intervaloDoCusto('ano', '2026-12-24', '2026-12-24')).toEqual({ inicio: '2026-01-01', fim: '2026-12-25' });
     expect(intervaloDoCusto('ano', '2025-05-01', '2026-12-24')).toEqual({ inicio: '2025-01-01', fim: '2026-01-01' });
+  });
+
+  it('janela da irrigação: só ISO em UTC, sem futuro e até 31 dias', () => {
+    const agora = new Date('2026-12-24T20:00:00Z');
+    expect(janelaIso('2026-12-24T10:00:00.000Z', '2026-12-24T12:00:00Z', agora)).toEqual({ inicio: new Date('2026-12-24T10:00:00Z'), fim: new Date('2026-12-24T12:00:00Z') });
+    expect(janelaIso('2026-12-24T10:00:00Z', undefined, agora)!.fim).toEqual(agora);
+    expect(janelaIso('2026-12-24T10:00:00Z', '2027-01-01T00:00:00Z', agora)!.fim).toEqual(agora);
+    for (const [i, f] of [[undefined, undefined], ['2026-12-24', undefined], ['2026-12-24T12:00:00Z', '2026-12-24T10:00:00Z'], ['2026-10-01T00:00:00Z', undefined], ["2026-12-24T10:00:00Z'--", undefined]] as const) {
+      expect(janelaIso(i, f, agora)).toBeNull();
+    }
   });
 
   it('divide o intervalo por mês', () => {
@@ -44,6 +54,22 @@ describe('custos por horário (NEXON-256)', () => {
       expect(r.linhas.map((l) => [l.posto, l.kwh, l.custo])).toEqual([['ponta', 5, 10], ['fora_ponta', 10, 5], ['reservado', 4, 2]]);
       expect(r.energia_kwh).toBe(19);
       expect(r.custo_total).toBeCloseTo(17, 6);
+    });
+
+    it('detalhe de 15 min (planilha do pivô, NEXON-257): cada linha no seu posto e a soma bate com o total', async () => {
+      const quartos = montarMeiasHoras(['2026-12-23'], [
+        { dia: '2026-12-23', slot: 71, kwh: 3 },   // 17:45 fora de ponta
+        { dia: '2026-12-23', slot: 72, kwh: 5 },   // 18:00 ponta
+        { dia: '2026-12-23', slot: 86, kwh: 4 },   // 21:30 reservado
+      ], QUARTOS_HORA);
+      const r = await servico(A4).custosPorHorario('e', quartos, true);
+      expect(r.detalhe).toEqual([
+        { em: '2026-12-23T17:45', posto: 'fora_ponta', kwh: 3, tarifa: 0.5, custo: 1.5 },
+        { em: '2026-12-23T18:00', posto: 'ponta', kwh: 5, tarifa: 2, custo: 10 },
+        { em: '2026-12-23T21:30', posto: 'reservado', kwh: 4, tarifa: 0.5, custo: 2 },
+      ]);
+      expect(r.detalhe!.reduce((a, l) => a + l.custo!, 0)).toBeCloseTo(r.custo_total!, 6);
+      expect((await servico(A4).custosPorHorario('e', quartos)).detalhe).toBeUndefined();
     });
 
     it('irrigante entra em Reservado, com o desconto', async () => {
