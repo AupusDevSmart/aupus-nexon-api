@@ -17,8 +17,8 @@ import { AgregadoDiarioService } from './services/agregado-diario.service';
 import { SsuMedidorService, type PeriodoSsu } from './services/ssu-medidor.service';
 import { FluxoEnergiaService } from './services/fluxo-energia.service';
 import type { PeriodoFluxo } from './services/fluxo-energia';
-import { diaLocal, diasEntre, somarDias } from './services/agregado-diario';
-import { intervaloDoCusto, type PeriodoCusto } from './services/custos-horario';
+import { diaLocal, diasEntre, meiaNoiteLocal, somarDias } from './services/agregado-diario';
+import { INTERVALO_MAX_DIAS, intervaloDoCusto, janelaIso, type PeriodoCusto } from './services/custos-horario';
 import { EquipamentoDadosQueryDto } from './dto/equipamento-dados-query.dto';
 import { CustosEnergiaQueryDto, PeriodoTipo } from './dto/custos-energia-query.dto';
 import { UpsertConfiguracaoCustoDto } from './dto/configuracao-custo.dto';
@@ -539,14 +539,27 @@ export class EquipamentosDadosController {
    * GET /equipamentos-dados/:id/custos-horario?periodo=dia|mes|ano&data=YYYY-MM-DD (default: hoje em Brasília)
    * «Custos por horário» do disjuntor só com medição (NEXON-256): kWh, tarifa com impostos e R$ por posto,
    * do consumo integrado da potência (a mesma base de `/fluxo`). Mês e ano vão até hoje.
+   * `periodo=intervalo&inicio=ISO&fim=ISO` (UTC): uma irrigação do pivô (NEXON-257), até 31 dias.
+   * `detalhe=1` (dia, mes, intervalo): + consumo e custo a cada 15 min, para a planilha.
    */
   @Get(':id/custos-horario')
   async getCustosHorario(
     @Param('id') id: string,
     @Query('periodo') periodo?: string,
     @Query('data') data?: string,
+    @Query('inicio') de?: string,
+    @Query('fim') ate?: string,
+    @Query('detalhe') detalhe?: string,
     @CurrentUser() user?: any,
   ) {
+    const comDetalhe = detalhe === '1';
+    if (periodo === 'intervalo') {
+      const j = janelaIso(de, ate);
+      if (!j) throw new BadRequestException(`Intervalo inválido: use inicio e fim em UTC (ISO), até ${INTERVALO_MAX_DIAS} dias`);
+      const eq = await this.medidorDosCustos(id, user);
+      const dias = await this.agregadoDiario.consumoQuartoHora(eq, j.inicio, j.fim);
+      return { equipamento_id: eq, periodo, inicio: j.inicio.toISOString(), fim: j.fim.toISOString(), ...(await this.custosService.custosPorHorario(eq, dias, comDetalhe)) };
+    }
     const p = (periodo || 'dia') as PeriodoCusto;
     if (!['dia', 'mes', 'ano'].includes(p)) throw new BadRequestException('Período inválido: use dia, mes ou ano');
     const hoje = diaLocal(new Date());
@@ -554,14 +567,23 @@ export class EquipamentosDadosController {
     if (!/^\d{4}-\d{2}-\d{2}$/.test(dia) || dia < '2020-01-01' || dia > hoje || Number.isNaN(Date.parse(`${dia}T00:00:00Z`))) {
       throw new BadRequestException('Data inválida: use AAAA-MM-DD, até hoje');
     }
+    if (comDetalhe && p === 'ano') throw new BadRequestException('Detalhe de 15 min só para dia, mes ou intervalo');
+    const eqId = await this.medidorDosCustos(id, user);
+    const { inicio, fim } = intervaloDoCusto(p, dia, hoje);
+    const dias = comDetalhe
+      ? await this.agregadoDiario.consumoQuartoHora(eqId, meiaNoiteLocal(inicio), meiaNoiteLocal(fim))
+      : await this.agregadoDiario.consumoMeiaHora(eqId, inicio, fim);
+    return { equipamento_id: eqId, periodo: p, inicio, fim: somarDias(fim, -1), ...(await this.custosService.custosPorHorario(eqId, dias, comDetalhe)) };
+  }
+
+  /** Quem pede pode ver R$ deste medidor, e ele não é o da concessionária. */
+  private async medidorDosCustos(id: string, user?: any): Promise<string> {
     await this.assertVerValores(id, user);
     const eqId = id.trim();
     if (await this.agregadoDiario.lePulsosSsu(eqId)) {
       throw new BadRequestException('Medidor da concessionária: use a ficha do medidor para os custos.');
     }
-    const { inicio, fim } = intervaloDoCusto(p, dia, hoje);
-    const dias = await this.agregadoDiario.consumoMeiaHora(eqId, inicio, fim);
-    return { equipamento_id: eqId, periodo: p, inicio, fim: somarDias(fim, -1), ...(await this.custosService.custosPorHorario(eqId, dias)) };
+    return eqId;
   }
 
   /**

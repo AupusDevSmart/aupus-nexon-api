@@ -209,7 +209,8 @@ export const idCurto = (seqId: string) => seqId.trim().slice(-8).toLowerCase();
 @Injectable()
 export class PivoTonService implements OnModuleInit {
   private readonly logger = new Logger('PivoTon');
-  private readonly status = new Map<string, { s: StatusTon; em: number; n: number }>();
+  /** `em`/`n`: última notícia (quadro ou ack). `quadroEm`: último quadro completo, com entradas e saídas (o ack não as traz). */
+  private readonly status = new Map<string, { s: StatusTon; em: number; n: number; quadroEm?: number }>();
   /**
    * Última leitura BRUTA do encoder que chegou pela TON (campo `an` do status do pivô, ou o "Ler encoder"),
    * com a hora em que chegou de fato. Separada do status porque o `pivo status` por ack não traz o `an`
@@ -282,7 +283,7 @@ export class PivoTonService implements OnModuleInit {
     if (!d) return;
     const t = tonId.trim();
     const ant = this.status.get(t)?.s;
-    this.status.set(t, { s: d, em: Date.now(), n: ++this.n });
+    this.status.set(t, { s: d, em: Date.now(), n: ++this.n, quadroEm: Date.now() });
     this.suporte.set(t, { ok: true, em: Date.now() });
     if (d.an != null) this.anotarEncoder(t, d.an);
     // A TON foi a PARADO sozinha (falta de pressão, segurança, parada programada…) sem uma
@@ -312,13 +313,13 @@ export class PivoTonService implements OnModuleInit {
   }
 
   /** Último status da TON (até 15 min). */
-  statusDaTon(tonId: string): (StatusTon & { estado: string; em: Date; motivo_ultima_parada: string; motivo_texto: string | null;
+  statusDaTon(tonId: string): (StatusTon & { estado: string; em: Date; quadro_em: Date | null; motivo_ultima_parada: string; motivo_texto: string | null;
     alertas: { erro_posicao: boolean; falha_canhao: boolean; reinicios_repetidos: boolean; bomba_remota_sem_resposta: boolean } }) | null {
     const r = this.status.get(tonId.trim());
     if (!r || Date.now() - r.em > 15 * 60_000) return null;
     const at = r.s.at || 0;
     return {
-      ...r.s, estado: ESTADO[r.s.e] ?? '?', em: new Date(r.em),
+      ...r.s, estado: ESTADO[r.s.e] ?? '?', em: new Date(r.em), quadro_em: r.quadroEm ? new Date(r.quadroEm) : null,
       motivo_ultima_parada: r.s.f || 'nenhuma', motivo_texto: r.s.f ? (TXT_FALHA[r.s.f] ?? r.s.f) : null,
       alertas: { erro_posicao: !!(at & 1), falha_canhao: !!(at & 2), reinicios_repetidos: !!(at & 4), bomba_remota_sem_resposta: !!(at & 8) },
     };
@@ -492,13 +493,44 @@ export class PivoTonService implements OnModuleInit {
     this.suporte.set(tonId, { ok: true, em: Date.now() });
     if (m[6]) this.cfgNaTon.set(tonId.trim(), m[6]);
     const tk = tonId.trim();
-    const ant = this.status.get(tk)?.s;
+    const guardado = this.status.get(tk);
+    const ant = guardado?.s;
     const base: StatusTon = ant ?? { e: 0, p: 0, f: '', d: 'D', a: 1, pm: -1, an: null, pc: 0, al: 0, bi: 0, bo: 0, at: 0, o: '' };
-    this.status.set(tk, { s: { ...base, e: est.e, p: est.p, pm: est.pm, f: est.f, at: est.at }, em: Date.now(), n: ++this.n });
+    this.status.set(tk, { s: { ...base, e: est.e, p: est.p, pm: est.pm, f: est.f, at: est.at }, em: Date.now(), n: ++this.n, quadroEm: guardado?.quadroEm });
     // A parada também chega pela resposta do "pivo status" (11/12/2026, Pivô 11: o status publicado se perde
     // no rádio, o ack do comando tem reenvio) — encerra a irrigação na hora, como pelo status.
     if (ant && ant.e !== 0 && est.e === 0 && !this.acompanhando.has(tk)) this.avisarParada(tk, String(est.f ?? ''), '');
     return est;
+  }
+
+  /** Consultas em voo ou recém-terminadas por TON: várias fichas abertas não repetem o pedido no rádio. */
+  private readonly consultas = new Map<string, Promise<boolean>>();
+  private static readonly CONSULTA_NOVA_MS = 15_000;
+  /**
+   * Consulta imediata, fora do rodízio de 30 s (NEXON-257, ao abrir a ficha): `pivo status` à TON e, logo
+   * depois do ack, o quadro com entradas e saídas que o gateway busca no POLL de confirmação (~3 s).
+   * true = a TON respondeu; false = sem resposta no tempo. Leitura: não muda nada no pivô.
+   */
+  async consultar(pivoId: string, tonId: string, user?: Autor, cliente?: ClienteInfo, limiteMs = 20_000): Promise<boolean> {
+    const t = tonId.trim();
+    const inicio = Date.now();
+    const quadroDesde = (ms: number) => (this.status.get(t)?.quadroEm ?? 0) >= ms;
+    if (quadroDesde(inicio - PivoTonService.CONSULTA_NOVA_MS)) return true;
+    let c = this.consultas.get(t);
+    if (!c) {
+      c = this.lerEstadoPeloAck(pivoId, t, user, cliente).then(() => true, () => false);
+      this.consultas.set(t, c);
+      void c.then(() => setTimeout(() => this.consultas.delete(t), PivoTonService.CONSULTA_NOVA_MS).unref());
+    }
+    let ack: boolean | null = null, ackEm = 0;
+    void c.then((ok) => { ack = ok; ackEm = Date.now(); });
+    while (Date.now() - inicio < limiteMs) {
+      await sleep(250);
+      if (quadroDesde(inicio)) return true;
+      if (ack === false) return false;
+      if (ack === true && Date.now() - ackEm >= 5_000) return true;
+    }
+    return ack === true;
   }
 
   /** Configuração da TON (io/tempos/enc) — só manda o que mudou desde o último envio aceito. */
@@ -686,8 +718,10 @@ export class PivoTonService implements OnModuleInit {
       const plano = this.montarLigar(x, await this.encoderNaTon(x.pivoId, t, false));
       const t0 = Date.now();
       const n0 = this.n;
-      // Estado da TON ANTES do Ligar (para separar "já ligado" de verdade do eco da nossa própria repetição).
-      const eAntes = (this.status.get(t) ?? this.status.get(t.trim()))?.s.e;
+      // Estado da TON ANTES do Ligar (para separar "já ligado" de verdade do eco da nossa própria repetição) e o
+      // motivo da parada ANTERIOR (para não confundir um status velho com a falha desta partida).
+      const antes = (this.status.get(t) ?? this.status.get(t.trim()))?.s;
+      const eAntes = antes?.e;
       try {
         await this.cmd.comandoTon({ equipamentoId: x.pivoId, tonId: t, cmd: plano.cmd, rotulo: 'Ligar (sequência na TON)', ackOk: /^pivo_ligando$/,
           janela: { confirmar: this.estadoNovo(t, n0, (e) => e !== 0) } }, x.user, x.cliente);
@@ -715,7 +749,7 @@ export class PivoTonService implements OnModuleInit {
         WHERE id = ${x.seqId}`;
       await x.passo('ton', `Plano enviado à TON — parada: ${plano.parada}. A TON executa a sequência sozinha`, true);
       const limiteS = Math.max(5, x.sequencia.pressurizacao_s || 60) + Math.max(5, x.sequencia.confirma_giro_s || 30) + 90;
-      const fimLigar = await this.acompanhar(x, alvo, t0, n0, limiteS, (e) => e === 2);
+      const fimLigar = await this.acompanhar(x, alvo, t0, n0, limiteS, (e) => e === 2, false, antes?.f ?? '');
       if (fimLigar === 'cancelado') { await x.fim('interrompida', 'Interrompida pelo Desligar'); return; }
       if (fimLigar === 'ok') { await x.passo('pivo', 'Pivô irrigando — a TON acompanha as paradas e a segurança', true); await x.fim('concluida'); return; }
       await x.fim('falhou', fimLigar);
@@ -759,7 +793,7 @@ export class PivoTonService implements OnModuleInit {
    * Acompanha a TON até `chegou(estado)`: eventos e o passo do status viram passos; falha → texto; sem notícia há 20 s pergunta
    * o estado pelo ack (o status espontâneo do satélite só sai no POLL). 'ok' | 'cancelado' | erro.
    */
-  private async acompanhar(x: ExecutarNaTon, alvo: AlvoTon, t0: number, n0: number, limiteS: number, chegou: (e: number) => boolean, desligando = false): Promise<string> {
+  private async acompanhar(x: ExecutarNaTon, alvo: AlvoTon, t0: number, n0: number, limiteS: number, chegou: (e: number) => boolean, desligando = false, motivoAntes = ''): Promise<string> {
     const t = alvo.tonId;
     const id8 = idCurto(x.seqId);
     const vistos = new Set<object>();
@@ -773,12 +807,13 @@ export class PivoTonService implements OnModuleInit {
     };
     let ultimaPergunta = Date.now();
     let saiuDoParado = false;
+    let conferidoEm = 0;
     while (Date.now() - t0 < limiteS * 1000) {
       if (x.ctl.cancelar && !desligando) return 'cancelado';
       for (const ev of (this.eventos.get(t) ?? []).filter((v) => v.n > n0)) {
         if (vistos.has(ev)) continue;
         vistos.add(ev);
-        if (!desligando && ev.id && ev.id !== id8 && ev.t !== 'parado') continue;
+        if (!desligando && ev.id && ev.id !== id8) continue;   // evento de outra ordem (a parada anterior atrasada no rádio)
         if (ev.t === 'passo' && TXT_PASSO[ev.x]) await passoUmaVez(TXT_PASSO[ev.x]);
         else if (ev.t === 'alerta') await x.passo('ton', TXT_AVISO[ev.x] ?? `Alerta da TON: ${ev.x}`, false);
         else if (ev.t === 'parado' && !desligando && !PARADA_NORMAL.has(ev.x)) return `Falha na TON: ${TXT_FALHA[ev.x] ?? ev.x}`;
@@ -791,8 +826,18 @@ export class PivoTonService implements OnModuleInit {
         if (chegou(st.s.e) && (desligando || st.s.e !== 0)) {
           return 'ok';
         }
-        if (!desligando && st.s.e === 0 && saiuDoParado && st.s.f) return `Falha na TON: ${TXT_FALHA[st.s.f] ?? st.s.f}`;
-        if (!desligando && st.s.e === 0 && st.s.f && Date.now() - t0 > 3000) return `Falha na TON: ${TXT_FALHA[st.s.f] ?? st.s.f}`;
+        if (!desligando && st.s.e === 0 && st.s.f && (saiuDoParado || Date.now() - t0 > 3000)) {
+          // 24/12/2026, Pivô 11: o status da parada ANTERIOR (queda de pressão) chegou atrasado pelo rádio, depois
+          // do Ligar aceito, e a partida virou "falhou" com o pivô irrigando 37 min. Mesmo motivo de
+          // antes = pode ser o velho: pergunta à TON, e só a resposta dela dá a falha.
+          if (st.s.f !== motivoAntes) return `Falha na TON: ${TXT_FALHA[st.s.f] ?? st.s.f}`;
+          if (Date.now() - conferidoEm >= 10_000) {
+            conferidoEm = Date.now();
+            ultimaPergunta = conferidoEm;
+            const r = await this.lerEstadoPeloAck(x.pivoId, t, x.user, x.cliente).catch(() => null);
+            if (r?.e === 0) return `Falha na TON: ${TXT_FALHA[r.f] ?? (r.f || 'a TON não partiu')}`;
+          }
+        }
       }
       // Reserva: o gateway já faz um POLL de confirmação ~3 s depois de cada comando (traz o status
       // do pivô). Perguntar mais vezes satura o LoRa (ack → POLL → ~3 s de resposta) e o próximo

@@ -17,7 +17,7 @@ import {
 } from './agregado-diario';
 import { CATEGORIA_FLUXO, type FluxoEnergia } from '@/shared/util/categoria-fluxo.backend';
 import { ATRASO_MAX_SSU_DIAS, KW_FLUXO_SQL, LACUNA_MAX_S, MEDIDO_EM_SSU_SQL, completarDias, fluxoFaltante, kwhSsuSql, type FluxoDiaMedido } from './fluxo-energia';
-import { mesesDoIntervalo, montarMeiasHoras, type ConsumoMeiaHoraDia } from './custos-horario';
+import { QUARTOS_HORA, mesesDoIntervalo, montarMeiasHoras, type ConsumoMeiaHoraDia } from './custos-horario';
 
 /**
  * Resumo diário por equipamento (energia, potência média, leituras) para os gráficos
@@ -292,6 +292,35 @@ export class AgregadoDiarioService {
       WHERE kw > 0 AND ts < ${ate}::timestamp
       GROUP BY 1, 2`;
     return montarMeiasHoras(diasEntre(inicio, fim), linhas);
+  }
+
+  /**
+   * Consumo por quarto de hora local em [inicio, fim) (NEXON-257: custo de uma irrigação e detalhe da planilha).
+   * Mesma integral das meias horas, calculada na hora; quem chama limita o intervalo a 31 dias.
+   */
+  async consumoQuartoHora(id: string, inicio: Date, fim: Date): Promise<ConsumoMeiaHoraDia[]> {
+    const utc = (d: Date) => d.toISOString().slice(0, 19).replace('T', ' ');
+    const linhas = await this.prisma.$queryRaw<Array<{ dia: string; slot: number; kwh: number }>>`
+      WITH l AS MATERIALIZED (
+        SELECT timestamp_dados AS ts, ${KW_FLUXO_SQL} AS kw
+        FROM equipamentos_dados
+        WHERE equipamento_id = ${id}::bpchar
+          AND timestamp_dados >= ${utc(inicio)}::timestamp
+          AND timestamp_dados < ${utc(fim)}::timestamp + interval '5 minutes'
+          AND (potencia_ativa_kw IS NULL OR ABS(potencia_ativa_kw) < ${CAP_POTENCIA_GLITCH_KW})
+      ), h AS (
+        SELECT ts - interval '3 hours' AS local, ts, kw,
+               LEAST(EXTRACT(EPOCH FROM (LEAD(ts) OVER (ORDER BY ts) - ts)), ${LACUNA_MAX_S}) / 3600.0 AS dt
+        FROM l WHERE kw IS NOT NULL
+      )
+      SELECT local::date::text AS dia,
+             (EXTRACT(HOUR FROM local) * 4 + FLOOR(EXTRACT(MINUTE FROM local) / 15))::int AS slot,
+             COALESCE(SUM(kw * dt), 0)::float8 AS kwh
+      FROM h
+      WHERE kw > 0 AND ts < ${utc(fim)}::timestamp
+      GROUP BY 1, 2`;
+    const ultimo = diaLocal(new Date(fim.getTime() - 1));
+    return montarMeiasHoras(diasEntre(diaLocal(inicio), somarDias(ultimo, 1)), linhas, QUARTOS_HORA);
   }
 
   private async guardarMeiasHoras(id: string, dias: ConsumoMeiaHoraDia[]): Promise<void> {

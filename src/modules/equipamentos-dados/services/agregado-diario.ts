@@ -31,6 +31,9 @@ export function inicioDoDiaUtcSql(dia: string): string {
   return new Date(Date.UTC(a, m - 1, d) - OFFSET_MS).toISOString().slice(0, 19).replace('T', ' ');
 }
 
+/** O mesmo instante como Date. */
+export const meiaNoiteLocal = (dia: string): Date => new Date(`${inicioDoDiaUtcSql(dia).replace(' ', 'T')}Z`);
+
 /** Ano entre 2020 (antes não há leitura no NexON) e o ano que vem; mês 1–12. */
 export function periodoValido(ano: number, mes?: number, agora = new Date()): boolean {
   if (!Number.isInteger(ano) || ano < 2020 || ano > agora.getUTCFullYear() + 1) return false;
