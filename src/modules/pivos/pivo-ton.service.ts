@@ -543,6 +543,12 @@ export class PivoTonService implements OnModuleInit {
     const inicio = Date.now();
     const quadroDesde = (ms: number) => (this.status.get(t)?.quadroEm ?? 0) >= ms;
     if (quadroDesde(inicio - PivoTonService.CONSULTA_NOVA_MS)) return true;
+    // SL do LoRa binário não fala MQTT: a consulta vai pela TM (o feedback entra pelo receberLnx).
+    const lb = await this.lora.tonBinaria(t).catch(() => null);
+    if (lb) {
+      const ev = await this.lora.pedir(lb, 'consulta', '', limiteMs).catch(() => null);
+      return ev?.ev === 'resposta';
+    }
     let c = this.consultas.get(t);
     if (!c) {
       c = this.lerEstadoPeloAck(pivoId, t, user, cliente).then(() => true, () => false);
