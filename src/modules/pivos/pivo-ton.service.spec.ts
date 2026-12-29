@@ -436,4 +436,18 @@ describe('PivoTonService', () => {
     expect(b).toMatchObject({ e: 0, an: null, pm: -1, f: 'falha_reles', o: '', bi: 16 });
     expect(PivoTonService.normalizar({ s: 'lixo' })).toBeNull();
   });
+
+  it('LoRa binário: o feedback da SL grava as BIs cruas em equipamento_io_estado (travas do Ligar leem dali)', async () => {
+    const { svc } = montar(LAB, respostaPadrao);
+    const prisma = (svc as any).prisma;
+    await (svc as any).receberLnx('SL1', { ev: 'resposta', cod: 4, ton: 1, bi: 0b1000101, bo: 0, mot: 0 });
+    const call = prisma.$executeRaw.mock.calls.find((c: any[]) => c[0].join('?').includes('equipamento_io_estado'));
+    expect(call).toBeTruthy();
+    expect(call[1]).toBe('SL1');
+    expect(JSON.parse(call[2])).toEqual({ d1: 1, d2: 0, d3: 1, d4: 0, d5: 0, d6: 0, d7: 1, d8: 0 });
+    prisma.$executeRaw.mockClear();
+    await (svc as any).receberLnx('SL1', { ev: 'resposta', cod: 4, ton: 1, mot: 0 });   // sem bi: não grava
+    await (svc as any).receberLnx('SL1', { ev: 'ack', cod: 1, ton: 1, bi: 3 });          // não é feedback
+    expect(prisma.$executeRaw).not.toHaveBeenCalled();
+  });
 });

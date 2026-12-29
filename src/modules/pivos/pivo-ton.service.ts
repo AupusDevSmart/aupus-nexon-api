@@ -937,9 +937,28 @@ export class PivoTonService implements OnModuleInit {
 
   private async receberLnx(tonId: string, e: EventoLnx) {
     if ((e.ev !== 'resposta' && e.ev !== 'alarme') || (e.cod !== 4 && e.cod !== 5)) return;
+    await this.gravarEntradasLnx(tonId, e);
     const a = await this.alvoDaTonBin(tonId);
     if (!a) return;
     this.aplicarStatus(tonId, PivoTonService.statusDoLnx(e, a));
+  }
+
+  /**
+   * BIs crus do feedback → equipamento_io_estado (d1..d8), como o `<base>/inputs` do MQTT. A SL binária não
+   * fala MQTT: sem isto as travas do Ligar (giro, chave Remoto) liam "sem leitura" e recusavam. Mescla
+   * com o que já houver (s1 etc.). Nunca lança.
+   */
+  private async gravarEntradasLnx(tonId: string, e: EventoLnx): Promise<void> {
+    if (typeof e.bi !== 'number' || !Number.isFinite(e.bi)) return;
+    const estado: Record<string, number> = {};
+    for (let n = 1; n <= 8; n++) estado[`d${n}`] = (e.bi >> (n - 1)) & 1;
+    const json = JSON.stringify(estado);
+    await this.prisma.$executeRaw`
+      INSERT INTO equipamento_io_estado (equipamento_id, inputs, updated_at)
+      VALUES (${tonId}, ${json}::jsonb, now())
+      ON CONFLICT (equipamento_id)
+      DO UPDATE SET inputs = COALESCE(equipamento_io_estado.inputs, '{}'::jsonb) || ${json}::jsonb, updated_at = now()`
+      .catch((err: any) => this.logger.warn(`[pivo-ton] entradas da SL ${tonId} (LoRa binário) não gravadas: ${err?.message ?? err}`));
   }
 
   /** Ordem/Parar pela TM. Nunca lança: termina a linha com fim(). */
