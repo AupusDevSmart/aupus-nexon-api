@@ -1344,6 +1344,31 @@ export class PivoSequenciaService implements OnModuleInit {
   }
 
   /** Lâmina a 100 % (mm) e ciclo do percentímetro (s, padrão 60) da Configuração. */
+  /**
+   * `pivo cfg` que a gravação do firmware embute na TON (PIVO_CFG_PADRAO, 29/12/2026): o LoRa binário não
+   * tem mensagem de configuração. Mesmo texto que o envio pelo MQTT. null = a TON não é TON de pivô.
+   */
+  async cfgPadraoDaTon(tonId: string, user?: ScopedUser): Promise<{ pivo_id: string; pivo: string; args: string } | null> {
+    const t = String(tonId).trim();
+    if (user) await this.scope.assertEntityInScope('equipamento', t, user);
+    if (!this.ton) return null;
+    const pivos = await this.prisma.$queryRaw<Array<{ id: string; nome: string }>>`
+      SELECT DISTINCT TRIM(e.id) AS id, TRIM(e.nome) AS nome
+      FROM equipamento_pontos p
+      JOIN ton_bo b ON b.equipamento_ponto_id = p.id AND b.deleted_at IS NULL AND b.ativo
+      JOIN equipamentos e ON e.id = p.equipamento_id AND e.deleted_at IS NULL
+      WHERE b.ton_id = ${t}::bpchar AND p.tipo = 'comando' AND p.deleted_at IS NULL AND p.ativo`;
+    for (const pv of pivos) {
+      const alvo = await this.ton.alvo(pv.id, undefined, undefined, { soMapa: true }).catch(() => null);
+      if (!alvo || alvo.tonId.trim() !== t) continue;
+      const cfg = await this.lerConfig(pv.id);
+      const params = await this.parametrosPercentimetro(pv.id).catch(() => ({ cicloS: 60, lamina100: null }));
+      const args = await this.ton.argsConfig(pv.id, alvo, cfg.sequencia, params.cicloS).catch(() => null);
+      if (args) return { pivo_id: pv.id, pivo: pv.nome, args };
+    }
+    return null;
+  }
+
   async parametrosPercentimetro(id: string): Promise<{ lamina100: number | null; cicloS: number }> {
     const rows = await this.prisma.$queryRaw<Array<{ parametros: any }>>`
       SELECT parametros FROM pivo_config WHERE equipamento_id = ${id}::bpchar LIMIT 1`.catch(() => []);

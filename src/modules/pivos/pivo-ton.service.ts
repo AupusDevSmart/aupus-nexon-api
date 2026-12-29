@@ -357,7 +357,7 @@ export class PivoTonService implements OnModuleInit {
    * TON que executa a sequência deste pivô, com o mapa de I/O por papel — ou null (fica no servidor):
    * giro (dir/esq) e percentímetro obrigatórios; todas as BOs do pivô numa TON só; firmware novo.
    */
-  async alvo(pivoId: string, user?: Autor, cliente?: ClienteInfo, opts?: { retentar?: boolean }): Promise<AlvoTon | null> {
+  async alvo(pivoId: string, user?: Autor, cliente?: ClienteInfo, opts?: { retentar?: boolean; soMapa?: boolean }): Promise<AlvoTon | null> {
     const rows = await this.prisma.$queryRaw<Array<{ tipo: string; nome: string; bo_ton: string | null; bo: number | null; bi_ton: string | null; bi: number | null; inv: boolean | null; pulso_ms: number | null; bo_mac: string | null }>>`
       SELECT p.tipo, p.nome, TRIM(b.ton_id) AS bo_ton, b.bo_numero AS bo, TRIM(i.ton_id) AS bi_ton, i.bi_numero AS bi, i.invertido AS inv,
              b.pulso_ms, UPPER(TRIM(tb.mac_address)) AS bo_mac
@@ -431,6 +431,8 @@ export class PivoTonService implements OnModuleInit {
         inv[papel] = r.inv ? '1' : '0';
       }
     }
+    // Só o mapa (gravação do firmware, 29/12/2026): sem perguntar nada à TON.
+    if (opts?.soMapa) return { tonId: tonGiro, bo, bi, inv: inv.join(''), ligado, bomba };
     const binaria = await this.lora.tonBinaria(tonGiro).catch(() => null);
     if (binaria) {
       // Protocolo LoRa binário: a TON não tem tópico próprio (só a TM fala MQTT) — sem "pivo status".
@@ -560,36 +562,14 @@ export class PivoTonService implements OnModuleInit {
 
   /** Configuração da TON (io/tempos/enc) — só manda o que mudou desde o último envio aceito. */
   private async garantirConfig(x: ExecutarNaTon, alvo: AlvoTon) {
-    const s = x.sequencia;
-    // pivo tempos <espera_pressao> <confirma_giro> <confirma_canhao> <tol_pressao> <tol_tensao> <tol_lado> <sem_posicao> <janela_giro> <ciclo_perc>
-    const tempos = [
-      clamp(s.pressurizacao_s > 0 ? s.pressurizacao_s : 60, 5, 1800),   // espera da pressão (spec: 60 s)
-      clamp(s.confirma_giro_s || 30, 5, 600),
-      5,                                                                // canhão sem BI06 por 5 s -> alerta
-      clamp(s.tol_pressao_s ?? 0, 0, 60),                               // tolerâncias: 0 = desliga na hora
-      clamp(s.tol_tensao_s ?? 0, 0, 60),
-      0,
-      30,                                                               // encoder sem leitura 30 s -> alerta
-      600,
-      clamp(x.cicloPercS || 60, 5, 600),
-    ];
-    const enc = await this.encoderNaTon(x.pivoId, alvo.tonId, false);
-    // Perfil do painel (10/12/2026): Fockink Supremo vai como 15º arg (exige o 14º, BO "pivô ligado" = K5).
-    // Padrão não manda nada: o texto/CRC dos outros pivôs não muda e firmware antigo segue aceitando.
-    const supremo = await this.painelSupremo(x.pivoId);
-    if (supremo && !alvo.ligado) throw new Error('Painel Fockink Supremo precisa do ponto "Pivô ligado" (contator K5, libera parte aérea) numa BO desta TON.');
-    // Um comando só (cabe no LoRa): BOs e BIs em 6 dígitos, polaridade, 9 tempos e a resolução do encoder.
-    // + BO "pivô ligado" só quando o pivô tem (14º arg opcional; sem ele o texto/CRC dos outros pivôs não muda).
-    // Tempo mínimo de água (11/12/2026): 16º arg opcional — exige o 14º e o 15º (perfil, 0 = padrão). Só vai
-    // quando > 0: sem ele o texto/CRC de quem não usa não muda e firmware antigo segue aceitando.
-    const aguaMin = clamp(Math.round(Number(x.sequencia.agua_min_s ?? 0) || 0), 0, 600);
-    if (aguaMin > 0 && !alvo.ligado) throw new Error('Tempo mínimo de água precisa do ponto "Pivô ligado" numa BO desta TON (vai junto na configuração).');
-    const args = `${alvo.bo.join('')} ${alvo.bi.join('')} ${alvo.inv} ${tempos.join(' ')} ${enc?.resolucao ?? 0}${alvo.ligado ? ` ${alvo.ligado}` : ''}${supremo || aguaMin > 0 ? ` ${supremo ? 1 : 0}` : ''}${aguaMin > 0 ? ` ${aguaMin}` : ''}`;
+    const args = await this.argsConfig(x.pivoId, alvo, x.sequencia, x.cicloPercS);
     const t = alvo.tonId.trim();
     await this.garantirBomba(x, alvo);
     if (this.cfgEnviada.get(t) === args) return;
     // A TON já tem esta config (CRC do ack do "pivo status", feito no alvo()): nada a mandar.
     if (this.cfgNaTon.get(t) === crc16(args)) { this.cfgEnviada.set(t, args); return; }
+    const supremo = await this.painelSupremo(x.pivoId);
+    const aguaMin = clamp(Math.round(Number(x.sequencia.agua_min_s ?? 0) || 0), 0, 600);
     await x.passo('ton', 'Enviando a configuração do pivô para a TON', null);
     try {
       const r = await this.cmd.comandoTon({ equipamentoId: x.pivoId, tonId: t, cmd: `pivo cfg ${args}`, rotulo: 'Configuração do pivô na TON', ackOk: /^pivo_cfg_ok/, janela: JANELA_CONFIG }, x.user, x.cliente);
@@ -604,6 +584,38 @@ export class PivoTonService implements OnModuleInit {
     }
     this.cfgEnviada.set(t, args);
     await x.passo('ton', 'Configuração aplicada na TON', true);
+  }
+
+  /**
+   * Argumentos do `pivo cfg` (I/O, polaridade, 9 tempos, encoder e os opcionais). Usado no envio pelo MQTT
+   * e na gravação do firmware (PIVO_CFG_PADRAO, 29/12/2026) — o mesmo texto, então o mesmo CRC.
+   */
+  async argsConfig(pivoId: string, alvo: AlvoTon, sequencia: ExecutarNaTon['sequencia'], cicloPercS: number): Promise<string> {
+    const s = sequencia;
+    // pivo tempos <espera_pressao> <confirma_giro> <confirma_canhao> <tol_pressao> <tol_tensao> <tol_lado> <sem_posicao> <janela_giro> <ciclo_perc>
+    const tempos = [
+      clamp(s.pressurizacao_s > 0 ? s.pressurizacao_s : 60, 5, 1800),   // espera da pressão (spec: 60 s)
+      clamp(s.confirma_giro_s || 30, 5, 600),
+      5,                                                                // canhão sem BI06 por 5 s -> alerta
+      clamp(s.tol_pressao_s ?? 0, 0, 60),                               // tolerâncias: 0 = desliga na hora
+      clamp(s.tol_tensao_s ?? 0, 0, 60),
+      0,
+      30,                                                               // encoder sem leitura 30 s -> alerta
+      600,
+      clamp(cicloPercS || 60, 5, 600),
+    ];
+    const enc = await this.encoderNaTon(pivoId, alvo.tonId, false);
+    // Perfil do painel (10/12/2026): Fockink Supremo vai como 15º arg (exige o 14º, BO "pivô ligado" = K5).
+    // Padrão não manda nada: o texto/CRC dos outros pivôs não muda e firmware antigo segue aceitando.
+    const supremo = await this.painelSupremo(pivoId);
+    if (supremo && !alvo.ligado) throw new Error('Painel Fockink Supremo precisa do ponto "Pivô ligado" (contator K5, libera parte aérea) numa BO desta TON.');
+    // Um comando só (cabe no LoRa): BOs e BIs em 6 dígitos, polaridade, 9 tempos e a resolução do encoder.
+    // + BO "pivô ligado" só quando o pivô tem (14º arg opcional; sem ele o texto/CRC dos outros pivôs não muda).
+    // Tempo mínimo de água (11/12/2026): 16º arg opcional — exige o 14º e o 15º (perfil, 0 = padrão). Só vai
+    // quando > 0: sem ele o texto/CRC de quem não usa não muda e firmware antigo segue aceitando.
+    const aguaMin = clamp(Math.round(Number(s.agua_min_s ?? 0) || 0), 0, 600);
+    if (aguaMin > 0 && !alvo.ligado) throw new Error('Tempo mínimo de água precisa do ponto "Pivô ligado" numa BO desta TON (vai junto na configuração).');
+    return `${alvo.bo.join('')} ${alvo.bi.join('')} ${alvo.inv} ${tempos.join(' ')} ${enc?.resolucao ?? 0}${alvo.ligado ? ` ${alvo.ligado}` : ''}${supremo || aguaMin > 0 ? ` ${supremo ? 1 : 0}` : ''}${aguaMin > 0 ? ` ${aguaMin}` : ''}`;
   }
 
   /** Painel Fockink Supremo (pivo_config.parametros.painel_modelo). */

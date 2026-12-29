@@ -49,6 +49,14 @@ export class PivosController {
     return this.feriados.remover(id, feriadoId, user);
   }
 
+  // ---------------------------------------------------- gravação do firmware
+  @Get('ton/:tonId/cfg-padrao')
+  @Permissions('equipamentos.manage')
+  @ApiOperation({ summary: 'Configuração do pivô ("pivo cfg") que a gravação embute na TON do pivô (LoRa binário). null = TON sem pivô' })
+  cfgPadrao(@Param('tonId') tonId: string, @CurrentUser() user?: any) {
+    return this.sequencia.cfgPadraoDaTon(tonId, user);
+  }
+
   // ---------------------------------------------------- bombeamento + sequência
   @Get(':id/estado')
   @ApiOperation({ summary: 'Estado do pivô: status (BIs), bombeamento (BI da bomba, compartilhamento) e última sequência' })
