@@ -1,4 +1,5 @@
 import { PivoAnguloAlarmeService } from './pivo-angulo-alarme.service';
+import { encoderEmLocal, limparEncodersLocal } from './encoder-local.registro';
 
 /**
  * NEXON-103, seção 7 — alarmes do ângulo. O que importa aqui é NÃO alarmar à toa
@@ -96,6 +97,17 @@ describe('alarmes do ângulo do pivô', () => {
       await m.passo(2, { idadeLeituraMs: 32 * MIN, remoto: 0 });
       expect(m.vivos()).toEqual([]);
       expect(m.abertos[0].dados_snapshot.normalizado_por).toBe('Chave em Local: o encoder não lê nesse modo');
+    });
+
+    // 29/12/2026, Pivô 11: o alarme de COMUNICAÇÃO do encoder (outro módulo) lê esta marca.
+    it('chave em Local marca o encoder para o alarme de comunicação; Remoto desmarca', async () => {
+      limparEncodersLocal();
+      const m = montar();
+      await m.passo(0, { idadeLeituraMs: 30 * MIN, remoto: 0 });
+      expect(encoderEmLocal('enc-1', T0)).toBe(true);
+      expect(encoderEmLocal('enc-1', T0 + 4 * MIN)).toBe(false);   // marca velha (tick parou) não vale
+      await m.passo(1, { idadeLeituraMs: 20_000, remoto: 1 });
+      expect(encoderEmLocal('enc-1', T0 + MIN)).toBe(false);
     });
 
     it('sem leitura da chave (null): segue alarmando como antes', async () => {

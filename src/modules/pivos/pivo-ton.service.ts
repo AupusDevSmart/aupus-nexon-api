@@ -492,6 +492,11 @@ export class PivoTonService implements OnModuleInit {
   }
 
   private async confirmarPeloEstado(x: ExecutarNaTon, tonId: string, ok: (st: { e: number }) => boolean, esperaMs = 20_000): Promise<boolean> {
+    return (await this.estadoPeloRadio(x, tonId, ok, esperaMs)) === true;
+  }
+
+  /** Como confirmarPeloEstado, mas separa "a TON respondeu que não" (false) de "nada chegou pelo rádio" (null). */
+  private async estadoPeloRadio(x: ExecutarNaTon, tonId: string, ok: (st: { e: number }) => boolean, esperaMs = 20_000): Promise<boolean | null> {
     const n0 = this.n;
     const ate = Date.now() + esperaMs;
     while (Date.now() < ate) {
@@ -499,7 +504,7 @@ export class PivoTonService implements OnModuleInit {
       if (st && st.n > n0) return ok(st.s);
       await sleep(1000);
     }
-    try { return ok(await this.lerEstadoPeloAck(x.pivoId, tonId, x.user, x.cliente)); } catch { return false; }
+    try { return ok(await this.lerEstadoPeloAck(x.pivoId, tonId, x.user, x.cliente)); } catch { return null; }
   }
 
   /** `pivo status` → ack "pivo_st <etapa> <passo> <permil> <motivo> a<alertas> …" (chega mesmo pelo LoRa). */
@@ -753,9 +758,15 @@ export class PivoTonService implements OnModuleInit {
         // "já ligado" com a TON parada (ou sem estado) antes do Ligar (13/12/2026, Pivô 11): o 1º envio chegou e a TON
         // partiu, o ack se perdeu no rádio e a REPETIÇÃO (cmd_id novo) recebeu "pivo_ja_ligado" — o NexON dava falha
         // com o pivô irrigando. Confere o estado: partindo/girando = foi o nosso Ligar.
-        if (m?.[1] === 'pivo_ja_ligado' && eAntes !== 1 && eAntes !== 2
-            && (await this.confirmarPeloEstado(x, t, (st) => st.e !== 0))) {
+        // 29/12/2026 (Pivô 11, 19/12 10:11): o estado também se perdia no rádio e a partida virava "falhou" com o
+        // pivô girando. Sem resposta = segue acompanhando (o acompanhar pergunta de 20 em 20 s e dá falha se a TON
+        // não confirmar no tempo); só a TON dizendo que está PARADA dá falha aqui.
+        const jaLigado = m?.[1] === 'pivo_ja_ligado' && eAntes !== 1 && eAntes !== 2
+          ? await this.estadoPeloRadio(x, t, (st) => st.e !== 0) : false;
+        if (jaLigado === true) {
           await x.passo('ton', 'O 1º envio do Ligar chegou (o ack se perdeu no rádio) — a TON está partindo', true);
+        } else if (jaLigado === null) {
+          await x.passo('ton', 'A TON respondeu "já ligado" à repetição (o 1º envio deve ter chegado) — o estado ainda não voltou pelo rádio; acompanhando', null);
         } else if (m && TXT_RECUSA[m[1]]) { await x.fim('falhou', `A TON não ligou: ${TXT_RECUSA[m[1]]}`); return; }
         else {
           // Sem ack (rádio) OU ack com código que não existe (texto corrompido pelo rádio: 17/12, Pivô 11,

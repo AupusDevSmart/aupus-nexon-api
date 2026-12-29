@@ -5,6 +5,7 @@ import * as nodemailer from 'nodemailer';
 import { PrismaService, ScopedUser } from '@/core';
 import { isGlobal, papelCanonico } from '@/core/modules/auth/papeis';
 import { WhatsappService } from '../monitoramento-fv/notificacao/whatsapp.service';
+import { encoderEmLocal } from '../pivos/encoder-local.registro';
 
 /**
  * ALARMES DE COMUNICAÇÃO (substitui o EquipmentMonitorService, que era só e-mail em memória).
@@ -378,6 +379,16 @@ export class AlarmesComunicacaoService implements OnModuleInit {
           // alarme da TON (que o lista em "afetados") e fecha sem aviso.
           if (aberto) {
             const snap = { ...aberto.snapshot, silencioso: true, absorvido_pela_ton: ton.id };
+            await this.prisma.$executeRaw`
+              UPDATE logs_mqtt SET resolvido_em = now(), dados_snapshot = ${JSON.stringify(snap)}::jsonb WHERE TRIM(id) = ${aberto.id}`;
+          }
+          continue;
+        }
+        if (encoderEmLocal(e.id, agora.getTime())) {
+          // Encoder de pivô com a chave em LOCAL: a TON não lê o encoder nesse modo — sem dados é o
+          // esperado. Não abre; um já aberto fecha sem aviso (29/12/2026, Pivô 11).
+          if (aberto) {
+            const snap = { ...aberto.snapshot, silencioso: true, normalizado_por: 'Chave do pivô em Local: o encoder não lê nesse modo' };
             await this.prisma.$executeRaw`
               UPDATE logs_mqtt SET resolvido_em = now(), dados_snapshot = ${JSON.stringify(snap)}::jsonb WHERE TRIM(id) = ${aberto.id}`;
           }

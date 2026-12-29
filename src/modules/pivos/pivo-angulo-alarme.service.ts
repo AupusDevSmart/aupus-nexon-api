@@ -12,6 +12,7 @@ import {
   prazoTravadoMs,
   TRAVADO_MIN_PADRAO,
 } from './pivo-calibracao.util';
+import { marcarEncoderLocal } from './encoder-local.registro';
 
 /** Chave do advisory lock deste tick (diferente da do PivoAutomacaoService). */
 const LOCK_KEY = 71_103_001;
@@ -110,6 +111,8 @@ export class PivoAnguloAlarmeService {
     const abertoEnc = abertos.get(chave('encoder_sem_resposta'));
     // Chave em LOCAL (BI07 = 0): o encoder só lê em REMOTO — ficar mudo é o esperado, não alarme (14/12/2026).
     const emLocal = giro.remoto === 0;
+    // O alarme de comunicação do encoder (alarmes-comunicacao) também não vale em Local.
+    marcarEncoderLocal(p.parametros?.encoder_equipamento_id, emLocal, agora);
     if (emLocal && abertoEnc) {
       await this.resolver(abertoEnc, { normalizado_por: 'Chave em Local: o encoder não lê nesse modo' });
     } else if (enc.resolucao && tonViva && mudo && !abertoEnc && !emLocal) {

@@ -305,6 +305,30 @@ describe('PivoTonService', () => {
     expect(e.fins).toEqual([['concluida', undefined]]);
   });
 
+  // 29/12/2026 (Pivô 11, 19/12 10:11): o estado também se perdeu no rádio e a partida dava falha com o pivô girando.
+  it('ligar: "já ligado" na repetição e o estado não volta pelo rádio → segue acompanhando (não falha na hora)', async () => {
+    let mandou = false;
+    const { svc } = montar(LAB, (c) => {
+      if (c.startsWith('pivo ligar')) { mandou = true; return 'pivo_ja_ligado'; }
+      if (c === 'pivo status' && mandou) return new BadGatewayException({ message: 'sem ack pelo LoRa' });
+      return respostaPadrao(c);
+    });
+    const alvo = (await svc.alvo('PIV'))!;
+    const e = exec('SEQ00000000000000000000E2E2', 'girar_direita', IRR({ tipo: 'porTempo', minutos: 30 }));
+    setTimeout(() => svc.receberStatus('T', ST(2)), 21_500);   // depois da espera de 20 s do estadoPeloRadio
+    await svc.executar(e.x as any, alvo);
+    expect(e.passos.some((m) => /estado ainda não voltou pelo rádio; acompanhando/.test(m))).toBe(true);
+    expect(e.fins).toEqual([['concluida', undefined]]);
+  }, 45_000);
+
+  it('ligar: "já ligado" e a TON responde PARADA → recusa', async () => {
+    const { svc } = montar(LAB, (c) => (c.startsWith('pivo ligar') ? 'pivo_ja_ligado' : respostaPadrao(c)));
+    const alvo = (await svc.alvo('PIV'))!;
+    const e = exec('SEQ00000000000000000000E3E3', 'girar_direita', IRR({ tipo: 'porTempo', minutos: 30 }));
+    await svc.executar(e.x as any, alvo);
+    expect(e.fins).toEqual([['falhou', 'A TON não ligou: A TON já está com uma irrigação em curso']]);
+  }, 45_000);
+
   it('ligar: "já ligado" com a TON JÁ girando antes do Ligar → recusa de verdade', async () => {
     const { svc } = montar(LAB, (c) => (c.startsWith('pivo ligar') ? 'pivo_ja_ligado' : respostaPadrao(c)));
     const alvo = (await svc.alvo('PIV'))!;
