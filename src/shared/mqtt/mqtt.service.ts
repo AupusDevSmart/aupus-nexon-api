@@ -121,6 +121,12 @@ export class MqttService extends EventEmitter implements OnModuleInit, OnModuleD
   public setPivoHooks(h: { status?: (tonId: string, dados: any) => void; evento?: (tonId: string, dados: any) => void }): void {
     this.pivoHooks = h;
   }
+  // Protocolo LoRa binario (docs/IOT-LORA-PROTOCOLO-BINARIO.md): <base da TM>/lnx/evento. Quem consome
+  // e' o LoraBinarioService (registra no init).
+  private lnxHook?: (tmId: string, dados: any) => void;
+  public setLnxHook(h: (tmId: string, dados: any) => void): void {
+    this.lnxHook = h;
+  }
   // Oscilografia de relé (<base>/osc): lista da memória + pedaços do download. Quem consome é o
   // ReleOscilografiaService (registra no init). Ver docs/IOT-RELE-OSCILOGRAFIA.md.
   private oscHook?: (tonId: string, dados: any) => Promise<void> | void;
@@ -522,7 +528,7 @@ export class MqttService extends EventEmitter implements OnModuleInit, OnModuleD
     }
 
     // 6) Bomba de combustível + carregador: <base>/abastecimento, <base>/bomba, <base>/carregador.
-    for (const suf of ['abastecimento', 'bomba', 'evento', 'auth/req', 'carregador', 'pivo', 'pivo/evento', 'energia', 'osc']) {
+    for (const suf of ['abastecimento', 'bomba', 'evento', 'auth/req', 'carregador', 'pivo', 'pivo/evento', 'energia', 'osc', 'lnx/evento']) {
       const t = `${topic}/${suf}`;
       if (!this.subscriptions.has(t)) {
         this.subscriptions.set(t, []);
@@ -1030,6 +1036,15 @@ export class MqttService extends EventEmitter implements OnModuleInit, OnModuleD
         if (retained) return;
         for (const equipamentoId of equipamentoIds) {
           try { await this.oscHook?.(equipamentoId.trim(), dados); } catch (e) { console.error(`❌ Erro na oscilografia (${topic}):`, e); }
+        }
+        return;
+      }
+
+      // Protocolo LoRa binario: eventos da TM (antes do posto: /lnx/evento também termina em /evento).
+      if (topic.endsWith('/lnx/evento')) {
+        if (retained) return;
+        for (const equipamentoId of equipamentoIds) {
+          try { this.lnxHook?.(equipamentoId.trim(), dados); } catch (e) { console.error(`❌ Erro no LoRa binário (${topic}):`, e); }
         }
         return;
       }
@@ -2105,7 +2120,7 @@ export class MqttService extends EventEmitter implements OnModuleInit, OnModuleD
     // + os do posto/carregador (subscribeToEquipamento item 6): sem eles aqui o reconcile
     // desinscrevia /bomba, /evento, /auth/req, /abastecimento e /carregador a cada 5 min
     // (ingestão da bancada parava logo após o 1º reconcile — visto em 22/09/2026).
-    const DERIVADOS = ['/status', '/diagnostics', '/log', '/cmd/ack', '/inputs', '/evt', '/abastecimento', '/bomba', '/evento', '/auth/req', '/carregador', '/pivo', '/pivo/evento', '/energia', '/osc'];
+    const DERIVADOS = ['/status', '/diagnostics', '/log', '/cmd/ack', '/inputs', '/evt', '/abastecimento', '/bomba', '/evento', '/auth/req', '/carregador', '/pivo', '/pivo/evento', '/energia', '/osc', '/lnx/evento'];
     const currentMap = new Map<string, Set<string>>();
     for (const [topic, equipIds] of this.subscriptions.entries()) {
       if (DERIVADOS.some((suf) => topic.endsWith(suf))) continue;

@@ -40,7 +40,8 @@ function montar(pontos: any[], resposta: (cmd: string) => string | Error, bomba?
       return { status: 'ok', msg: r, latency_ms: 10 };
     }),
   };
-  const svc = new PivoTonService(prisma as any, mqtt as any, cmd as any);
+  const lora = { tonBinaria: jest.fn(async () => null), ouvir: jest.fn(), pedir: jest.fn() };
+  const svc = new PivoTonService(prisma as any, mqtt as any, cmd as any, lora as any);
   return { svc, cmds };
 }
 

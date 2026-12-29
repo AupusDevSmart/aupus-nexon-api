@@ -5,6 +5,7 @@ import { MqttService } from '../../shared/mqtt/mqtt.service';
 import { FaixaCanhao, Irrigacao, duracaoParadaMs } from './pivo-automacao.util';
 import { parametrosEncoder } from './pivo-posicao.util';
 import { calibracaoVigente } from './pivo-calibracao.repo';
+import { EventoLnx, LoraBinarioService, MOTIVO_LNX, TonBinaria } from './lora-binario.service';
 
 /**
  * Pivô com a SEQUÊNCIA NA TON (docs/IOT-PIVO-TON-LOCAL.md, Fase 3).
@@ -114,6 +115,13 @@ export const TXT_FALHA: Record<string, string> = {
   nao_girou: 'O pivô não confirmou o sentido (BI03/BI04)',
   lado_caiu: 'O pivô parou sem comando (retorno do sentido caiu)',
   falha_reles: 'Relés da TON sem controle (expansor I2C): a TON desligou o pivô',
+};
+/** Motivos do protocolo LoRa binário que não existem na sequência JSON (§6). */
+const TXT_MOTIVO_LNX: Record<number, string> = {
+  4: 'Reinícios repetidos da TON (3 em 1 h)', 6: 'Ordem inválida para esta TON (BO fora do mapa, vai e volta ou limite)',
+  8: 'Chave em Local', 9: 'Sem comunicação com a TM', 14: 'Assinatura inválida (chave diferente ou contador fora de sincronia)',
+  15: 'TON em modo de proteção (muitas assinaturas inválidas): comando recusado por 10 min', 20: 'Ordem substituída com o pivô girando',
+  21: 'Falha do encoder',
 };
 /** Passo da partida no status (pivo::Passo) — o satélite LoRa não manda eventos, só o status/ack. */
 const TXT_PASSO_N: Record<number, (dir: string) => string> = {
@@ -249,6 +257,7 @@ export class PivoTonService implements OnModuleInit {
     private readonly prisma: PrismaService,
     private readonly mqtt: MqttService,
     private readonly cmd: EquipamentosCmdService,
+    private readonly lora: LoraBinarioService,
   ) {}
 
   onModuleInit() {
@@ -256,6 +265,7 @@ export class PivoTonService implements OnModuleInit {
       status: (tonId, d) => this.receberStatus(tonId, d),
       evento: (tonId, d) => this.receberEvento(tonId, d),
     });
+    this.lora.ouvir((tonId, e) => { void this.receberLnx(tonId, e); });
   }
 
   // ------------------------------------------------------------------ entrada (MQTT)
@@ -281,7 +291,10 @@ export class PivoTonService implements OnModuleInit {
   receberStatus(tonId: string, dados: any) {
     const d = PivoTonService.normalizar(dados);
     if (!d) return;
-    const t = tonId.trim();
+    this.aplicarStatus(tonId.trim(), d);
+  }
+
+  private aplicarStatus(t: string, d: StatusTon) {
     const ant = this.status.get(t)?.s;
     this.status.set(t, { s: d, em: Date.now(), n: ++this.n, quadroEm: Date.now() });
     this.suporte.set(t, { ok: true, em: Date.now() });
@@ -417,6 +430,13 @@ export class PivoTonService implements OnModuleInit {
         bi[papel] = r.bi;
         inv[papel] = r.inv ? '1' : '0';
       }
+    }
+    const binaria = await this.lora.tonBinaria(tonGiro).catch(() => null);
+    if (binaria) {
+      // Protocolo LoRa binário: a TON não tem tópico próprio (só a TM fala MQTT) — sem "pivo status".
+      const a: AlvoTon = { tonId: tonGiro, bo, bi, inv: inv.join(''), ligado, bomba };
+      this.alvoBin.set(tonGiro, { a, pivoId, em: Date.now() });
+      return a;
     }
     if (!(await this.temFirmware(pivoId, tonGiro, user, cliente, opts?.retentar))) return null;
     return { tonId: tonGiro, bo, bi, inv: inv.join(''), ligado, bomba };
@@ -705,6 +725,8 @@ export class PivoTonService implements OnModuleInit {
   /** Executa Ligar / Desligar / Reiniciar pela TON. Nunca lança: termina a linha com fim(). */
   async executar(x: ExecutarNaTon, alvo: AlvoTon): Promise<void> {
     const t = alvo.tonId;
+    const bin = await this.lora.tonBinaria(t).catch(() => null);
+    if (bin) return this.executarBinario(x, alvo, bin);
     this.acompanhando.add(t);
     const msgErro = (e: any) => e?.response?.message || e?.message || String(e);
     try {
@@ -851,5 +873,132 @@ export class PivoTonService implements OnModuleInit {
       await sleep(700);
     }
     return desligando ? 'A TON não confirmou a parada no tempo' : 'A TON não confirmou o pivô irrigando no tempo';
+  }
+
+  // ------------------------------------------------------------------ protocolo LoRa binário (rev 16)
+  // docs/IOT-LORA-PROTOCOLO-BINARIO.md. A SL não tem tópico: o NexON fala com a TM (`lnx …`) e a TM
+  // publica o feedback em lnx/evento (BIs/BOs crus + motivo + ângulo). Aqui vira o mesmo StatusTon.
+
+  /** Mapa de I/O por papel das TONs binárias (do alvo), para traduzir os bits crus do feedback. */
+  private readonly alvoBin = new Map<string, { a: AlvoTon; pivoId: string; em: number }>();
+
+  private async alvoDaTonBin(tonId: string): Promise<AlvoTon | null> {
+    const c = this.alvoBin.get(tonId);
+    if (c && Date.now() - c.em < 10 * 60_000) return c.a;
+    const r = await this.prisma.$queryRaw<Array<{ pivo: string }>>`
+      SELECT DISTINCT TRIM(p.equipamento_id) AS pivo FROM ton_bo b JOIN equipamento_pontos p ON p.id = b.equipamento_ponto_id
+      WHERE TRIM(b.ton_id) = ${tonId} AND b.deleted_at IS NULL AND b.ativo AND p.deleted_at IS NULL AND p.tipo = 'comando'
+        AND (lower(p.nome) LIKE '%direit%' OR lower(p.nome) LIKE '%esquerd%') LIMIT 1`.catch(() => []);
+    if (!r[0]) return null;
+    return this.alvo(r[0].pivo).catch(() => null);
+  }
+
+  /** Feedback cru (BIs/BOs da placa) → StatusTon do pivô (bits por papel, como o glue pivo.cpp publica). */
+  static statusDoLnx(e: EventoLnx, a: AlvoTon): StatusTon {
+    const bit = (m: number, n: number) => !!n && ((m >> (n - 1)) & 1) === 1;
+    const boRaw = Number(e.bo) || 0, biRaw = Number(e.bi) || 0;
+    let bo = 0, bi = 0;
+    a.bo.forEach((n, k) => { if (bit(boRaw, n)) bo |= 1 << k; });
+    a.bi.forEach((n, k) => { if (n && (bit(biRaw, n) !== (a.inv[k] === '1'))) bi |= 1 << k; });
+    const giro = (bo & 4) || (bo & 8);
+    const giroOk = ((bo & 4) && (a.bi[2] ? bi & 4 : 1)) || ((bo & 8) && (a.bi[3] ? bi & 8 : 1));
+    const algum = bo !== 0 || bit(boRaw, a.ligado);
+    const est = giro && giroOk ? 2 : algum ? 1 : 0;
+    if (est === 2) bo |= 64;
+    const mot = Number(e.mot) || 0;
+    return {
+      e: est, p: 0, f: est === 0 ? (MOTIVO_LNX[mot] ?? String(mot)) : '', d: bo & 8 ? 'E' : 'D', a: 1, pm: -1,
+      an: typeof e.ang === 'number' ? e.ang : null, pc: 0, al: 0, bi, bo, at: 0, o: '',
+    };
+  }
+
+  private async receberLnx(tonId: string, e: EventoLnx) {
+    if ((e.ev !== 'resposta' && e.ev !== 'alarme') || (e.cod !== 4 && e.cod !== 5)) return;
+    const a = await this.alvoDaTonBin(tonId);
+    if (!a) return;
+    this.aplicarStatus(tonId, PivoTonService.statusDoLnx(e, a));
+  }
+
+  /** Ordem/Parar pela TM. Nunca lança: termina a linha com fim(). */
+  private async executarBinario(x: ExecutarNaTon, alvo: AlvoTon, lb: TonBinaria): Promise<void> {
+    const t = alvo.tonId;
+    this.acompanhando.add(t);
+    const msgErro = (e: any) => e?.response?.message || e?.message || String(e);
+    const txtMot = (m: number) => TXT_FALHA[MOTIVO_LNX[m]] ?? TXT_MOTIVO_LNX[m] ?? `motivo ${m}`;
+    try {
+      if (x.acao === 'desligar' || x.reiniciar) {
+        const ev = await this.lora.pedir(lb, 'parar');
+        if (ev.ev !== 'resposta') { await x.fim('falhou', 'A TON não confirmou o Parar pelo rádio (TM tentou 4 vezes)'); return; }
+        if (alvo.bomba) await this.pararBombaBin(alvo).catch(() => undefined);
+        await x.passo('ton', 'Parada executada pela TON (protocolo LoRa binário)', true);
+        if (x.acao === 'desligar') { await x.fim('concluida'); return; }
+        if (x.ctl.cancelar) { await x.fim('interrompida', 'Interrompida pelo Desligar'); return; }
+        await x.passo('reinicio', 'Pivô parado — religando com as novas opções', true);
+      }
+      const plano = this.montarLigar(x, await this.encoderNaTon(x.pivoId, t, false));
+      const tok = plano.cmd.split(' ');   // pivo ligar <id> <d|e> <agua> <pm> <canhao> <g|t> <valor> [f a b …]
+      const [dir, agua, pm, canhao, tipo, valor] = [tok[3], tok[4] === '1', Number(tok[5]), tok[6] === '1', tok[7], Number(tok[8])];
+      if (tipo !== 'g') throw new Error('Parada por tempo não existe no protocolo LoRa binário: calibre o encoder e use graus ou voltas.');
+      if (valor > 4095) throw new Error('O protocolo LoRa binário vai até 4095° por ordem (11 voltas): divida a irrigação.');
+      const trechos: number[] = tok[9] === 'f' ? tok.slice(10).map(Number) : [];
+      if (trechos.length > 2) throw new Error('O protocolo LoRa binário aceita um trecho sem canhão por ordem.');
+      const bitBo = (n: number) => (n ? 1 << (n - 1) : 0);
+      let mask = bitBo(dir === 'd' ? alvo.bo[2] : alvo.bo[3]) | bitBo(alvo.bo[4]) | bitBo(alvo.ligado);
+      if (agua && !alvo.bomba) mask |= bitBo(alvo.bo[0]) | bitBo(alvo.bo[1]);
+      else if (agua) mask |= bitBo(alvo.bo[1]);
+      if (canhao) mask |= bitBo(alvo.bo[5]);
+      if (agua && alvo.bomba) await this.ligarBombaBin(x, alvo);
+      const desl = trechos[0] ?? 0, liga = trechos[1] ?? 0;
+      const ev = await this.lora.pedir(lb, 'ordem', `${mask.toString(16)} ${Math.round(pm / 10)} 0 ${valor} ${desl} ${liga} 0 0 0`);
+      if (ev.ev !== 'resposta') { await x.fim('falhou', 'A TON não respondeu à ordem pelo rádio (TM tentou 4 vezes)'); return; }
+      const mot = Number(ev.mot) || 0;
+      if (mot && mot !== 20 && mot !== 3) { await x.fim('falhou', `A TON não ligou: ${txtMot(mot)}`); return; }
+      await this.prisma.$executeRaw`
+        UPDATE pivo_sequencias SET parar_em = ${plano.pararEm},
+          irrigacao = CASE WHEN irrigacao IS NULL THEN NULL ELSE irrigacao || '{"naTon": true}'::jsonb END
+        WHERE id = ${x.seqId}`;
+      await x.passo('ton', `Ordem enviada à TON pelo LoRa binário — parada: ${plano.parada}. A TON executa a sequência sozinha`, true);
+      const limiteS = Math.max(5, x.sequencia.pressurizacao_s || 60) + Math.max(5, x.sequencia.confirma_giro_s || 30) + 90;
+      const t0 = Date.now();
+      let partiu = false;
+      while (Date.now() - t0 < limiteS * 1000) {
+        if (x.ctl.cancelar) { await x.fim('interrompida', 'Interrompida pelo Desligar'); return; }
+        await sleep(5_000);
+        const c = await this.lora.pedir(lb, 'consulta').catch(() => null);   // partida: consulta a cada 5 s (§12)
+        const st = this.status.get(t)?.s;
+        if (!c || !st) continue;
+        if (st.e !== 0) partiu = true;
+        if (st.e === 2) { await x.passo('pivo', 'Pivô irrigando — a TON acompanha as paradas e a segurança', true); await x.fim('concluida'); return; }
+        if (st.e === 0 && (partiu || Date.now() - t0 > 15_000) && !PARADA_NORMAL.has(st.f)) { await x.fim('falhou', `Falha na TON: ${TXT_FALHA[st.f] ?? txtMot(Number(c.mot) || 0)}`); return; }
+      }
+      await x.fim('falhou', 'A TON não confirmou o pivô irrigando no tempo');
+    } catch (e) {
+      await x.fim('falhou', msgErro(e)).catch(() => undefined);
+      this.logger.warn(`[pivo-ton] ${x.pivoId} ${x.acao} (LoRa binário) falhou: ${msgErro(e)}`);
+    } finally {
+      this.acompanhando.delete(t);
+    }
+  }
+
+  /** Bomba em outra TON (pump binário): acionar saídas com a BO de ligar (§12, passo 1). */
+  private async tonDaBombaBin(alvo: AlvoTon): Promise<TonBinaria> {
+    const r = await this.prisma.$queryRaw<Array<{ id: string }>>`
+      SELECT TRIM(id) AS id FROM equipamentos WHERE UPPER(TRIM(mac_address)) = ${alvo.bomba!.mac} AND deleted_at IS NULL LIMIT 1`;
+    const tb = r[0] ? await this.lora.tonBinaria(r[0].id) : null;
+    if (!tb) throw new Error('A TON do bombeamento não está no protocolo LoRa binário (cadastre-a na mesma TM).');
+    return tb;
+  }
+
+  private async ligarBombaBin(x: ExecutarNaTon, alvo: AlvoTon) {
+    const tb = await this.tonDaBombaBin(alvo);
+    const ev = await this.lora.pedir(tb, 'acionar', (1 << (alvo.bomba!.liga - 1)).toString(16));
+    if (ev.ev !== 'resposta') throw new Error('O pump não respondeu pelo rádio (TM tentou 4 vezes).');
+    if (!((Number(ev.bo) >> (alvo.bomba!.liga - 1)) & 1)) throw new Error(`O pump não ligou a BO${String(alvo.bomba!.liga).padStart(2, '0')}${ev.mot ? ` (motivo ${ev.mot})` : ''}.`);
+    await x.passo('ton', `Bombeamento ligado no pump (BO${String(alvo.bomba!.liga).padStart(2, '0')}) pelo LoRa binário`, true);
+  }
+
+  private async pararBombaBin(alvo: AlvoTon) {
+    const tb = await this.tonDaBombaBin(alvo);
+    await this.lora.pedir(tb, 'parar');
   }
 }
