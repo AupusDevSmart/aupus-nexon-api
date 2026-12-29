@@ -148,6 +148,16 @@ export class LoraBinarioService implements OnModuleInit {
     return { ok: true, rede: rd, criada: !ex, aviso: 'Reinicie a TM para a chave valer. Grave a mesma chave e o endereço em cada SL na instalação (Serial: lnx chave / lnx end).' };
   }
 
+  /** Reinicia a TM pelo MQTT (`reboot`): a chave/rede nova só vale no próximo boot. */
+  async reiniciarTm(tmId: string, user?: ScopedUser) {
+    const tm = tmId.trim();
+    if (user) await this.scope.assertEntityInScope('equipamento', tm, user);
+    this.exigirTecnico(user);
+    const r = await this.cmd.comandoTonCru(tm, 'reboot');
+    if (!/reiniciando/.test(r.msg)) throw new BadRequestException(`A TON não reiniciou: ${r.msg || r.status}`);
+    return { ok: true };
+  }
+
   /** Chave da instalação para gravar nas SLs pela Serial (só perfis globais). */
   async revelarChave(tmId: string, user: ScopedUser) {
     const tm = tmId.trim();

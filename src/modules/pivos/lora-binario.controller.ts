@@ -24,6 +24,14 @@ export class LoraBinarioController {
     return this.svc.configurarTm(tmId, body?.rede, user);
   }
 
+  @Post(':tmId/reiniciar')
+  @HttpCode(HttpStatus.OK)
+  @Permissions('equipamentos.manage')
+  @ApiOperation({ summary: 'Reinicia a TM (a chave nova só vale depois do boot)' })
+  reiniciar(@Param('tmId') tmId: string, @CurrentUser() user?: any) {
+    return this.svc.reiniciarTm(tmId, user);
+  }
+
   @Get(':tmId/chave')
   @Permissions('equipamentos.manage')
   @ApiOperation({ summary: 'Comandos Serial para gravar a chave e o endereço nas SLs (só administradores; fica registrado no log)' })
