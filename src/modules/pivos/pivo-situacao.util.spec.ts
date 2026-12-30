@@ -68,6 +68,7 @@ describe('situacaoDoPivo', () => {
 
   it('parado com a bomba rodando nunca é «Parado» seco', () => {
     expect(sit({ bombaLigada: true })).toMatchObject({ tom: 'warn', texto: 'Parado · Bomba ligada, confira no painel' });
+    expect(sit({ bombaLigada: true }).botao).toEqual({ acao: 'desligar_bomba', rotulo: 'Desligar bomba', ativo: true, aviso: null });
   });
 
   it('partida que falhou: Parado com o motivo na linha de baixo', () => {

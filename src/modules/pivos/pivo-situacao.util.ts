@@ -9,7 +9,7 @@ import { DIRECAO_LABEL, fmtPercentual } from './pivo-automacao.util';
 type Bin = 0 | 1 | null;
 
 export type EstadoSituacao = 'operando' | 'parado' | 'ligando' | 'desligando' | 'sem_comunicacao';
-export type AcaoBotao = 'ligar' | 'desligar_modificar' | 'cancelar_agendamento';
+export type AcaoBotao = 'ligar' | 'desligar_modificar' | 'cancelar_agendamento' | 'desligar_bomba';
 
 export interface SituacaoPivo {
   estado: EstadoSituacao;
@@ -145,6 +145,9 @@ export function situacaoDoPivo(d: DadosSituacao): SituacaoPivo {
     executando && desligou ? { acao: 'desligar_modificar', rotulo: 'Desligando…', ativo: false, aviso: null }
       : !ligado && d.agendada ? { acao: 'cancelar_agendamento', rotulo: 'Cancelar agendamento', ativo: true, aviso: null }
         : ligado ? { acao: 'desligar_modificar', rotulo: 'Desligar / Modificar', ativo: chave !== 'local', aviso: chave === 'local' ? AVISO_LOCAL : null }
+          // Pivô parado com a bomba dele ligada (30/12/2026: partida falhou depois de ligar a bomba remota):
+          // o botão desliga a bomba — Desligar sempre vale, inclusive em Local.
+          : d.bombaLigada && !d.emUsoPor && estado === 'parado' ? { acao: 'desligar_bomba', rotulo: 'Desligar bomba', ativo: true, aviso: null }
           : { acao: 'ligar', rotulo: 'Ligar', ativo: !naoLiga && estado !== 'sem_comunicacao', aviso: naoLiga?.aviso ?? (estado === 'sem_comunicacao' ? 'Pivô sem comunicação' : null) };
 
   return {
