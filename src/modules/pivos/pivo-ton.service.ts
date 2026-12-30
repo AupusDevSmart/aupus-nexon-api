@@ -973,6 +973,16 @@ export class PivoTonService implements OnModuleInit {
     this.acompanhando.add(t);
     const msgErro = (e: any) => e?.response?.message || e?.message || String(e);
     const txtMot = (m: number) => TXT_FALHA[MOTIVO_LNX[m]] ?? TXT_MOTIVO_LNX[m] ?? `motivo ${m}`;
+    // Bomba remota ligada por esta partida: qualquer falha daqui em diante desliga a bomba (30/12/2026 —
+    // a ordem foi recusada e a bomba ficou ligada sozinha na TON do bombeamento).
+    let bombaLigada = false;
+    const falhou = async (motivo: string) => {
+      if (bombaLigada) {
+        const ok = await this.pararBombaBin(alvo).then(() => true, () => false);
+        motivo += ok ? ' — bomba desligada' : ' — ⚠️ não consegui desligar a bomba pelo rádio, confira no painel';
+      }
+      await x.fim('falhou', motivo);
+    };
     try {
       if (x.acao === 'desligar' || x.reiniciar) {
         const ev = await this.lora.pedir(lb, 'parar');
@@ -995,12 +1005,12 @@ export class PivoTonService implements OnModuleInit {
       if (agua && !alvo.bomba) mask |= bitBo(alvo.bo[0]) | bitBo(alvo.bo[1]);
       else if (agua) mask |= bitBo(alvo.bo[1]);
       if (canhao) mask |= bitBo(alvo.bo[5]);
-      if (agua && alvo.bomba) await this.ligarBombaBin(x, alvo);
+      if (agua && alvo.bomba) { await this.ligarBombaBin(x, alvo); bombaLigada = true; }
       const desl = trechos[0] ?? 0, liga = trechos[1] ?? 0;
       const ev = await this.lora.pedir(lb, 'ordem', `${mask.toString(16)} ${Math.round(pm / 10)} 0 ${valor} ${desl} ${liga} 0 0 0`);
-      if (ev.ev !== 'resposta') { await x.fim('falhou', 'A TON não respondeu à ordem pelo rádio (TM tentou 4 vezes)'); return; }
+      if (ev.ev !== 'resposta') { await falhou('A TON não respondeu à ordem pelo rádio (TM tentou 4 vezes)'); return; }
       const mot = Number(ev.mot) || 0;
-      if (mot && mot !== 20 && mot !== 3) { await x.fim('falhou', `A TON não ligou: ${txtMot(mot)}`); return; }
+      if (mot && mot !== 20 && mot !== 3) { await falhou(`A TON não ligou: ${txtMot(mot)}`); return; }
       await this.prisma.$executeRaw`
         UPDATE pivo_sequencias SET parar_em = ${plano.pararEm},
           irrigacao = CASE WHEN irrigacao IS NULL THEN NULL ELSE irrigacao || '{"naTon": true}'::jsonb END
@@ -1017,10 +1027,11 @@ export class PivoTonService implements OnModuleInit {
         if (!c || !st) continue;
         if (st.e !== 0) partiu = true;
         if (st.e === 2) { await x.passo('pivo', 'Pivô irrigando — a TON acompanha as paradas e a segurança', true); await x.fim('concluida'); return; }
-        if (st.e === 0 && (partiu || Date.now() - t0 > 15_000) && !PARADA_NORMAL.has(st.f)) { await x.fim('falhou', `Falha na TON: ${TXT_FALHA[st.f] ?? txtMot(Number(c.mot) || 0)}`); return; }
+        if (st.e === 0 && (partiu || Date.now() - t0 > 15_000) && !PARADA_NORMAL.has(st.f)) { await falhou(`Falha na TON: ${TXT_FALHA[st.f] ?? txtMot(Number(c.mot) || 0)}`); return; }
       }
-      await x.fim('falhou', 'A TON não confirmou o pivô irrigando no tempo');
+      await falhou('A TON não confirmou o pivô irrigando no tempo');
     } catch (e) {
+      if (bombaLigada) await this.pararBombaBin(alvo).catch(() => undefined);
       await x.fim('falhou', msgErro(e)).catch(() => undefined);
       this.logger.warn(`[pivo-ton] ${x.pivoId} ${x.acao} (LoRa binário) falhou: ${msgErro(e)}`);
     } finally {
@@ -1047,6 +1058,7 @@ export class PivoTonService implements OnModuleInit {
 
   private async pararBombaBin(alvo: AlvoTon) {
     const tb = await this.tonDaBombaBin(alvo);
-    await this.lora.pedir(tb, 'parar');
+    const ev = await this.lora.pedir(tb, 'parar');
+    if (ev.ev !== 'resposta') throw new Error('O pump não confirmou o Parar pelo rádio.');
   }
 }
