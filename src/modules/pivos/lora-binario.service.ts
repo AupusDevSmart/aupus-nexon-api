@@ -216,15 +216,17 @@ export class LoraBinarioService implements OnModuleInit {
 
   /**
    * Manda `lnx <verbo> <endereco> …` à TM e espera o evento do pedido (resposta da SL ou sem_resposta).
-   * A TM faz até 3 reenvios de 3 s (§13): ~15 s com a fila livre.
+   * A TM faz até 3 reenvios de 3 s (§13): ~15 s com a fila livre. SL com driver 0 (descobrir) ou
+   * consulta automática na frente: a TM manda a identificação (cod 31, ~12 s) antes — 30/12/2026 o
+   * sem_resposta chegou com 33 s e o NexON já tinha dado "Internal server error" aos 25 s. Espera 45 s.
    */
-  async pedir(t: TonBinaria, verbo: string, args = '', esperaMs = 25_000): Promise<EventoLnx> {
+  async pedir(t: TonBinaria, verbo: string, args = '', esperaMs = 45_000): Promise<EventoLnx> {
     const r = await this.cmd.comandoTonCru(t.tmId, `lnx ${verbo} ${t.endereco}${args ? ' ' + args : ''}`);
     const m = /^lnx_ok id=(\d+)/.exec(r.msg);
     if (!m) throw new BadRequestException(`A TM recusou "${verbo}": ${r.msg || r.status}`);
     const k = `${t.tmId}|${m[1]}`;
     return new Promise<EventoLnx>((res, rej) => {
-      const to = setTimeout(() => { this.espera.delete(k); rej(new Error(`Sem notícia da TM sobre o pedido ${m[1]} em ${Math.round(esperaMs / 1000)} s`)); }, esperaMs);
+      const to = setTimeout(() => { this.espera.delete(k); rej(new BadRequestException(`Sem notícia da TM sobre o pedido ${m[1]} em ${Math.round(esperaMs / 1000)} s (TM desligada ou fila do rádio cheia)`)); }, esperaMs);
       this.espera.set(k, (e) => { clearTimeout(to); res(e); });
     });
   }
