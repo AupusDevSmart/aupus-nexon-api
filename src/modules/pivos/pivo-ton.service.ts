@@ -1016,7 +1016,9 @@ export class PivoTonService implements OnModuleInit {
       const ev = await this.lora.pedir(lb, 'ordem', `${mask.toString(16)} ${Math.round(pm / 10)} 0 ${valor} ${desl} ${liga} 0 0 0`);
       if (ev.ev !== 'resposta') { await falhou('A TON não respondeu à ordem pelo rádio (TM tentou 4 vezes)'); return; }
       const mot = Number(ev.mot) || 0;
-      if (mot && mot !== 20 && mot !== 3) { await falhou(`A TON não ligou: ${txtMot(mot)}`); return; }
+      // 3/20/14 são avisos de evento ANTERIOR, não recusa desta ordem (30/12/2026: a TON executou a ordem e a resposta
+      // trouxe o 14 de um quadro inválido de antes da regravação — o NexON deu falha e desligou a bomba com o pivô partindo).
+      if (mot && mot !== 20 && mot !== 3 && mot !== 14) { await falhou(`A TON não ligou: ${txtMot(mot)}`); return; }
       await this.prisma.$executeRaw`
         UPDATE pivo_sequencias SET parar_em = ${plano.pararEm},
           irrigacao = CASE WHEN irrigacao IS NULL THEN NULL ELSE irrigacao || '{"naTon": true}'::jsonb END
