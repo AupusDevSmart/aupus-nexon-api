@@ -23,6 +23,14 @@ describe('statusDoLnx (feedback cru → StatusTon)', () => {
     expect(s.f).toBe('queda_pressao');
     expect(s.an).toBeNull();
   });
+  it('parado por não girou com a válvula ainda aberta (pós-parada) = parado, não partindo', () => {
+    const s = PivoTonService.statusDoLnx({ ev: 'resposta', ton: 11, id: 0, cod: 4, bi: 0x17, bo: 0x02, mot: 7 }, alvo);
+    expect(s.e).toBe(0);
+    expect(s.f).toBe('nao_girou');
+  });
+  it('aviso de evento (ordem substituída, 20) com o pivô girando segue girando', () => {
+    expect(PivoTonService.statusDoLnx({ ev: 'resposta', ton: 11, id: 0, cod: 4, bi: 0x17, bo: 0x15, mot: 20 }, alvo).e).toBe(2);
+  });
   it('BI invertida (ativa em baixo)', () => {
     const a = { ...alvo, inv: '000010' };
     const s = PivoTonService.statusDoLnx({ ev: 'resposta', ton: 11, id: 0, cod: 4, bi: 0x00, bo: 0, mot: 0 }, a);

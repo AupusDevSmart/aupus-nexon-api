@@ -62,6 +62,8 @@ const motivoDe = (v: unknown): string => {
 };
 /** Paradas que NÃO são falha (situação final "Concluída"/"Interrompida"). */
 export const PARADA_NORMAL = new Set(['', 'concluida', 'comando_operador']);
+/** Motivos do feedback LoRa binário que só aparecem com a sequência PARADA (os outros são eventos). */
+export const MOTIVO_PARADA_LNX = new Set([1, 2, 3, 4, 5, 7, 8, 16, 17, 18, 19, 21]);
 
 export interface ExecutarNaTon {
   pivoId: string;
@@ -932,9 +934,13 @@ export class PivoTonService implements OnModuleInit {
     const giro = (bo & 4) || (bo & 8);
     const giroOk = ((bo & 4) && (a.bi[2] ? bi & 4 : 1)) || ((bo & 8) && (a.bi[3] ? bi & 8 : 1));
     const algum = bo !== 0 || bit(boRaw, a.ligado);
-    const est = giro && giroOk ? 2 : algum ? 1 : 0;
-    if (est === 2) bo |= 64;
     const mot = Number(e.mot) || 0;
+    // Motivo de PARADA no feedback = a sequência da TON está parada, mesmo com saída ainda alta (30/12/2026:
+    // depois da falha a válvula segue aberta até a bomba confirmar que desligou — até 3 min — e o NexON lia
+    // "partindo", ficando preso em "Ordem enviada"). 6/14/15/20 são avisos de evento, não parada.
+    const parada = MOTIVO_PARADA_LNX.has(mot);
+    const est = parada ? 0 : giro && giroOk ? 2 : algum ? 1 : 0;
+    if (est === 2) bo |= 64;
     return {
       e: est, p: 0, f: est === 0 ? (MOTIVO_LNX[mot] ?? String(mot)) : '', d: bo & 8 ? 'E' : 'D', a: 1, pm: -1,
       an: typeof e.ang === 'number' ? e.ang : null, pc: 0, al: 0, bi, bo, at: 0, o: '',
